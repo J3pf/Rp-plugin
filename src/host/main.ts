@@ -1,15 +1,23 @@
-// rp-host CLI: run | install | uninstall | status | doctor | roots | init | agy-hook
+// rp-host CLI: run | serve | install | uninstall | status | doctor | roots | init | agy-hook
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig, resolveInboxDir } from "../extension/config.ts";
 import { expandHome } from "../shared/platform.ts";
+// Only the serve stack is imported eagerly: `parseServeArgs` validates against `TUNNEL_PROVIDERS` at
+// module scope. Every other host module stays lazy (`await import`) exactly as `origin/main` wrote it.
+import { type ServeHandle, TUNNEL_PROVIDERS, resolveServeSettings, startServe } from "./serve/index.ts";
 
 const HELP = `rp-host — create Pi agents from the RP phone app
 
 Usage: rp-host <command>
   run         Connect to the relay and serve spawn requests (default)
+  serve       Direct mode: run an embedded relay behind a tunnel and print its public URL
+              --tunnel <cloudflared|tailscale|none>   tunnel provider (default from host.json)
+              --data-dir <path>                       where the embedded relay keeps its data
+              --relay-command <cmd>                   how to launch the relay (default: rp-relay)
+              --relay-path <path>                     path to a relay dist/cli/index.js
   install     Install as a service (systemd --user / Task Scheduler at logon / launchd)
   uninstall   Remove the service
   status      Show config, available backends and spawned agents
@@ -112,6 +120,50 @@ export function scheduleInboxCleanup(inboxDir: string, intervalMs = INBOX_CLEANU
   return timer;
 }
 
+/** Injectable seams so the CLI stays testable without spawning real tunnels or relays. */
+export interface MainDeps {
+  startServe: typeof startServe;
+  waitForStop: () => Promise<void>;
+}
+
+function waitForStopSignal(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      process.off("SIGINT", done);
+      process.off("SIGTERM", done);
+      resolve();
+    };
+    process.on("SIGINT", done);
+    process.on("SIGTERM", done);
+  });
+}
+
+/** Parses `serve` flags; an unknown tunnel provider fails with the accepted list. */
+export function parseServeArgs(argv: string[]): { tunnel?: string; dataDir?: string; relayCommand?: string; relayPath?: string } {
+  const out: { tunnel?: string; dataDir?: string; relayCommand?: string; relayPath?: string } = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    const [flag, inline] = arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
+    const value = () => {
+      const v = inline ?? argv[++i];
+      if (!v) throw new Error(`${flag} requires a value`);
+      return v;
+    };
+    if (flag === "--tunnel" || flag === "--no-tunnel") {
+      const tunnel = flag === "--no-tunnel" ? "none" : value();
+      const normalized = tunnel.trim().toLowerCase();
+      if (!TUNNEL_PROVIDERS.includes(normalized as (typeof TUNNEL_PROVIDERS)[number])) {
+        throw new Error(`unknown tunnel \"${tunnel}\" (expected ${TUNNEL_PROVIDERS.join(", ")})`);
+      }
+      out.tunnel = normalized;
+    } else if (flag === "--data-dir") out.dataDir = value();
+    else if (flag === "--relay-command") out.relayCommand = value();
+    else if (flag === "--relay-path") out.relayPath = value();
+    else throw new Error(`unknown serve option \"${arg}\"`);
+  }
+  return out;
+}
+
 async function readStdinText(maxBytes = 2 * 1024 * 1024): Promise<string> {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -124,7 +176,7 @@ async function readStdinText(maxBytes = 2 * 1024 * 1024): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-export async function main(argv: string[]): Promise<void> {
+export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promise<void> {
   const cmd = argv[0] ?? "run";
   const scriptPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "bin", "rp-host.mjs");
   switch (cmd) {
@@ -133,6 +185,31 @@ export async function main(argv: string[]): Promise<void> {
     case "help":
       console.log(HELP);
       return;
+    case "serve": {
+      const flags = parseServeArgs(argv.slice(1));
+      // Lazy, like every other host-config reader in this file: `origin/main` made those imports runtime-only.
+      const { loadHostConfig } = await import("./config.ts");
+      const { cfg } = loadHostConfig();
+      const settings = resolveServeSettings(
+        {
+          serve: {
+            tunnel: (flags.tunnel ?? cfg.serve.tunnel) as typeof cfg.serve.tunnel,
+            relayCommand: flags.relayCommand ?? cfg.serve.relayCommand,
+            relayPath: flags.relayPath ?? cfg.serve.relayPath,
+            dataDir: flags.dataDir ?? cfg.serve.dataDir,
+          },
+        },
+        process.env,
+        process.platform,
+      );
+      const runServe = deps.startServe ?? startServe;
+      const serve: ServeHandle = await runServe({ ...settings, onLog: (m) => console.error(`[rp-host] ${m}`) });
+      // Machine-readable readiness line: the extension parses it to paint the pairing QR (T6).
+      console.log(JSON.stringify({ publicUrl: serve.publicUrl, port: serve.port, dataDir: serve.dataDir, tunnel: serve.provider }));
+      await (deps.waitForStop ?? waitForStopSignal)();
+      await serve.stop();
+      return;
+    }
     case "agy-hook": {
       const [{ runAgyHook }, stdinText] = await Promise.all([
         import("./bridge/agy-hooks.ts"),
