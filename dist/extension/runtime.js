@@ -9,6 +9,9 @@ import { resolveInboxDir } from "./config.js";
 import { GENTLE_ASK_TOOLS } from "./environment.js";
 import { detectPiVersion, detectGentleVersion, detectActiveTheme, gentleFreeTextByDefault, gentleRangeLabel, gentleVersionSupported, terminalStdin, toolNames, warnOnce } from "./compat.js";
 import { Connection } from "./connection.js";
+import { createSealer } from "./sealing.js";
+import { loadOrCreateMachineIdentity } from "../shared/e2e/identity.js";
+import { machineKeyPath } from "../shared/platform.js";
 import { Forwarder } from "./forwarder.js";
 import { buildSnapshotEntries } from "./snapshot.js";
 import { StatusTracker } from "./status.js";
@@ -77,6 +80,8 @@ export class Runtime {
     mediaRefreshTimer = null;
     /** Static facts copied from ctx: reading a stale ctx (after reload/dispose) throws in Pi. */
     info;
+    /** Content sealing for protocol v2; absent when no machine key can be loaded. */
+    sealer = null;
     constructor(pi, ctx, cfg, env, reason, opts = {}) {
         this.pi = pi;
         this.cfg = cfg;
@@ -226,7 +231,9 @@ export class Runtime {
                 }
             },
         });
+        this.sealer = this.buildSealer();
         const connOpts = {
+            sealer: this.sealer ?? undefined,
             relayUrl: cfg.relayUrl,
             token: cfg.machineToken,
             agentId: this.agentId,
@@ -239,6 +246,30 @@ export class Runtime {
             onLog: (m) => this.log(m),
         };
         this.conn = opts.connectionFactory ? opts.connectionFactory(connOpts) : new Connection(connOpts);
+    }
+    /**
+     * Loads (or creates) the machine key and builds the sealer. A missing or unreadable key must not
+     * break the session: the plugin then runs in clear, exactly like a v1 client.
+     */
+    buildSealer() {
+        try {
+            const { identity } = loadOrCreateMachineIdentity(machineKeyPath());
+            return createSealer({
+                identity,
+                ctx: () => ({
+                    agentId: this.agentId,
+                    agentLabel: this.info.sessionName ?? `pi@${os.hostname()}`,
+                    machineId: this.cfg.machineId ?? "",
+                    machineName: this.cfg.machine.name ?? os.hostname(),
+                    machineContext: this.cfg.machine.context ?? "personal",
+                }),
+                onLog: (m) => this.notify(m, "info"),
+            });
+        }
+        catch (err) {
+            this.notify(`RP: sin cifrado de extremo a extremo (${err.message})`, "warning");
+            return null;
+        }
     }
     // ---------- lifecycle ----------
     start() {
@@ -449,6 +480,7 @@ export class Runtime {
         });
     }
     onWelcome(w) {
+        this.sealer?.updateDevices(w.devices);
         this.sendSnapshot(true, w.lastSeq);
         this.conn.sendDirect("agent.status", { status: this.statuses.current });
         const items = this.filterStatuses(this.statuses.snapshot());
@@ -653,6 +685,7 @@ export class Runtime {
             model: this.model,
             thinking: this.thinking,
             status: this.statuses.current,
+            caps: this.sealer?.caps,
             openPrompts: this.broker.openPrompts(),
             todos: this.currentTodos.length > 0 ? { tasks: this.cfg.redactContent ? redactTodoTasks(this.currentTodos) : this.currentTodos } : null,
             subagents: subs.length > 0 ? subs : undefined,
