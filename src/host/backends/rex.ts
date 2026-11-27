@@ -84,7 +84,7 @@ export class RexBackend implements Backend {
   }
 
   async closeBlock(blockId: string): Promise<{ ok: boolean; error: string | null }> {
-    const r = await this.d.run("rex", [...this.serverArgs(), "block", "close", "-b", blockId]);
+    const r = await this.d.run("rex", [...this.serverArgs(), "block", "close", "--", blockId]);
     if (r.code === 0) return { ok: true, error: null };
     const msg = `${r.stderr}\n${r.stdout}`.trim();
     if (/not found|no block/i.test(msg)) return { ok: false, error: "pane_not_found" };

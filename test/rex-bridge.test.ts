@@ -1,3 +1,4 @@
+import { spawn as nodeSpawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
@@ -114,7 +115,7 @@ describe("RexAdapter pure helpers", () => {
 describe("RexAdapter CLI operations & event subscription", () => {
   it("lists agents via rex ls -> block ls -> process & program_status, and drives send/send-key/capture/close", async () => {
     const f = fakeRun({
-      "rex ls --json": () => ({
+      "rex --autostart=false ls --json": () => ({
         stdout: JSON.stringify({
           sessions: [{ session_id: "session:s1", label: "api-work" }],
         }),
@@ -162,7 +163,7 @@ describe("RexAdapter CLI operations & event subscription", () => {
       "rex send -s session:s1 -b block:b1": () => ({ code: 0 }),
       "rex send-key -s session:s1 -b block:b1": () => ({ code: 0 }),
       "rex capture -s session:s1 -b block:b1": () => ({ stdout: "line1\nline2\nline3\n" }),
-      "rex block close -s session:s1 -b block:b1": () => ({ code: 0 }),
+      "rex block close -s session:s1 -- block:b1": () => ({ code: 0 }),
     });
 
     const adapter = new RexAdapter({ runner: f.run });
@@ -189,9 +190,19 @@ describe("RexAdapter CLI operations & event subscription", () => {
 
     expect(await adapter.capturePane("block:b1", 2)).toBe("line2\nline3");
     expect(await adapter.closePane("block:b1")).toBe(true);
+    expect(f.calls.some((c) => c.args.join(" ") === "block close -s session:s1 -- block:b1")).toBe(true);
+    expect(await adapter.closePane("-bad")).toBe(false);
   });
 
-  it("subscribes to rex events NDJSON and tears down on unsubscribe", () => {
+  it("returns ok:false on malformed JSON from rex ls instead of pruning sessions", async () => {
+    const f = fakeRun({
+      "rex --autostart=false ls --json": () => ({ stdout: "not-json" }),
+    });
+    const adapter = new RexAdapter({ runner: f.run });
+    expect(await adapter.listAgents()).toEqual({ ok: false, detail: "invalid JSON from rex ls" });
+  });
+
+  it("subscribes to rex events NDJSON and survives immediate teardown on missing binary (async ENOENT)", async () => {
     const stdout = new PassThrough();
     let killed = false;
     const fakeChild: RexEventsChild = Object.assign(new EventEmitter(), {
@@ -214,6 +225,20 @@ describe("RexAdapter CLI operations & event subscription", () => {
     expect(changes).toBe(2);
     unsub();
     expect(killed).toBe(true);
+    // Error event emitted after unsubscribe must stay caught without throwing
+    expect(() => fakeChild.emit("error", new Error("ENOENT"))).not.toThrow();
+
+    // Real missing binary spawn + immediate synchronous unsubscribe must not crash with uncaught ENOENT
+    const missingAdapter = new RexAdapter({
+      runner: fakeRun().run,
+      spawnEvents: () =>
+        nodeSpawn("definitely-nonexistent-rex-binary-rp-test", [], {
+          stdio: ["ignore", "pipe", "ignore"],
+        }) as RexEventsChild,
+    });
+    const unsubMissing = missingAdapter.subscribe(() => {});
+    unsubMissing();
+    await new Promise((r) => setTimeout(r, 50));
   });
 });
 
@@ -222,7 +247,7 @@ describe("HerdrAgentBridge multi-adapter with RexAdapter", () => {
     let statusState = "working";
     const f = fakeRun({
       "herdr agent list": () => ({ code: 127, stderr: "herdr not installed" }),
-      "rex ls --json": () => ({
+      "rex --autostart=false ls --json": () => ({
         stdout: JSON.stringify({ sessions: [{ session_id: "session:s1", label: "proj" }] }),
       }),
       "rex block ls -s session:s1 --json": () => ({
@@ -314,10 +339,10 @@ describe("HerdrAgentBridge multi-adapter with RexAdapter", () => {
       expect(env.herdr).toBeNull();
       expect(env.rex).toEqual({ blockId: "block:b1" });
 
-      // HostManager.herdrClose routes block:* paneIds to rex block close
+      // HostManager.herdrClose routes block:* paneIds to positional `rex block close -- <blockId>`
       const mgrRun = fakeRun({
         "rex version": () => ({ stdout: "rex 0.1.0-preview.25\n" }),
-        "rex block close -b block:b1": () => ({ code: 0 }),
+        "rex block close -- block:b1": () => ({ code: 0 }),
       });
       const mgr = new HostManager(normalizeHostConfig({ roots: ["/tmp"] }), {
         run: mgrRun.run,

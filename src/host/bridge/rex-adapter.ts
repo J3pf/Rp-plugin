@@ -241,19 +241,24 @@ export class RexAdapter implements MultiplexerAdapter {
   }
 
   async listAgents(): Promise<MultiplexerListResult> {
-    const lsRes = await this.runner("rex", [...this.serverArgs(), "ls", "--json"], { timeoutMs: 5_000 });
+    const lsRes = await this.runner("rex", [...this.serverArgs(), "--autostart=false", "ls", "--json"], {
+      timeoutMs: 5_000,
+    });
     if (lsRes.code !== 0) {
       const detail = (lsRes.stderr || lsRes.stdout || "").trim().slice(0, 200);
       return { ok: false, code: lsRes.code, detail };
     }
     const lsParsed = parseJsonSafe<{ sessions?: Array<{ session_id?: string; label?: string }> }>(lsRes.stdout);
-    const sessions = Array.isArray(lsParsed?.sessions) ? lsParsed.sessions : [];
+    if (!lsParsed || typeof lsParsed !== "object") {
+      return { ok: false, detail: "invalid JSON from rex ls" };
+    }
+    const sessions = Array.isArray(lsParsed.sessions) ? lsParsed.sessions : [];
     const nextBlockSessionMap = new Map<string, string>();
     const discovered: HerdrDiscoveredAgent[] = [];
 
     for (const s of sessions) {
       const sessionId = typeof s?.session_id === "string" ? s.session_id : "";
-      if (!sessionId) continue;
+      if (!sessionId || sessionId.startsWith("-")) continue;
       const sessionLabel = typeof s?.label === "string" ? s.label : null;
       const blkRes = await this.runner("rex", [...this.serverArgs(), "block", "ls", "-s", sessionId, "--json"], {
         timeoutMs: 5_000,
@@ -318,7 +323,12 @@ export class RexAdapter implements MultiplexerAdapter {
     return { ok: true, agents: discovered };
   }
 
+  private isValidPaneId(paneId: string): boolean {
+    return !!paneId && !paneId.startsWith("-");
+  }
+
   async deliverPrompt(paneId: string, text: string): Promise<MultiplexerPromptResult> {
+    if (!this.isValidPaneId(paneId)) return { ok: false, error: "unavailable" };
     const sent = await this.sendText(paneId, text, 10_000);
     if (!sent) return { ok: false, error: "unavailable" };
     const entered = await this.sendKeys(paneId, ["enter"], 5_000);
@@ -327,6 +337,7 @@ export class RexAdapter implements MultiplexerAdapter {
   }
 
   async sendText(paneId: string, text: string, timeoutMs = 5_000): Promise<boolean> {
+    if (!this.isValidPaneId(paneId)) return false;
     const res = await this.runner("rex", [...this.serverArgs(), "send", ...this.scopeArgs(paneId), "--", text], {
       timeoutMs,
     });
@@ -334,6 +345,7 @@ export class RexAdapter implements MultiplexerAdapter {
   }
 
   async sendKeys(paneId: string, keys: readonly string[], timeoutMs = 5_000): Promise<boolean> {
+    if (!this.isValidPaneId(paneId)) return false;
     if (!keys.length) return true;
     const mapped = keys.map(mapRexKey);
     const res = await this.runner("rex", [...this.serverArgs(), "send-key", ...this.scopeArgs(paneId), ...mapped], {
@@ -343,6 +355,7 @@ export class RexAdapter implements MultiplexerAdapter {
   }
 
   async capturePane(paneId: string, lines = 60): Promise<string | null> {
+    if (!this.isValidPaneId(paneId)) return null;
     const res = await this.runner(
       "rex",
       [...this.serverArgs(), "capture", ...this.scopeArgs(paneId), "--trim", "--unwrap"],
@@ -354,7 +367,17 @@ export class RexAdapter implements MultiplexerAdapter {
   }
 
   async closePane(paneId: string): Promise<boolean> {
-    const res = await this.runner("rex", [...this.serverArgs(), "block", "close", ...this.scopeArgs(paneId)], {
+    if (!this.isValidPaneId(paneId)) return false;
+    const sid = this.blockSessionMap.get(paneId);
+    const args = [
+      ...this.serverArgs(),
+      "block",
+      "close",
+      ...(sid ? ["-s", sid] : []),
+      "--",
+      paneId,
+    ];
+    const res = await this.runner("rex", args, {
       timeoutMs: 5_000,
     });
     return res.code === 0;
@@ -365,16 +388,19 @@ export class RexAdapter implements MultiplexerAdapter {
     let buf = "";
     let child: RexEventsChild | null = null;
     try {
-      child = this.spawnEventsFn("rex", [...this.serverArgs(), "events", "--all", "--json"]);
+      child = this.spawnEventsFn("rex", [...this.serverArgs(), "--autostart=false", "events", "--all", "--json"]);
     } catch {
       return () => {};
     }
 
     child.on("error", () => {
-      /* Rex may not be installed or server stopped; bridge falls back to polling */
+      /* Keep error handler attached across teardown so async ENOENT never crashes rp-host */
+    });
+    child.stdout?.on("error", () => {
+      /* Ignore stream errors during teardown */
     });
 
-    child.stdout?.on("data", (chunk: Buffer | string) => {
+    const onData = (chunk: Buffer | string) => {
       if (closed) return;
       buf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
       let nl = buf.indexOf("\n");
@@ -391,13 +417,13 @@ export class RexAdapter implements MultiplexerAdapter {
         nl = buf.indexOf("\n");
       }
       if (buf.length > 64 * 1024) buf = "";
-    });
+    };
+    child.stdout?.on("data", onData);
 
     return () => {
       closed = true;
       try {
-        child?.stdout?.removeAllListeners();
-        child?.removeAllListeners();
+        child?.stdout?.removeListener("data", onData);
         child?.kill("SIGTERM");
       } catch {
         /* ignore */

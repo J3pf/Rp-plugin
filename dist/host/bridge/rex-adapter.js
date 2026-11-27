@@ -179,18 +179,23 @@ export class RexAdapter {
         return sid ? ["-s", sid, "-b", paneId] : ["-b", paneId];
     }
     async listAgents() {
-        const lsRes = await this.runner("rex", [...this.serverArgs(), "ls", "--json"], { timeoutMs: 5_000 });
+        const lsRes = await this.runner("rex", [...this.serverArgs(), "--autostart=false", "ls", "--json"], {
+            timeoutMs: 5_000,
+        });
         if (lsRes.code !== 0) {
             const detail = (lsRes.stderr || lsRes.stdout || "").trim().slice(0, 200);
             return { ok: false, code: lsRes.code, detail };
         }
         const lsParsed = parseJsonSafe(lsRes.stdout);
-        const sessions = Array.isArray(lsParsed?.sessions) ? lsParsed.sessions : [];
+        if (!lsParsed || typeof lsParsed !== "object") {
+            return { ok: false, detail: "invalid JSON from rex ls" };
+        }
+        const sessions = Array.isArray(lsParsed.sessions) ? lsParsed.sessions : [];
         const nextBlockSessionMap = new Map();
         const discovered = [];
         for (const s of sessions) {
             const sessionId = typeof s?.session_id === "string" ? s.session_id : "";
-            if (!sessionId)
+            if (!sessionId || sessionId.startsWith("-"))
                 continue;
             const sessionLabel = typeof s?.label === "string" ? s.label : null;
             const blkRes = await this.runner("rex", [...this.serverArgs(), "block", "ls", "-s", sessionId, "--json"], {
@@ -244,7 +249,12 @@ export class RexAdapter {
         this.blockSessionMap = nextBlockSessionMap;
         return { ok: true, agents: discovered };
     }
+    isValidPaneId(paneId) {
+        return !!paneId && !paneId.startsWith("-");
+    }
     async deliverPrompt(paneId, text) {
+        if (!this.isValidPaneId(paneId))
+            return { ok: false, error: "unavailable" };
         const sent = await this.sendText(paneId, text, 10_000);
         if (!sent)
             return { ok: false, error: "unavailable" };
@@ -254,12 +264,16 @@ export class RexAdapter {
         return { ok: true };
     }
     async sendText(paneId, text, timeoutMs = 5_000) {
+        if (!this.isValidPaneId(paneId))
+            return false;
         const res = await this.runner("rex", [...this.serverArgs(), "send", ...this.scopeArgs(paneId), "--", text], {
             timeoutMs,
         });
         return res.code === 0;
     }
     async sendKeys(paneId, keys, timeoutMs = 5_000) {
+        if (!this.isValidPaneId(paneId))
+            return false;
         if (!keys.length)
             return true;
         const mapped = keys.map(mapRexKey);
@@ -269,6 +283,8 @@ export class RexAdapter {
         return res.code === 0;
     }
     async capturePane(paneId, lines = 60) {
+        if (!this.isValidPaneId(paneId))
+            return null;
         const res = await this.runner("rex", [...this.serverArgs(), "capture", ...this.scopeArgs(paneId), "--trim", "--unwrap"], { timeoutMs: 3_000 });
         if (res.code !== 0)
             return null;
@@ -276,7 +292,18 @@ export class RexAdapter {
         return allLines.slice(-Math.max(1, lines)).join("\n");
     }
     async closePane(paneId) {
-        const res = await this.runner("rex", [...this.serverArgs(), "block", "close", ...this.scopeArgs(paneId)], {
+        if (!this.isValidPaneId(paneId))
+            return false;
+        const sid = this.blockSessionMap.get(paneId);
+        const args = [
+            ...this.serverArgs(),
+            "block",
+            "close",
+            ...(sid ? ["-s", sid] : []),
+            "--",
+            paneId,
+        ];
+        const res = await this.runner("rex", args, {
             timeoutMs: 5_000,
         });
         return res.code === 0;
@@ -286,15 +313,18 @@ export class RexAdapter {
         let buf = "";
         let child = null;
         try {
-            child = this.spawnEventsFn("rex", [...this.serverArgs(), "events", "--all", "--json"]);
+            child = this.spawnEventsFn("rex", [...this.serverArgs(), "--autostart=false", "events", "--all", "--json"]);
         }
         catch {
             return () => { };
         }
         child.on("error", () => {
-            /* Rex may not be installed or server stopped; bridge falls back to polling */
+            /* Keep error handler attached across teardown so async ENOENT never crashes rp-host */
         });
-        child.stdout?.on("data", (chunk) => {
+        child.stdout?.on("error", () => {
+            /* Ignore stream errors during teardown */
+        });
+        const onData = (chunk) => {
             if (closed)
                 return;
             buf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
@@ -313,12 +343,12 @@ export class RexAdapter {
             }
             if (buf.length > 64 * 1024)
                 buf = "";
-        });
+        };
+        child.stdout?.on("data", onData);
         return () => {
             closed = true;
             try {
-                child?.stdout?.removeAllListeners();
-                child?.removeAllListeners();
+                child?.stdout?.removeListener("data", onData);
                 child?.kill("SIGTERM");
             }
             catch {

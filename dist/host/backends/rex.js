@@ -76,7 +76,7 @@ export class RexBackend {
         await this.d.run("rex", [...this.serverArgs(), "kill", rec.rex.sessionId]);
     }
     async closeBlock(blockId) {
-        const r = await this.d.run("rex", [...this.serverArgs(), "block", "close", "-b", blockId]);
+        const r = await this.d.run("rex", [...this.serverArgs(), "block", "close", "--", blockId]);
         if (r.code === 0)
             return { ok: true, error: null };
         const msg = `${r.stderr}\n${r.stdout}`.trim();

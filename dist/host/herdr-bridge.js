@@ -1574,7 +1574,10 @@ export class HerdrAgentBridge {
                     let deferredByOpenGate = false;
                     const inheritedAllowed = [];
                     for (const [prevKey, prevSession] of this.sessionsByKey.entries()) {
-                        if (prevKey !== key && prevSession.paneId === item.paneId && !discoveredKeys.has(prevKey)) {
+                        if (prevKey !== key &&
+                            prevSession.adapterName === adapter.name &&
+                            prevSession.paneId === item.paneId &&
+                            !discoveredKeys.has(prevKey)) {
                             if (prevSession.hasOpenGatePrompts()) {
                                 deferredByOpenGate = true;
                                 seenKeys.add(prevKey);
