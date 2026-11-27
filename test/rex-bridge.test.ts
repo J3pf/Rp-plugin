@@ -410,7 +410,43 @@ describe("RexAdapter optimizations & polish", () => {
     const blobCall = f.calls.find((c) => c.args.includes("blob_read"));
     expect(blobCall).toBeTruthy();
     const blobArgs = JSON.parse(blobCall!.args[blobCall!.args.length - 1]!);
-    expect(blobArgs).toEqual({ id: 9, offset: 100_000 - 32_768, max_bytes: 32_768 });
+    expect(blobArgs).toEqual({ id: 9, offset: 100_000 - 32_768, max_bytes: 32_768 * 4 });
+  });
+
+  it("handles JSON-escaped total <= max_bytes, multi-chunk blob_read to eof, and fallback on blob_read failure", async () => {
+    let chunkCalls = 0;
+    const f = fakeRun({
+      "rex block call -b block:escaped format": () => ({
+        stdout: JSON.stringify({ content: "head\n", id: 7, total: 20_000, eof: false }),
+      }),
+      "rex block call -b block:escaped blob_read": () => ({
+        stdout: JSON.stringify({ id: 7, data: "esc1\nesc2\nesc3\n", total: 20_000, eof: true }),
+      }),
+      "rex block call -b block:multi format": () => ({
+        stdout: JSON.stringify({ content: "head\n", id: 9, total: 100_000, eof: false }),
+      }),
+      "rex block call -b block:multi blob_read": () => {
+        chunkCalls++;
+        if (chunkCalls === 1) {
+          return { stdout: JSON.stringify({ id: 9, data: "mid1\nmid2\n", total: 100_000, eof: false }) };
+        }
+        return { stdout: JSON.stringify({ id: 9, data: "end1\nend2\n", total: 100_000, eof: true }) };
+      },
+      "rex block call -b block:failblob format": () => ({
+        stdout: JSON.stringify({ content: "stale-head\n", id: 11, total: 100_000, eof: false }),
+      }),
+      "rex block call -b block:failblob blob_read": () => ({ code: 1, stderr: "not_found" }),
+      "rex capture -b block:failblob": () => ({ stdout: "fb1\nfb2\nfb3\n" }),
+    });
+
+    const adapter = new RexAdapter({ runner: f.run });
+    // Case 1: id set even when total <= 32768 -> must read tail via blob_read
+    expect(await adapter.capturePane("block:escaped", 2)).toBe("esc2\nesc3");
+    // Case 2: multi-chunk blob_read -> loops until eof: true
+    expect(await adapter.capturePane("block:multi", 2)).toBe("end1\nend2");
+    expect(chunkCalls).toBe(2);
+    // Case 3: blob_read fails -> falls back to rex capture instead of returning stale head
+    expect(await adapter.capturePane("block:failblob", 2)).toBe("fb2\nfb3");
   });
 
   it("reconnects rex events with backoff after exit and cancels timer on unsubscribe", async () => {
@@ -525,5 +561,16 @@ describe("RexAdapter optimizations & polish", () => {
     expect(emitted[1]).toContain("state=blocked:kind=permission:app=pi");
     expect(emitted[2]).toBe("\x1b]7501;state=idle:app=pi\x1b\\");
     expect(emitted[3]).toBe("\x1b]7501;state=clear:app=pi\x1b\\");
+
+    // Multi-byte UTF-8 boundary truncation must never emit invalid UTF-8
+    const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
+    for (const msg of ["a".repeat(511) + "é", "a".repeat(510) + "🚀", "a".repeat(511) + "—"]) {
+      const seq = formatOsc7501({ state: "working", app: "pi", msg });
+      const b64 = /msg=([A-Za-z0-9+/=]+)/.exec(seq)?.[1];
+      expect(b64).toBeTruthy();
+      const raw = Buffer.from(b64!, "base64");
+      expect(raw.length).toBeLessThanOrEqual(512);
+      expect(() => strictUtf8.decode(raw)).not.toThrow();
+    }
   });
 });

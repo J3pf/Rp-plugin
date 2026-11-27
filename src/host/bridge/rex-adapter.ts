@@ -95,13 +95,27 @@ function normalizeBinaryToken(raw: string | undefined | null): string {
   return path.basename(trimmed).replace(/\.(?:exe|cmd|bat)$/i, "").toLowerCase();
 }
 
+function extractCmdlineExecTokens(cmdline?: readonly string[] | null): string[] {
+  if (!Array.isArray(cmdline) || cmdline.length === 0) return [];
+  const out: string[] = [];
+  for (let i = 0; i < cmdline.length && out.length < 3; i++) {
+    const raw = cmdline[i]!;
+    if (!raw || raw.startsWith("-")) continue;
+    // Skip values of flags that take an argument (e.g. `--conversation <id>` or `-r <mod>`)
+    if (i > 0 && cmdline[i - 1]!.startsWith("-") && !cmdline[i - 1]!.includes("=")) continue;
+    const tok = normalizeBinaryToken(raw);
+    if (tok) out.push(tok);
+  }
+  return out;
+}
+
 export function detectRexAgentKind(
   proc: RexProcessInfo | null,
   records: readonly RexProgramStatusRecord[],
   blockLabel?: string | null,
   cmdline?: readonly string[] | null,
 ): string | null {
-  const cmdTokens = Array.isArray(cmdline) ? cmdline.map((arg) => normalizeBinaryToken(arg)).filter(Boolean) : [];
+  const cmdTokens = extractCmdlineExecTokens(cmdline);
   const procTokens = [
     normalizeBinaryToken(proc?.foreground?.name),
     normalizeBinaryToken(proc?.foreground?.argv0),
@@ -447,28 +461,50 @@ export class RexAdapter implements MultiplexerAdapter {
     if (fmtRes.code === 0) {
       const fmt = parseJsonSafe<{ content?: string; id?: number; total?: number; eof?: boolean }>(fmtRes.stdout);
       if (fmt && typeof fmt.content === "string") {
-        let rawText = fmt.content;
-        if (typeof fmt.id === "number" && typeof fmt.total === "number" && fmt.total > CAPTURE_TAIL_BYTES) {
-          const offset = Math.max(0, fmt.total - CAPTURE_TAIL_BYTES);
-          const blobReq = JSON.stringify({ id: fmt.id, offset, max_bytes: CAPTURE_TAIL_BYTES });
+        if (typeof fmt.id !== "number") {
+          const allLines = fmt.content.replace(/\r?\n$/, "").split(/\r?\n/);
+          return allLines.slice(-maxLines).join("\n");
+        }
+
+        // `id` is present whenever more scrollback remains (including when JSON escaping exceeded `max_bytes`).
+        // Jump straight to the tail and read until `eof === true` so newest lines are never truncated.
+        let offset =
+          typeof fmt.total === "number"
+            ? Math.max(0, fmt.total - CAPTURE_TAIL_BYTES)
+            : Buffer.byteLength(fmt.content, "utf8");
+        const blobMaxBytes = CAPTURE_TAIL_BYTES * 4;
+        let tailText = "";
+        let reachedEof = false;
+        for (let iter = 0; iter < 8; iter++) {
+          const blobReq = JSON.stringify({ id: fmt.id, offset, max_bytes: blobMaxBytes });
           const blobRes = await this.runner(
             "rex",
             [...this.serverArgs(), "block", "call", ...this.scopeArgs(paneId), "blob_read", blobReq],
             { timeoutMs: 3_000 },
           );
-          if (blobRes.code === 0) {
-            const blob = parseJsonSafe<{ data?: string }>(blobRes.stdout);
-            if (typeof blob?.data === "string") {
-              rawText = blob.data;
-            }
+          if (blobRes.code !== 0) break;
+          const blob = parseJsonSafe<{ data?: string; eof?: boolean; total?: number }>(blobRes.stdout);
+          if (!blob || typeof blob.data !== "string") break;
+          tailText += blob.data;
+          if (tailText.length > CAPTURE_TAIL_BYTES * 2) {
+            tailText = tailText.slice(-CAPTURE_TAIL_BYTES * 2);
           }
+          if (blob.eof) {
+            reachedEof = true;
+            break;
+          }
+          const advanced = Buffer.byteLength(blob.data, "utf8");
+          if (advanced <= 0) break;
+          offset += advanced;
         }
-        const allLines = rawText.replace(/\r?\n$/, "").split(/\r?\n/);
-        return allLines.slice(-maxLines).join("\n");
+        if (reachedEof) {
+          const allLines = tailText.replace(/\r?\n$/, "").split(/\r?\n/);
+          return allLines.slice(-maxLines).join("\n");
+        }
       }
     }
 
-    // Fallback for older servers where `format` is unavailable
+    // Fallback when `format` is unavailable or `blob_read` could not reach EOF
     const res = await this.runner(
       "rex",
       [...this.serverArgs(), "capture", ...this.scopeArgs(paneId), "--trim", "--unwrap"],
@@ -560,7 +596,7 @@ export class RexAdapter implements MultiplexerAdapter {
         if (closed) return;
         buf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
         let nl = buf.indexOf("\n");
-        while (nl !== -1) {
+        while (nl !== -1 && !closed) {
           const line = buf.slice(0, nl).trim();
           buf = buf.slice(nl + 1);
           if (line) {

@@ -18,9 +18,13 @@ function encodeMsg(raw) {
         return null;
     let buf = Buffer.from(singleLine, "utf8");
     if (buf.length > MAX_MSG_BYTES) {
-        buf = buf.subarray(0, MAX_MSG_BYTES);
+        let end = MAX_MSG_BYTES;
+        while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+            end--;
+        }
+        buf = buf.subarray(0, end);
     }
-    return buf.toString("base64");
+    return buf.length > 0 ? buf.toString("base64") : null;
 }
 export function formatOsc7501(payload) {
     const parts = [`state=${payload.state}`];
