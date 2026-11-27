@@ -269,7 +269,7 @@ export class HostConnection {
       machineId: this.o.machineId,
       hostname: os.hostname(),
       roots: this.o.cfg.roots,
-      backends: { herdr: rep.herdr, tmux: rep.tmux, wt: rep.wt, console: rep.console },
+      backends: { herdr: rep.herdr, rex: rep.rex, tmux: rep.tmux, wt: rep.wt, console: rep.console },
       ...(def ? { defaultBackend: def } : {}),
       launchers: Object.keys(this.o.cfg.launchers),
       defaultLauncher: this.o.cfg.defaultLauncher,
@@ -354,7 +354,7 @@ export class HostConnection {
             cwd: String(d.cwd ?? ""),
             name: typeof d.name === "string" ? d.name : undefined,
             launcher: typeof d.launcher === "string" ? d.launcher : undefined,
-            backend: ["herdr", "tmux", "wt", "console"].includes(d.backend) ? d.backend : undefined,
+            backend: ["herdr", "rex", "tmux", "wt", "console"].includes(d.backend) ? d.backend : undefined,
             herdrTarget: parseTarget(d.herdrTarget),
             sessionId: typeof d.sessionId === "string" && d.sessionId.trim() ? d.sessionId.trim() : undefined,
           });
@@ -363,6 +363,7 @@ export class HostConnection {
             backend: rec.backend,
             herdr: rec.herdr?.paneId ? { workspaceId: rec.herdr.workspaceId ?? "", paneId: rec.herdr.paneId } : null,
             tmuxSession: rec.tmuxSession,
+            ...(rec.rex ? { rex: rec.rex } : {}),
           });
         }
         case "host.kill":

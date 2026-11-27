@@ -3,7 +3,7 @@ import path from "node:path";
 import { atomicWriteFileSync } from "../shared/util.ts";
 import { expandHome, hostConfigPath } from "../shared/platform.ts";
 
-export type BackendName = "herdr" | "tmux" | "wt" | "console";
+export type BackendName = "herdr" | "rex" | "tmux" | "wt" | "console";
 export type BackendSetting = "auto" | BackendName;
 
 export interface HostConfig {
@@ -12,6 +12,7 @@ export interface HostConfig {
   launchers: Record<string, string>;
   defaultLauncher: string;
   herdrSession: string | null;
+  rexServer?: string | null;
   quotaEnabled: boolean;
   quotaCommand: string;
   quotaIntervalSec: number;
@@ -23,12 +24,13 @@ export const DEFAULT_HOST_CONFIG: HostConfig = {
   launchers: { "gentle-shell": "gentle-shell", pi: "pi", agy: "agy", claude: "claude", codex: "codex" },
   defaultLauncher: "gentle-shell",
   herdrSession: null,
+  rexServer: null,
   quotaEnabled: true,
   quotaCommand: "piquota --json",
   quotaIntervalSec: 300,
 };
 
-const BACKENDS: BackendSetting[] = ["auto", "herdr", "tmux", "wt", "console"];
+const BACKENDS: BackendSetting[] = ["auto", "herdr", "rex", "tmux", "wt", "console"];
 
 export function normalizeHostConfig(raw: any, home?: string): HostConfig {
   const r = raw && typeof raw === "object" ? raw : {};
@@ -48,6 +50,7 @@ export function normalizeHostConfig(raw: any, home?: string): HostConfig {
     launchers,
     defaultLauncher,
     herdrSession: typeof r.herdrSession === "string" && r.herdrSession ? r.herdrSession : null,
+    rexServer: typeof r.rexServer === "string" && r.rexServer.trim() ? r.rexServer.trim() : null,
     quotaEnabled,
     quotaCommand,
     quotaIntervalSec,

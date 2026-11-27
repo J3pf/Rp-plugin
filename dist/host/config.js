@@ -8,11 +8,12 @@ export const DEFAULT_HOST_CONFIG = {
     launchers: { "gentle-shell": "gentle-shell", pi: "pi", agy: "agy", claude: "claude", codex: "codex" },
     defaultLauncher: "gentle-shell",
     herdrSession: null,
+    rexServer: null,
     quotaEnabled: true,
     quotaCommand: "piquota --json",
     quotaIntervalSec: 300,
 };
-const BACKENDS = ["auto", "herdr", "tmux", "wt", "console"];
+const BACKENDS = ["auto", "herdr", "rex", "tmux", "wt", "console"];
 export function normalizeHostConfig(raw, home) {
     const r = raw && typeof raw === "object" ? raw : {};
     const d = DEFAULT_HOST_CONFIG;
@@ -34,6 +35,7 @@ export function normalizeHostConfig(raw, home) {
         launchers,
         defaultLauncher,
         herdrSession: typeof r.herdrSession === "string" && r.herdrSession ? r.herdrSession : null,
+        rexServer: typeof r.rexServer === "string" && r.rexServer.trim() ? r.rexServer.trim() : null,
         quotaEnabled,
         quotaCommand,
         quotaIntervalSec,

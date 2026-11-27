@@ -292,11 +292,12 @@ export interface HostHelloBody {
   roots: string[];
   backends: {
     herdr: string | null;
+    rex?: string | null;
     tmux: string | null;
     wt?: boolean;
     console?: boolean;
   };
-  defaultBackend?: "herdr" | "tmux" | "wt" | "console";
+  defaultBackend?: "herdr" | "rex" | "tmux" | "wt" | "console";
   launchers: string[];
   defaultLauncher?: string;
   quotas?: MachineQuota[];

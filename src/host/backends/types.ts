@@ -12,11 +12,18 @@ export interface SpawnRequest {
   sessionId?: string;
 }
 
+export interface RexSpawnLocation {
+  sessionId: string;
+  windowId?: string | null;
+  blockId: string;
+}
+
 export interface SpawnRecord {
   spawnId: string;
   backend: BackendName;
   herdr: { workspaceId: string | null; tabId?: string | null; paneId: string; ownsWorkspace?: boolean } | null;
   tmuxSession: string | null;
+  rex?: RexSpawnLocation | null;
   createdAt: number;
   name?: string;
 }
@@ -33,4 +40,5 @@ export interface BackendDeps {
   run: Runner;
   platform: NodeJS.Platform;
   herdrSession: string | null;
+  rexServer?: string | null;
 }

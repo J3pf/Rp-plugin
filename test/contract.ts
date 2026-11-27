@@ -197,8 +197,14 @@ export const validators: Record<string, (d: any) => string[]> = {
         machineId: isStr,
         hostname: isStr,
         roots: arrayOf(isStr),
-        backends: (v) => isObj(v) && "herdr" in v && "tmux" in v && isBool(v.wt) && isBool(v.console),
-        defaultBackend: oneOf("herdr", "tmux", "wt", "console"),
+        backends: (v) =>
+          isObj(v) &&
+          "herdr" in v &&
+          "tmux" in v &&
+          (!("rex" in v) || v.rex === null || isStr(v.rex)) &&
+          isBool(v.wt) &&
+          isBool(v.console),
+        defaultBackend: oneOf("herdr", "rex", "tmux", "wt", "console"),
         launchers: arrayOf(isStr),
         defaultLauncher: isStr,
         quotas: arrayOf(isMachineQuota),
@@ -221,11 +227,19 @@ export const validators: Record<string, (d: any) => string[]> = {
       d,
       {
         spawnId: isStr,
-        backend: oneOf("herdr", "tmux", "wt", "console"),
+        backend: oneOf("herdr", "rex", "tmux", "wt", "console"),
         herdr: nullable((v) => isObj(v) && typeof v.workspaceId === "string" && isStr(v.paneId)),
         tmuxSession: nullable(isStr),
+        rex: nullable(
+          (v) =>
+            isObj(v) &&
+            isStr(v.sessionId) &&
+            (v.windowId === undefined || v.windowId === null || isStr(v.windowId)) &&
+            isStr(v.blockId),
+        ),
       },
       "host.spawned",
+      ["rex"],
     ),
   "host.git_diff.result": (d) =>
     check(

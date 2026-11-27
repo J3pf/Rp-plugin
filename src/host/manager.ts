@@ -1,4 +1,4 @@
-// Spawns and tracks agents created from the phone; picks the backend (herdr > tmux/wt > console).
+// Spawns and tracks agents created from the phone; picks the backend (herdr > rex > tmux/wt > console).
 import fs from "node:fs";
 import path from "node:path";
 import { newId, type MachineQuota } from "../shared/protocol.ts";
@@ -7,6 +7,7 @@ import { configDir } from "../shared/platform.ts";
 import type { BackendName, HostConfig } from "./config.ts";
 import type { Backend, HerdrTarget, SpawnRecord } from "./backends/types.ts";
 import { HerdrBackend } from "./backends/herdr.ts";
+import { RexBackend } from "./backends/rex.ts";
 import { TmuxBackend } from "./backends/tmux.ts";
 import { ConsoleBackend, WindowsTerminalBackend } from "./backends/windows.ts";
 import { run as realRun, type Runner } from "./runner.ts";
@@ -15,6 +16,7 @@ import { QuotaCollector } from "./quota.ts";
 
 export interface BackendReport {
   herdr: string | null;
+  rex: string | null;
   tmux: string | null;
   wt: boolean;
   console: boolean;
@@ -52,12 +54,13 @@ export class HostManager {
   ) {
     const run = opts.run ?? realRun;
     const platform = opts.platform ?? process.platform;
-    const deps = { run, platform, herdrSession: cfg.herdrSession };
+    const deps = { run, platform, herdrSession: cfg.herdrSession, rexServer: cfg.rexServer };
     this.platform = platform;
     this.onPaneClosed = opts.onPaneClosed;
     this.onSpawn = opts.onSpawn;
     this.backends = {
       herdr: new HerdrBackend(deps),
+      rex: new RexBackend(deps),
       tmux: new TmuxBackend(deps),
       wt: new WindowsTerminalBackend(deps),
       console: new ConsoleBackend(deps),
@@ -107,28 +110,36 @@ export class HostManager {
 
   async detect(force = false): Promise<BackendReport> {
     if (this.report && !force) return this.report;
-    const [herdr, tmux, wt, con] = await Promise.all([
+    const [herdr, rex, tmux, wt, con] = await Promise.all([
       this.backends.herdr.detect(),
+      this.backends.rex.detect(),
       this.backends.tmux.detect(),
       this.backends.wt.detect(),
       this.backends.console.detect(),
     ]);
-    this.report = { herdr: herdr ? String(herdr) : null, tmux: tmux ? String(tmux) : null, wt: !!wt, console: !!con };
+    this.report = {
+      herdr: herdr ? String(herdr) : null,
+      rex: rex ? String(rex) : null,
+      tmux: tmux ? String(tmux) : null,
+      wt: !!wt,
+      console: !!con,
+    };
     return this.report;
   }
 
-  /** `auto`: herdr if present; else tmux on Linux/macOS, Windows Terminal then console on Windows. */
+  /** `auto`: herdr if present; else rex; else tmux on Linux/macOS, Windows Terminal then console on Windows. */
   async resolveBackend(requested?: BackendName): Promise<BackendName> {
     const rep = await this.detect();
-    const avail = (b: BackendName) => (b === "herdr" ? !!rep.herdr : b === "tmux" ? !!rep.tmux : b === "wt" ? rep.wt : rep.console);
+    const avail = (b: BackendName) =>
+      b === "herdr" ? !!rep.herdr : b === "rex" ? !!rep.rex : b === "tmux" ? !!rep.tmux : b === "wt" ? rep.wt : rep.console;
     const want = requested ?? (this.cfg.backend === "auto" ? undefined : this.cfg.backend);
     if (want) {
       if (!avail(want)) throw new HostError("bad_request", `backend "${want}" is not available on this machine`);
       return want;
     }
-    const order: BackendName[] = this.platform === "win32" ? ["herdr", "wt", "console"] : ["herdr", "tmux"];
+    const order: BackendName[] = this.platform === "win32" ? ["herdr", "rex", "wt", "console"] : ["herdr", "rex", "tmux"];
     const found = order.find(avail);
-    if (!found) throw new HostError("internal", "no backend available (install herdr or tmux ≥ 3.2)");
+    if (!found) throw new HostError("internal", "no backend available (install herdr, rex, or tmux ≥ 3.2)");
     return found;
   }
 
