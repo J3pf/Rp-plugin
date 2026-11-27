@@ -12,6 +12,7 @@ import { Forwarder } from "./forwarder.js";
 import { buildSnapshotEntries } from "./snapshot.js";
 import { StatusTracker } from "./status.js";
 import { HerdrBlocker, herdrHello } from "./herdr.js";
+import { Osc7501Emitter } from "./osc7501.js";
 import { Broker } from "./prompts/broker.js";
 import { Classifier } from "./prompts/classify.js";
 import { installMirror } from "./prompts/mirror.js";
@@ -62,6 +63,7 @@ export class Runtime {
     inputWaiters = [];
     gate;
     herdrBlocker;
+    osc7501;
     everConnected = false;
     lastCtx;
     detectTheme;
@@ -87,8 +89,15 @@ export class Runtime {
         this.allowed = allowedFromBranch(branch);
         this.currentTodos = replayTodoBranch(branch);
         this.herdrBlocker = new HerdrBlocker(pi.events, !!env.herdr);
+        this.osc7501 = new Osc7501Emitter({ app: env.launcher === "gentle-shell" ? "gentle-shell" : "pi" });
         this.detectTheme = opts.detectTheme ?? (() => detectActiveTheme());
-        this.statuses = new StatusTracker((status, detail) => this.conn.send("agent.status", { status, ...(detail ? { detail } : {}) }), (items) => {
+        this.statuses = new StatusTracker((status, detail) => {
+            this.conn.send("agent.status", { status, ...(detail ? { detail } : {}) });
+            const openPrompt = status === "waiting_input" ? this.broker.openPrompts()[0] : undefined;
+            const kind = openPrompt?.category === "permission" ? "permission" : "question";
+            const msg = this.cfg.redactContent ? undefined : (openPrompt?.title || detail || undefined);
+            this.osc7501.emitStatus(status, msg, status === "waiting_input" ? kind : undefined);
+        }, (items) => {
             const filtered = this.filterStatuses(items);
             if (Object.keys(filtered).length || !this.cfg.redactContent) {
                 this.conn.send("agent.statuses", { items: filtered });
@@ -234,6 +243,7 @@ export class Runtime {
             this.subagents.dispose();
             this.statuses.dispose();
             this.mirror.uninstall();
+            this.osc7501.clear();
             if (shouldSendClosed) {
                 this.conn.sendDirect("agent.closed", { reason: "pane_closed" });
             }

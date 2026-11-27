@@ -18,6 +18,7 @@ import {
   mapRexProgramStatus,
   type RexEventsChild,
 } from "../src/host/bridge/rex-adapter.ts";
+import { Osc7501Emitter, formatOsc7501, shouldEmitOsc7501 } from "../src/extension/osc7501.ts";
 import { validateEnvelope } from "./contract.ts";
 import { waitUntil } from "./helpers.ts";
 
@@ -353,5 +354,176 @@ describe("HerdrAgentBridge multi-adapter with RexAdapter", () => {
     } finally {
       bridge.stop();
     }
+  });
+});
+
+describe("RexAdapter optimizations & polish", () => {
+  it("uses bounded format + blob_read tail seek in capturePane without reading full scrollback", async () => {
+    const f = fakeRun({
+      "rex --autostart=false ls --json": () => ({
+        stdout: JSON.stringify({ sessions: [{ session_id: "session:s1", label: "work" }] }),
+      }),
+      "rex block ls -s session:s1 --json": () => ({
+        stdout: JSON.stringify({
+          blocks: [
+            {
+              block_id: "block:small",
+              label: "claude",
+              creator_name: "com.superlogical.terminal",
+              window_id: "window:w1",
+            },
+            {
+              block_id: "block:huge",
+              label: "codex",
+              creator_name: "com.superlogical.terminal",
+              window_id: "window:w1",
+            },
+          ],
+        }),
+      }),
+      "rex block call -s session:s1 -b block:small process": () => ({
+        stdout: JSON.stringify({ last_exit: null, foreground: { pid: 1, name: "claude", cwd: "/repo" } }),
+      }),
+      "rex block call -s session:s1 -b block:small program_status": () => ({ stdout: JSON.stringify({ records: [] }) }),
+      "rex block call -s session:s1 -b block:huge process": () => ({
+        stdout: JSON.stringify({ last_exit: null, foreground: { pid: 2, name: "codex", cwd: "/repo" } }),
+      }),
+      "rex block call -s session:s1 -b block:huge program_status": () => ({ stdout: JSON.stringify({ records: [] }) }),
+      "rex block call -s session:s1 -b block:small format": () => ({
+        stdout: JSON.stringify({ content: "l1\nl2\nl3\n", eof: true }),
+      }),
+      "rex block call -s session:s1 -b block:huge format": () => ({
+        stdout: JSON.stringify({ content: "head-only", id: 9, total: 100_000, eof: false }),
+      }),
+      "rex block call -s session:s1 -b block:huge blob_read": () => ({
+        stdout: JSON.stringify({ id: 9, data: "tail1\ntail2\ntail3\n", total: 100_000, eof: true }),
+      }),
+    });
+
+    const adapter = new RexAdapter({ runner: f.run });
+    await adapter.listAgents();
+
+    expect(await adapter.capturePane("block:small", 2)).toBe("l2\nl3");
+    expect(f.calls.some((c) => c.args.includes("capture"))).toBe(false);
+
+    expect(await adapter.capturePane("block:huge", 2)).toBe("tail2\ntail3");
+    const blobCall = f.calls.find((c) => c.args.includes("blob_read"));
+    expect(blobCall).toBeTruthy();
+    const blobArgs = JSON.parse(blobCall!.args[blobCall!.args.length - 1]!);
+    expect(blobArgs).toEqual({ id: 9, offset: 100_000 - 32_768, max_bytes: 32_768 });
+  });
+
+  it("reconnects rex events with backoff after exit and cancels timer on unsubscribe", async () => {
+    const children: Array<{ child: RexEventsChild; stdout: PassThrough; killed: boolean }> = [];
+    const adapter = new RexAdapter({
+      runner: fakeRun().run,
+      eventReconnectBaseMs: 25,
+      spawnEvents: () => {
+        const stdout = new PassThrough();
+        const entry = {
+          stdout,
+          killed: false,
+          child: Object.assign(new EventEmitter(), {
+            stdout,
+            kill: () => {
+              entry.killed = true;
+              return true;
+            },
+          }) as RexEventsChild,
+        };
+        children.push(entry);
+        return entry.child;
+      },
+    });
+
+    let changes = 0;
+    const unsub = adapter.subscribe(() => {
+      changes++;
+    });
+    expect(children).toHaveLength(1);
+    children[0]!.child.emit("exit", 1, null);
+
+    await waitUntil(() => children.length === 2, 1_000);
+    children[1]!.stdout.write('{"type":"program_status_changed"}\n');
+    expect(changes).toBe(1);
+
+    unsub();
+    expect(children[1]!.killed).toBe(true);
+    children[1]!.child.emit("exit", 0, null);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(children).toHaveLength(2);
+  });
+
+  it("detects node-wrapped agents via cmdline fallback and returns agent_blocked when OSC 7501 is blocked", async () => {
+    const f = fakeRun({
+      "rex --autostart=false ls --json": () => ({
+        stdout: JSON.stringify({ sessions: [{ session_id: "session:s1", label: "dev" }] }),
+      }),
+      "rex block ls -s session:s1 --json": () => ({
+        stdout: JSON.stringify({
+          blocks: [
+            {
+              block_id: "block:node1",
+              label: "shell",
+              creator_name: "com.superlogical.terminal",
+              window_id: "window:w1",
+            },
+          ],
+        }),
+      }),
+      "rex block call -s session:s1 -b block:node1 process": () => ({
+        stdout: JSON.stringify({
+          last_exit: null,
+          foreground: { pid: 7777, name: "node", argv0: "node", cwd: "/repo" },
+        }),
+      }),
+      "rex block call -s session:s1 -b block:node1 program_status": () => ({
+        stdout: JSON.stringify({
+          records: [{ state: "blocked", kind: "permission", msg: "Allow bash?", updated_at: "2026-11-27T10:00:00Z" }],
+        }),
+      }),
+    });
+
+    const adapter = new RexAdapter({
+      runner: f.run,
+      readCmdline: (pid) => (pid === 7777 ? ["node", "/home/u/.local/bin/agy", "--conversation", "conv-12345678"] : null),
+    });
+    const res = await adapter.listAgents();
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.agents).toHaveLength(1);
+    expect(res.agents[0]).toMatchObject({
+      agent: "agy",
+      sessionId: "conv-12345678",
+      status: "waiting_input",
+      paneId: "block:node1",
+    });
+
+    // Blocked agent should reject prompt with agent_blocked instead of typing into the dialog
+    expect(await adapter.deliverPrompt("block:node1", "hello")).toEqual({ ok: false, error: "agent_blocked" });
+  });
+
+  it("formats and emits OSC 7501 sequences for Rex and Ghostty only when TTY is enabled", () => {
+    expect(shouldEmitOsc7501({ REX_BLOCK: "block:1" }, true)).toBe(true);
+    expect(shouldEmitOsc7501({ TERM_PROGRAM: "rex" }, true)).toBe(true);
+    expect(shouldEmitOsc7501({ TERM_PROGRAM: "ghostty" }, true)).toBe(true);
+    expect(shouldEmitOsc7501({ REX_BLOCK: "block:1" }, false)).toBe(false);
+    expect(shouldEmitOsc7501({ TERM_PROGRAM: "xterm" }, true)).toBe(false);
+
+    const encoded = formatOsc7501({ state: "blocked", kind: "permission", app: "pi", msg: "Allow rm?" });
+    expect(encoded).toBe(`\x1b]7501;state=blocked:kind=permission:app=pi:msg=${Buffer.from("Allow rm?", "utf8").toString("base64")}\x1b\\`);
+
+    const emitted: string[] = [];
+    const emitter = new Osc7501Emitter({ enabled: true, write: (s) => emitted.push(s) });
+    emitter.emitStatus("working", "Running tests");
+    emitter.emitStatus("working", "Running tests"); // deduplicated
+    emitter.emitStatus("waiting_input", "Allow rm?", "permission");
+    emitter.emitStatus("idle");
+    emitter.clear();
+    expect(emitted).toHaveLength(4);
+    expect(emitted[0]).toContain("state=working:app=pi");
+    expect(emitted[1]).toContain("state=blocked:kind=permission:app=pi");
+    expect(emitted[2]).toBe("\x1b]7501;state=idle:app=pi\x1b\\");
+    expect(emitted[3]).toBe("\x1b]7501;state=clear:app=pi\x1b\\");
   });
 });

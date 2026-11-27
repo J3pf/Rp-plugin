@@ -1,8 +1,14 @@
 // Superlogical Rex multiplexer adapter: discovery via `rex ls` / `block ls` / `process` + OSC 7501 `program_status`,
 // real-time updates via `rex events --all --json`, and input/capture/close via `rex send` / `send-key` / `capture` / `block close`.
 import { spawn as nodeSpawn } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { SAFE_CONV_ID_RE } from "../../shared/util.js";
+const CAPTURE_TAIL_BYTES = 32_768;
+const INSPECT_CONCURRENCY = 6;
+const DEFAULT_EVENT_RECONNECT_BASE_MS = 5_000;
+const MAX_EVENT_RECONNECT_MS = 60_000;
+const RUNTIME_WRAPPERS = new Set(["node", "nodejs", "bun", "deno", "python", "python3", "uv", "ruby", "env"]);
 const KNOWN_EXTERNAL_AGENTS = {
     claude: "claude",
     "claude-code": "claude",
@@ -37,7 +43,8 @@ function normalizeBinaryToken(raw) {
         return "";
     return path.basename(trimmed).replace(/\.(?:exe|cmd|bat)$/i, "").toLowerCase();
 }
-export function detectRexAgentKind(proc, records, blockLabel) {
+export function detectRexAgentKind(proc, records, blockLabel, cmdline) {
+    const cmdTokens = Array.isArray(cmdline) ? cmdline.map((arg) => normalizeBinaryToken(arg)).filter(Boolean) : [];
     const procTokens = [
         normalizeBinaryToken(proc?.foreground?.name),
         normalizeBinaryToken(proc?.foreground?.argv0),
@@ -47,6 +54,7 @@ export function detectRexAgentKind(proc, records, blockLabel) {
         normalizeBinaryToken(proc?.child?.argv0),
         normalizeBinaryToken(proc?.child?.path),
         normalizeBinaryToken(proc?.child?.invoked_path),
+        ...cmdTokens,
     ].filter(Boolean);
     if (procTokens.some((t) => t === "pi" || t === "gentle-shell")) {
         return null;
@@ -70,6 +78,33 @@ export function detectRexAgentKind(proc, records, blockLabel) {
         }
     }
     return null;
+}
+function defaultReadLinuxCmdline(pid) {
+    if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 0)
+        return null;
+    try {
+        const raw = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
+        const parts = raw.split("\0").filter(Boolean);
+        return parts.length ? parts : null;
+    }
+    catch {
+        return null;
+    }
+}
+async function mapWithConcurrency(items, limit, fn) {
+    if (items.length === 0)
+        return [];
+    const results = new Array(items.length);
+    let nextIdx = 0;
+    const workerCount = Math.min(Math.max(1, limit), items.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+        while (nextIdx < items.length) {
+            const idx = nextIdx++;
+            results[idx] = await fn(items[idx]);
+        }
+    });
+    await Promise.all(workers);
+    return results;
 }
 function statusPriority(state) {
     switch (state.toLowerCase()) {
@@ -160,10 +195,16 @@ export class RexAdapter {
     session;
     runner;
     spawnEventsFn;
+    readCmdlineFn;
+    eventReconnectBaseMs;
     blockSessionMap = new Map();
+    blockStatusMap = new Map();
+    wakeEventReconnect = null;
     constructor(opts) {
         this.runner = opts.runner;
         this.session = opts.rexServer ?? null;
+        this.readCmdlineFn = opts.readCmdline ?? defaultReadLinuxCmdline;
+        this.eventReconnectBaseMs = Math.max(10, opts.eventReconnectBaseMs ?? DEFAULT_EVENT_RECONNECT_BASE_MS);
         this.spawnEventsFn =
             opts.spawnEvents ??
                 ((cmd, args) => nodeSpawn(cmd, args, {
@@ -178,6 +219,15 @@ export class RexAdapter {
         const sid = this.blockSessionMap.get(paneId);
         return sid ? ["-s", sid, "-b", paneId] : ["-b", paneId];
     }
+    readWrapperCmdline(proc) {
+        const candidate = proc?.foreground ?? proc?.child;
+        if (!candidate || typeof candidate.pid !== "number")
+            return null;
+        const tok = normalizeBinaryToken(candidate.name || candidate.argv0 || candidate.path);
+        if (!tok || !RUNTIME_WRAPPERS.has(tok))
+            return null;
+        return this.readCmdlineFn(candidate.pid);
+    }
     async listAgents() {
         const lsRes = await this.runner("rex", [...this.serverArgs(), "--autostart=false", "ls", "--json"], {
             timeoutMs: 5_000,
@@ -190,63 +240,79 @@ export class RexAdapter {
         if (!lsParsed || typeof lsParsed !== "object") {
             return { ok: false, detail: "invalid JSON from rex ls" };
         }
+        // If Rex server just came online while event stream was backing off, reconnect immediately.
+        this.wakeEventReconnect?.();
         const sessions = Array.isArray(lsParsed.sessions) ? lsParsed.sessions : [];
+        const validSessions = sessions
+            .map((s) => ({
+            sessionId: typeof s?.session_id === "string" ? s.session_id : "",
+            sessionLabel: typeof s?.label === "string" ? s.label : null,
+        }))
+            .filter((s) => s.sessionId && !s.sessionId.startsWith("-"));
         const nextBlockSessionMap = new Map();
-        const discovered = [];
-        for (const s of sessions) {
-            const sessionId = typeof s?.session_id === "string" ? s.session_id : "";
-            if (!sessionId || sessionId.startsWith("-"))
-                continue;
-            const sessionLabel = typeof s?.label === "string" ? s.label : null;
+        const nextBlockStatusMap = new Map();
+        const sessionBlocks = await mapWithConcurrency(validSessions, INSPECT_CONCURRENCY, async ({ sessionId, sessionLabel }) => {
             const blkRes = await this.runner("rex", [...this.serverArgs(), "block", "ls", "-s", sessionId, "--json"], {
                 timeoutMs: 5_000,
             });
             if (blkRes.code !== 0)
-                continue;
+                return [];
             const blkParsed = parseJsonSafe(blkRes.stdout);
             const blocks = Array.isArray(blkParsed?.blocks) ? blkParsed.blocks : [];
-            const terminalBlocks = blocks.filter((b) => typeof b?.block_id === "string" && b.block_id && !b.block_id.startsWith("-") && b.creator_name === "com.superlogical.terminal");
-            const inspected = await Promise.all(terminalBlocks.map(async (blk) => {
-                const blockId = blk.block_id;
-                nextBlockSessionMap.set(blockId, sessionId);
-                const [procRes, statusRes] = await Promise.all([
-                    this.runner("rex", [...this.serverArgs(), "block", "call", "-s", sessionId, "-b", blockId, "process"], {
-                        timeoutMs: 3_000,
-                    }),
-                    this.runner("rex", [...this.serverArgs(), "block", "call", "-s", sessionId, "-b", blockId, "program_status"], {
-                        timeoutMs: 3_000,
-                    }),
-                ]);
-                const proc = procRes.code === 0 ? parseJsonSafe(procRes.stdout) : null;
-                if (proc && proc.last_exit !== null && proc.last_exit !== undefined && !proc.foreground)
-                    return null;
-                const statusObj = statusRes.code === 0 ? parseJsonSafe(statusRes.stdout) : null;
-                const records = Array.isArray(statusObj?.records) ? statusObj.records : [];
-                const agent = detectRexAgentKind(proc, records, blk.label);
-                if (!agent)
-                    return null;
-                const mapped = mapRexProgramStatus(records);
-                const cwd = proc?.foreground?.cwd || proc?.child?.cwd || process.cwd();
-                const title = mapped.title || (typeof blk.label === "string" && blk.label !== "shell" ? blk.label : sessionLabel);
-                const convId = extractConversationId(title, blk.label, sessionLabel);
-                return {
-                    agent,
-                    sessionId: convId,
-                    status: mapped.status,
-                    cwd,
-                    paneId: blockId,
-                    tabId: typeof blk.window_id === "string" ? blk.window_id : null,
-                    workspaceId: sessionId,
-                    title,
-                    stateChangeSeq: mapped.stateChangeSeq,
-                };
-            }));
-            for (const item of inspected) {
-                if (item)
-                    discovered.push(item);
+            return blocks
+                .filter((b) => typeof b?.block_id === "string" &&
+                b.block_id &&
+                !b.block_id.startsWith("-") &&
+                b.creator_name === "com.superlogical.terminal")
+                .map((blk) => ({ sessionId, sessionLabel, blk }));
+        });
+        const flatBlocks = sessionBlocks.flat();
+        const inspected = await mapWithConcurrency(flatBlocks, INSPECT_CONCURRENCY, async ({ sessionId, sessionLabel, blk }) => {
+            const blockId = blk.block_id;
+            nextBlockSessionMap.set(blockId, sessionId);
+            const [procRes, statusRes] = await Promise.all([
+                this.runner("rex", [...this.serverArgs(), "block", "call", "-s", sessionId, "-b", blockId, "process"], {
+                    timeoutMs: 3_000,
+                }),
+                this.runner("rex", [...this.serverArgs(), "block", "call", "-s", sessionId, "-b", blockId, "program_status"], {
+                    timeoutMs: 3_000,
+                }),
+            ]);
+            const proc = procRes.code === 0 ? parseJsonSafe(procRes.stdout) : null;
+            if (proc && proc.last_exit !== null && proc.last_exit !== undefined && !proc.foreground)
+                return null;
+            const statusObj = statusRes.code === 0 ? parseJsonSafe(statusRes.stdout) : null;
+            const records = Array.isArray(statusObj?.records) ? statusObj.records : [];
+            let cmdline = null;
+            let agent = detectRexAgentKind(proc, records, blk.label);
+            if (!agent) {
+                cmdline = this.readWrapperCmdline(proc);
+                if (cmdline)
+                    agent = detectRexAgentKind(proc, records, blk.label, cmdline);
             }
-        }
+            if (!agent)
+                return null;
+            const mapped = mapRexProgramStatus(records);
+            nextBlockStatusMap.set(blockId, mapped.status);
+            const cwd = proc?.foreground?.cwd || proc?.child?.cwd || process.cwd();
+            const title = mapped.title || (typeof blk.label === "string" && blk.label !== "shell" ? blk.label : sessionLabel);
+            const cmdlineJoined = cmdline ? cmdline.join(" ") : null;
+            const convId = extractConversationId(cmdlineJoined, title, blk.label, sessionLabel);
+            return {
+                agent,
+                sessionId: convId,
+                status: mapped.status,
+                cwd,
+                paneId: blockId,
+                tabId: typeof blk.window_id === "string" ? blk.window_id : null,
+                workspaceId: sessionId,
+                title,
+                stateChangeSeq: mapped.stateChangeSeq,
+            };
+        });
+        const discovered = inspected.filter((item) => item !== null);
         this.blockSessionMap = nextBlockSessionMap;
+        this.blockStatusMap = nextBlockStatusMap;
         return { ok: true, agents: discovered };
     }
     isValidPaneId(paneId) {
@@ -255,6 +321,9 @@ export class RexAdapter {
     async deliverPrompt(paneId, text) {
         if (!this.isValidPaneId(paneId))
             return { ok: false, error: "unavailable" };
+        if (this.blockStatusMap.get(paneId) === "waiting_input") {
+            return { ok: false, error: "agent_blocked" };
+        }
         const sent = await this.sendText(paneId, text, 10_000);
         if (!sent)
             return { ok: false, error: "unavailable" };
@@ -285,11 +354,34 @@ export class RexAdapter {
     async capturePane(paneId, lines = 60) {
         if (!this.isValidPaneId(paneId))
             return null;
+        const maxLines = Math.max(1, lines);
+        const formatReq = JSON.stringify({ format: "text", trim: true, unwrap: true, max_bytes: CAPTURE_TAIL_BYTES });
+        const fmtRes = await this.runner("rex", [...this.serverArgs(), "block", "call", ...this.scopeArgs(paneId), "format", formatReq], { timeoutMs: 3_000 });
+        if (fmtRes.code === 0) {
+            const fmt = parseJsonSafe(fmtRes.stdout);
+            if (fmt && typeof fmt.content === "string") {
+                let rawText = fmt.content;
+                if (typeof fmt.id === "number" && typeof fmt.total === "number" && fmt.total > CAPTURE_TAIL_BYTES) {
+                    const offset = Math.max(0, fmt.total - CAPTURE_TAIL_BYTES);
+                    const blobReq = JSON.stringify({ id: fmt.id, offset, max_bytes: CAPTURE_TAIL_BYTES });
+                    const blobRes = await this.runner("rex", [...this.serverArgs(), "block", "call", ...this.scopeArgs(paneId), "blob_read", blobReq], { timeoutMs: 3_000 });
+                    if (blobRes.code === 0) {
+                        const blob = parseJsonSafe(blobRes.stdout);
+                        if (typeof blob?.data === "string") {
+                            rawText = blob.data;
+                        }
+                    }
+                }
+                const allLines = rawText.replace(/\r?\n$/, "").split(/\r?\n/);
+                return allLines.slice(-maxLines).join("\n");
+            }
+        }
+        // Fallback for older servers where `format` is unavailable
         const res = await this.runner("rex", [...this.serverArgs(), "capture", ...this.scopeArgs(paneId), "--trim", "--unwrap"], { timeoutMs: 3_000 });
         if (res.code !== 0)
             return null;
         const allLines = res.stdout.replace(/\r?\n$/, "").split(/\r?\n/);
-        return allLines.slice(-Math.max(1, lines)).join("\n");
+        return allLines.slice(-maxLines).join("\n");
     }
     async closePane(paneId) {
         if (!this.isValidPaneId(paneId))
@@ -310,51 +402,112 @@ export class RexAdapter {
     }
     subscribe(onChange) {
         let closed = false;
-        let buf = "";
         let child = null;
-        try {
-            child = this.spawnEventsFn("rex", [...this.serverArgs(), "--autostart=false", "events", "--all", "--json"]);
-        }
-        catch {
-            return () => { };
-        }
-        child.on("error", () => {
-            /* Keep error handler attached across teardown so async ENOENT never crashes rp-host */
-        });
-        child.stdout?.on("error", () => {
-            /* Ignore stream errors during teardown */
-        });
-        const onData = (chunk) => {
+        let currentOnData = null;
+        let reconnectTimer = null;
+        let attempt = 0;
+        const clearReconnectTimer = () => {
+            if (reconnectTimer) {
+                clearTimeout(reconnectTimer);
+                reconnectTimer = null;
+            }
+        };
+        const scheduleReconnect = () => {
+            if (closed || reconnectTimer)
+                return;
+            const mult = Math.min(12, Math.pow(2, Math.min(attempt, 4)));
+            const delay = Math.min(MAX_EVENT_RECONNECT_MS, this.eventReconnectBaseMs * mult);
+            attempt++;
+            reconnectTimer = setTimeout(() => {
+                reconnectTimer = null;
+                if (!closed)
+                    connect();
+            }, delay);
+            reconnectTimer.unref?.();
+        };
+        const connect = () => {
             if (closed)
                 return;
-            buf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-            let nl = buf.indexOf("\n");
-            while (nl !== -1) {
-                const line = buf.slice(0, nl).trim();
-                buf = buf.slice(nl + 1);
-                if (line) {
-                    const ev = parseJsonSafe(line);
-                    const evType = ev?.type || ev?.event;
-                    if (!evType || RELEVANT_REX_EVENT_TYPES.has(evType)) {
-                        onChange();
-                    }
-                }
-                nl = buf.indexOf("\n");
+            clearReconnectTimer();
+            let buf = "";
+            let exited = false;
+            let nextChild;
+            try {
+                nextChild = this.spawnEventsFn("rex", [...this.serverArgs(), "--autostart=false", "events", "--all", "--json"]);
             }
-            if (buf.length > 64 * 1024)
-                buf = "";
+            catch {
+                scheduleReconnect();
+                return;
+            }
+            child = nextChild;
+            const handleDisconnect = () => {
+                if (exited)
+                    return;
+                exited = true;
+                if (child === nextChild) {
+                    child = null;
+                    currentOnData = null;
+                }
+                if (!closed)
+                    scheduleReconnect();
+            };
+            nextChild.on("error", () => {
+                /* Keep error handler attached across teardown so async ENOENT never crashes rp-host */
+                handleDisconnect();
+            });
+            nextChild.once("exit", handleDisconnect);
+            nextChild.once("close", handleDisconnect);
+            nextChild.stdout?.on("error", () => {
+                /* Ignore stream errors during teardown */
+            });
+            const onData = (chunk) => {
+                if (closed)
+                    return;
+                buf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+                let nl = buf.indexOf("\n");
+                while (nl !== -1) {
+                    const line = buf.slice(0, nl).trim();
+                    buf = buf.slice(nl + 1);
+                    if (line) {
+                        attempt = 0;
+                        const ev = parseJsonSafe(line);
+                        const evType = ev?.type || ev?.event;
+                        if (!evType || RELEVANT_REX_EVENT_TYPES.has(evType)) {
+                            onChange();
+                        }
+                    }
+                    nl = buf.indexOf("\n");
+                }
+                if (buf.length > 64 * 1024)
+                    buf = "";
+            };
+            currentOnData = onData;
+            nextChild.stdout?.on("data", onData);
         };
-        child.stdout?.on("data", onData);
+        const wake = () => {
+            if (!closed && !child && reconnectTimer) {
+                attempt = 0;
+                connect();
+            }
+        };
+        this.wakeEventReconnect = wake;
+        connect();
         return () => {
             closed = true;
+            if (this.wakeEventReconnect === wake) {
+                this.wakeEventReconnect = null;
+            }
+            clearReconnectTimer();
             try {
-                child?.stdout?.removeListener("data", onData);
+                if (currentOnData)
+                    child?.stdout?.removeListener("data", currentOnData);
                 child?.kill("SIGTERM");
             }
             catch {
                 /* ignore */
             }
             child = null;
+            currentOnData = null;
         };
     }
 }
