@@ -220,10 +220,10 @@ export function buildAskQuestionKeystrokePlan(spec, answer, offset = 0) {
     return steps;
 }
 /**
- * Execute a keystroke/text plan against an active agy pane via `herdr pane send-keys` and `herdr pane send-text`.
- * Returns `true` when every step succeeded, `false` if aborted or any Herdr invocation failed.
+ * Execute a keystroke/text plan against an active agy pane using a multiplexer adapter.
+ * Returns `true` when every step succeeded, `false` if aborted or any invocation failed.
  */
-export async function deliverAskQuestionPlan(runner, paneId, env, plan, opts = {}) {
+export async function deliverAskQuestionPlanWithAdapter(driver, paneId, plan, opts = {}) {
     if (!paneId || plan.length === 0)
         return false;
     const delayMs = opts.stepDelayMs ?? DEFAULT_KEYSTROKE_STEP_DELAY_MS;
@@ -232,21 +232,38 @@ export async function deliverAskQuestionPlan(runner, paneId, env, plan, opts = {
         if (opts.shouldAbort?.())
             return false;
         const step = plan[i];
-        const args = step.type === "keys"
-            ? ["pane", "send-keys", paneId, ...step.keys]
-            : ["pane", "send-text", paneId, ...(step.text.startsWith("-") ? ["--", step.text] : [step.text])];
-        let res;
+        let ok = false;
         try {
-            res = await runner("herdr", args, { timeoutMs, env });
+            ok =
+                step.type === "keys"
+                    ? await driver.sendKeys(paneId, step.keys, timeoutMs)
+                    : await driver.sendText(paneId, step.text, timeoutMs);
         }
         catch {
             return false;
         }
-        if (res.code !== 0)
+        if (!ok)
             return false;
         if (delayMs > 0 && i < plan.length - 1) {
             await new Promise((r) => setTimeout(r, delayMs));
         }
     }
     return true;
+}
+/**
+ * Execute a keystroke/text plan against an active agy pane via `herdr pane send-keys` and `herdr pane send-text`.
+ * Returns `true` when every step succeeded, `false` if aborted or any Herdr invocation failed.
+ */
+export async function deliverAskQuestionPlan(runner, paneId, env, plan, opts = {}) {
+    return deliverAskQuestionPlanWithAdapter({
+        sendKeys: async (id, keys, timeoutMs) => {
+            const res = await runner("herdr", ["pane", "send-keys", id, ...keys], { timeoutMs, env });
+            return res.code === 0;
+        },
+        sendText: async (id, text, timeoutMs) => {
+            const args = ["pane", "send-text", id, ...(text.startsWith("-") ? ["--", text] : [text])];
+            const res = await runner("herdr", args, { timeoutMs, env });
+            return res.code === 0;
+        },
+    }, paneId, plan, opts);
 }

@@ -82,4 +82,12 @@ export class RexBackend implements Backend {
     if (!rec.rex?.sessionId) return;
     await this.d.run("rex", [...this.serverArgs(), "kill", rec.rex.sessionId]);
   }
+
+  async closeBlock(blockId: string): Promise<{ ok: boolean; error: string | null }> {
+    const r = await this.d.run("rex", [...this.serverArgs(), "block", "close", "-b", blockId]);
+    if (r.code === 0) return { ok: true, error: null };
+    const msg = `${r.stderr}\n${r.stdout}`.trim();
+    if (/not found|no block/i.test(msg)) return { ok: false, error: "pane_not_found" };
+    return { ok: false, error: msg.slice(0, 200) || "rex_close_failed" };
+  }
 }

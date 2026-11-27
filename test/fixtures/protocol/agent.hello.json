@@ -1,28 +1,26 @@
 {
   "v": 1,
   "t": "agent.hello",
-  "id": "01M8ERNP8CHQSKTV0BZXPKZ9DC",
-  "ts": 1795791968524,
+  "id": "01M4SYKE6E18QBJEHJT65CQ8F9",
+  "ts": 1791872317646,
   "d": {
     "agentId": "MACHINE1:sess1",
     "kind": "pi",
-    "instance": "01M8ERNP7DECZVR69AFH8F327D",
-    "epoch": "01M8ERNP7FMEM9KH904X11P0NJ",
+    "instance": "01M4SYKE4PYV8SD4DVY13XSKYW",
+    "epoch": "01M4SYKE4RTQG22XHAXZ85XQ1E",
     "pi": {
       "version": "unknown",
       "mode": "tui"
     },
     "plugin": {
-      "version": "0.4.7",
+      "version": "0.1.0",
       "features": [
         "attachments",
         "statuses",
-        "comm",
         "mirror_ui",
         "gate",
         "rp_ask_user",
-        "deliver_terminal",
-        "deliver_herdr"
+        "deliver_terminal"
       ]
     },
     "session": {
@@ -37,12 +35,7 @@
       "os": "linux"
     },
     "launcher": "pi",
-    "herdr": {
-      "paneId": "wX:p1",
-      "tabId": "wX:t1",
-      "workspaceId": "wX",
-      "session": null
-    },
+    "herdr": null,
     "gentle": null,
     "transport": "ws",
     "redacted": false,
@@ -58,7 +51,6 @@
     },
     "thinking": "off",
     "status": "idle",
-    "openPrompts": [],
-    "todos": null
+    "openPrompts": []
   }
 }

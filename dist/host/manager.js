@@ -162,6 +162,13 @@ export class HostManager {
     async herdrClose(paneId) {
         const id = validatePaneId(paneId);
         const rep = await this.detect();
+        if (id.startsWith("block:") && rep.rex) {
+            const result = await this.backends.rex.closeBlock(id);
+            if (result.ok || result.error === "pane_not_found") {
+                this.onPaneClosed?.(id);
+            }
+            return { paneId: id, ...result };
+        }
         if (!rep.herdr)
             return { paneId: id, ok: false, error: "herdr_unavailable" };
         const result = await this.backends.herdr.closePane(id);

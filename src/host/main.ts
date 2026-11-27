@@ -259,11 +259,17 @@ export async function main(argv: string[]): Promise<void> {
         { loadHostConfig, writeDefaultHostConfig },
         { HostConnection },
         { HerdrAgentBridge },
+        { HerdrAdapter },
+        { RexAdapter },
+        { run: realRun },
         { HostManager },
       ] = await Promise.all([
         import("./config.ts"),
         import("./connection.ts"),
         import("./herdr-bridge.ts"),
+        import("./bridge/multiplexer.ts"),
+        import("./bridge/rex-adapter.ts"),
+        import("./runner.ts"),
         import("./manager.ts"),
       ]);
       const { cfg: host, path: hp, exists } = loadHostConfig();
@@ -289,7 +295,7 @@ export async function main(argv: string[]): Promise<void> {
         onLog: (m) => console.error(`[rp-host] ${m}`),
         onPaneClosed: (paneId) => bridge?.notifyPaneClosed(paneId),
         onSpawn: (rec) => {
-          if (rec.backend === "herdr") void bridge?.triggerPoll();
+          if (rec.backend === "herdr" || rec.backend === "rex") void bridge?.triggerPoll();
         },
       });
       const conn = new HostConnection({
@@ -307,6 +313,10 @@ export async function main(argv: string[]): Promise<void> {
         token: cfg.machineToken,
         cfg,
         herdrSession: host.herdrSession,
+        adapters: [
+          new HerdrAdapter({ runner: realRun, herdrSession: host.herdrSession }),
+          new RexAdapter({ runner: realRun, rexServer: host.rexServer }),
+        ],
         onLog: (m) => console.error(`[rp-host] ${m}`),
       });
       conn.start();

@@ -281,10 +281,13 @@ export async function main(argv) {
             const { cfg } = loadConfig();
             if (!cfg.relayUrl || !cfg.machineId || !cfg.machineToken)
                 throw new Error("this PC is not paired: run `/rp pair <url> <code>` inside Pi first");
-            const [{ loadHostConfig, writeDefaultHostConfig }, { HostConnection }, { HerdrAgentBridge }, { HostManager },] = await Promise.all([
+            const [{ loadHostConfig, writeDefaultHostConfig }, { HostConnection }, { HerdrAgentBridge }, { HerdrAdapter }, { RexAdapter }, { run: realRun }, { HostManager },] = await Promise.all([
                 import("./config.js"),
                 import("./connection.js"),
                 import("./herdr-bridge.js"),
+                import("./bridge/multiplexer.js"),
+                import("./bridge/rex-adapter.js"),
+                import("./runner.js"),
                 import("./manager.js"),
             ]);
             const { cfg: host, path: hp, exists } = loadHostConfig();
@@ -311,7 +314,7 @@ export async function main(argv) {
                 onLog: (m) => console.error(`[rp-host] ${m}`),
                 onPaneClosed: (paneId) => bridge?.notifyPaneClosed(paneId),
                 onSpawn: (rec) => {
-                    if (rec.backend === "herdr")
+                    if (rec.backend === "herdr" || rec.backend === "rex")
                         void bridge?.triggerPoll();
                 },
             });
@@ -330,6 +333,10 @@ export async function main(argv) {
                 token: cfg.machineToken,
                 cfg,
                 herdrSession: host.herdrSession,
+                adapters: [
+                    new HerdrAdapter({ runner: realRun, herdrSession: host.herdrSession }),
+                    new RexAdapter({ runner: realRun, rexServer: host.rexServer }),
+                ],
                 onLog: (m) => console.error(`[rp-host] ${m}`),
             });
             conn.start();

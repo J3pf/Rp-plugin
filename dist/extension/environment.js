@@ -5,6 +5,7 @@ export function detectStaticEnv(env = process.env, platform = process.platform) 
     const normalized = agentDir.replace(/\\/g, "/");
     const viaGentleShell = !!env.GENTLE_SHELL_USER_PI_HOME || /(^|\/)\.gentle-shell\/agent\/?$/.test(normalized) || path.basename(path.dirname(normalized)) === ".gentle-shell";
     const inHerdr = env.HERDR_ENV === "1" && !!env.HERDR_PANE_ID;
+    const rexBlockId = env.REX_BLOCK || null;
     return {
         isGentleChild: env.GENTLE_PI_AGENTS_CHILD === "1",
         launcher: viaGentleShell ? "gentle-shell" : "pi",
@@ -16,6 +17,7 @@ export function detectStaticEnv(env = process.env, platform = process.platform) 
                 session: env.HERDR_SESSION ?? null,
             }
             : null,
+        rex: rexBlockId ? { blockId: rexBlockId } : null,
         spawnId: env.RP_SPAWN_ID || null,
         platform,
     };

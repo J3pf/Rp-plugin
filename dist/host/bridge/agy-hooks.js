@@ -101,7 +101,7 @@ export async function runAgyHook(cfg, stdinText, sockPath = gateSocketPath()) {
     if (!conversationId)
         return { decision: "ask", reason: "RP: comando peligroso detectado" };
     const nonce = randomBytes(16).toString("hex");
-    const paneId = process.env.HERDR_PANE_ID ?? "";
+    const paneId = process.env.HERDR_PANE_ID || process.env.REX_BLOCK || "";
     const sig = signGatePayload(cfg.machineToken, ["req", conversationId, paneId, command, nonce]);
     return new Promise((resolve) => {
         const client = net.createConnection(sockPath);

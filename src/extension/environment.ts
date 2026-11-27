@@ -11,10 +11,15 @@ export interface HerdrLocation {
   session: string | null;
 }
 
+export interface RexLocation {
+  blockId: string;
+}
+
 export interface StaticEnv {
   isGentleChild: boolean;
   launcher: Launcher;
   herdr: HerdrLocation | null;
+  rex?: RexLocation | null;
   spawnId: string | null;
   platform: NodeJS.Platform;
 }
@@ -26,6 +31,7 @@ export function detectStaticEnv(env: NodeJS.ProcessEnv = process.env, platform: 
   const viaGentleShell =
     !!env.GENTLE_SHELL_USER_PI_HOME || /(^|\/)\.gentle-shell\/agent\/?$/.test(normalized) || path.basename(path.dirname(normalized)) === ".gentle-shell";
   const inHerdr = env.HERDR_ENV === "1" && !!env.HERDR_PANE_ID;
+  const rexBlockId = env.REX_BLOCK || null;
   return {
     isGentleChild: env.GENTLE_PI_AGENTS_CHILD === "1",
     launcher: viaGentleShell ? "gentle-shell" : "pi",
@@ -37,6 +43,7 @@ export function detectStaticEnv(env: NodeJS.ProcessEnv = process.env, platform: 
           session: env.HERDR_SESSION ?? null,
         }
       : null,
+    rex: rexBlockId ? { blockId: rexBlockId } : null,
     spawnId: env.RP_SPAWN_ID || null,
     platform,
   };

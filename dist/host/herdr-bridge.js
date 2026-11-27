@@ -12,14 +12,14 @@ import { Broker } from "../extension/prompts/broker.js";
 import { Classifier, promptContext } from "../extension/prompts/classify.js";
 import { ALLOW, ALLOW_SESSION, DENY, DENY_REASON, allowKey, compilePatterns, decide } from "../extension/prompts/gate.js";
 import { pluginVersion } from "../extension/version.js";
-import { parseJson } from "./backends/herdr.js";
 import { run as realRun } from "./runner.js";
 import { AgyTranscriptReader, resolveAgyTranscriptPath } from "./agy-transcript.js";
 import { readGitHeadAndDirty } from "./git.js";
 import { parseTerminalContextUsage, readExternalAgentContextUsage, readExternalAgentMetadata, readExternalAgentModel, readExternalAgentModelWithState, } from "./bridge/external-metadata.js";
 import { AGY_GATE_PROMPT_TIMEOUT_MS, gateSocketPath, installAgyHooks, runAgyHook, sanitizeIdPart, } from "./bridge/agy-hooks.js";
 import { AgyGateServer } from "./bridge/gate-server.js";
-import { MAX_AGY_QUESTIONNAIRE_BATCH, buildAskQuestionKeystrokePlan, buildAskQuestionPromptSpec, deliverAskQuestionPlan, } from "./bridge/agy-ask-question.js";
+import { MAX_AGY_QUESTIONNAIRE_BATCH, buildAskQuestionKeystrokePlan, buildAskQuestionPromptSpec, deliverAskQuestionPlanWithAdapter, } from "./bridge/agy-ask-question.js";
+import { HerdrAdapter } from "./bridge/multiplexer.js";
 import { extractRecentCommandOutput, herdrPriorityStatusRank, mapHerdrAgentStatus, parseHerdrAgentList, readHerdrPanelSortMode, sortHerdrAgentsForDisplay, } from "./bridge/herdr-discovery.js";
 import { configDir } from "../shared/platform.js";
 import { encodeHerdrTabId, newId, } from "../shared/protocol.js";
@@ -36,6 +36,8 @@ export class BridgedAgentSession {
     instance = newId();
     epoch = newId();
     sessionKey;
+    adapter;
+    adapterName;
     agentId;
     allowed = new LruSet(1000);
     broker;
@@ -84,7 +86,9 @@ export class BridgedAgentSession {
         this.d = d;
         const rawKey = info.sessionId || `pane-${info.paneId}`;
         this.sessionKey = sanitizeIdPart(rawKey);
-        this.agentId = `${d.machineId}:herdr:${this.sessionKey}`;
+        this.adapter = d.adapter ?? new HerdrAdapter({ runner: d.runner, herdrSession: d.herdrSession });
+        this.adapterName = this.adapter.name;
+        this.agentId = `${d.machineId}:${this.adapterName}:${this.sessionKey}`;
         this.currentStatus = info.status;
         this.lastEmittedStatus = info.status;
         if (!d.retireOnly && info.agent === "agy" && info.sessionId) {
@@ -383,7 +387,7 @@ export class BridgedAgentSession {
                 paneId: this.info.paneId,
                 tabId: encodedTab,
                 workspaceId: this.info.workspaceId,
-                session: this.d.herdrSession,
+                session: this.adapter.session,
             },
             gentle: null,
             transport: this.conn?.transportName ?? "ws",
@@ -692,15 +696,10 @@ export class BridgedAgentSession {
         if (!this.willPollPaneFallback(commandText))
             return false;
         try {
-            const res = await this.d.runner("herdr", ["pane", "read", "--source", "recent", "--lines", "60", this.info.paneId], {
-                timeoutMs: 3_000,
-                env: this.d.herdrSession ? { HERDR_SESSION: this.d.herdrSession } : {},
-            });
-            if (res.code !== 0)
+            const captured = await this.adapter.capturePane(this.info.paneId, 60);
+            if (captured === null)
                 return false;
-            const parsed = parseJson(res.stdout);
-            const rawText = (typeof parsed?.result?.text === "string" ? parsed.result.text : res.stdout).trim();
-            const text = stripAnsi(rawText).trim();
+            const text = stripAnsi(captured.trim()).trim();
             if (!text)
                 return false;
             const snippet = extractRecentCommandOutput(text, commandText);
@@ -740,34 +739,31 @@ export class BridgedAgentSession {
             return false;
         }
     }
-    async handleTermCommand(rawCommand, env) {
+    async handleTermCommand(rawCommand) {
         if (this.disposed || !this.info.paneId || this.d.cfg.redactContent)
             return;
         const arg = rawCommand.slice(5).trim().toLowerCase();
         try {
             if (arg) {
                 if (arg === "enter") {
-                    await this.d.runner("herdr", ["pane", "send-keys", this.info.paneId, "Enter"], { timeoutMs: 3_000, env });
+                    await this.adapter.sendKeys(this.info.paneId, ["Enter"], 3_000);
                 }
                 else if (arg === "esc" || arg === "escape") {
-                    await this.d.runner("herdr", ["pane", "send-keys", this.info.paneId, "Escape"], { timeoutMs: 3_000, env });
+                    await this.adapter.sendKeys(this.info.paneId, ["Escape"], 3_000);
                 }
                 else if (arg === "ctrl+c" || arg === "c-c") {
-                    await this.d.runner("herdr", ["pane", "send-keys", this.info.paneId, "C-c"], { timeoutMs: 3_000, env });
+                    await this.adapter.sendKeys(this.info.paneId, ["C-c"], 3_000);
                 }
                 else if (arg === "tab") {
-                    await this.d.runner("herdr", ["pane", "send-keys", this.info.paneId, "Tab"], { timeoutMs: 3_000, env });
+                    await this.adapter.sendKeys(this.info.paneId, ["Tab"], 3_000);
                 }
                 else if (arg === "y" || arg === "n") {
-                    await this.d.runner("herdr", ["pane", "send-text", this.info.paneId, arg], { timeoutMs: 3_000, env });
-                    await this.d.runner("herdr", ["pane", "send-keys", this.info.paneId, "Enter"], { timeoutMs: 3_000, env });
+                    await this.adapter.sendText(this.info.paneId, arg, 3_000);
+                    await this.adapter.sendKeys(this.info.paneId, ["Enter"], 3_000);
                 }
                 await new Promise((r) => setTimeout(r, 250));
             }
-            const res = await this.d.runner("herdr", ["pane", "read", "--source", "recent", "--lines", "60", this.info.paneId], {
-                timeoutMs: 3_000,
-                env,
-            });
+            const captured = await this.adapter.capturePane(this.info.paneId, 60);
             if (this.disposed)
                 return;
             const now = Date.now();
@@ -779,10 +775,8 @@ export class BridgedAgentSession {
                     content: [{ type: "text", text: rawCommand }],
                 },
             });
-            if (res.code === 0) {
-                const parsed = parseJson(res.stdout);
-                const rawText = (typeof parsed?.result?.text === "string" ? parsed.result.text : res.stdout).trim();
-                const cleaned = stripAnsi(rawText).trim();
+            if (captured !== null) {
+                const cleaned = stripAnsi(captured.trim()).trim();
                 const lines = cleaned
                     .split(/\r?\n/)
                     .map((l) => l.trimEnd())
@@ -849,14 +843,13 @@ export class BridgedAgentSession {
         text = text.trim();
         if (!text)
             return sendAck("rejected", "herdr", "herdr_unavailable");
-        const env = this.d.herdrSession ? { HERDR_SESSION: this.d.herdrSession } : {};
         if (b.asCommand && (text === "/quit" || text === "/exit")) {
             if (b.clientMsgId)
                 this.seenClientMsgIds.add(b.clientMsgId);
             sendAck("command", "herdr", null);
             if (this.info.paneId) {
                 try {
-                    await this.d.runner("herdr", ["pane", "close", this.info.paneId], { timeoutMs: 5_000, env });
+                    await this.adapter.closePane(this.info.paneId);
                 }
                 catch {
                     /* ignore */
@@ -873,26 +866,24 @@ export class BridgedAgentSession {
             if (b.clientMsgId)
                 this.seenClientMsgIds.add(b.clientMsgId);
             sendAck("command", "herdr", null);
-            await this.handleTermCommand(text, env);
+            await this.handleTermCommand(text);
             return;
         }
-        const textArgs = text.startsWith("-") ? ["--", text] : [text];
         try {
             if (!b.asCommand) {
-                const res = await this.d.runner("herdr", ["agent", "prompt", this.info.paneId, ...textArgs], { timeoutMs: 10_000, env });
-                if (res.code !== 0) {
-                    const out = `${res.stderr ?? ""}\n${res.stdout ?? ""}`;
-                    if (/agent_blocked/i.test(out)) {
+                const res = await this.adapter.deliverPrompt(this.info.paneId, text);
+                if (!res.ok) {
+                    if (res.error === "agent_blocked") {
                         return sendAck("rejected", "herdr", "agent_blocked");
                     }
                     return sendAck("rejected", "herdr", "herdr_unavailable");
                 }
             }
             else {
-                const sendRes = await this.d.runner("herdr", ["pane", "send-text", this.info.paneId, ...textArgs], { timeoutMs: 5_000, env });
-                if (sendRes.code !== 0)
+                const sent = await this.adapter.sendText(this.info.paneId, text, 5_000);
+                if (!sent)
                     return sendAck("rejected", "herdr", "herdr_unavailable");
-                await this.d.runner("herdr", ["pane", "send-keys", this.info.paneId, "Enter"], { timeoutMs: 5_000, env });
+                await this.adapter.sendKeys(this.info.paneId, ["Enter"], 5_000);
             }
             if (b.clientMsgId)
                 this.seenClientMsgIds.add(b.clientMsgId);
@@ -943,10 +934,9 @@ export class BridgedAgentSession {
     async handleAbort() {
         if (!this.info.paneId)
             return;
-        const env = this.d.herdrSession ? { HERDR_SESSION: this.d.herdrSession } : {};
         try {
-            await this.d.runner("herdr", ["pane", "send-keys", this.info.paneId, "Escape"], { timeoutMs: 3_000, env });
-            await this.d.runner("herdr", ["pane", "send-keys", this.info.paneId, "C-c"], { timeoutMs: 3_000, env });
+            await this.adapter.sendKeys(this.info.paneId, ["Escape"], 3_000);
+            await this.adapter.sendKeys(this.info.paneId, ["C-c"], 3_000);
         }
         catch {
             /* ignore */
@@ -1111,7 +1101,7 @@ export class BridgedAgentSession {
                 return;
             if (!this.isAskQuestionStillPendingOnDisk(key))
                 return;
-            const ok = await deliverAskQuestionPlan(this.d.runner, this.info.paneId, env, plan, {
+            const ok = await deliverAskQuestionPlanWithAdapter(this.adapter, this.info.paneId, plan, {
                 stepDelayMs: this.d.askQuestionStepDelayMs,
                 shouldAbort: () => this.disposed || !this.isAskQuestionStillPendingOnDisk(key),
             });
@@ -1264,17 +1254,34 @@ export class HerdrAgentBridge {
     persistedSessions = new Map();
     retiringOrphans = new Set();
     pollTimer = null;
+    eventDebounceTimer = null;
     pollPromise = null;
     stopped = false;
     herdrListFailing = false;
     consecutiveListFailures = 0;
     gate;
     runner;
+    adapters;
+    adapterByName = new Map();
+    unsubscribes = [];
     stateFile;
     lastSavedSessionsJson = "";
     constructor(o) {
         this.o = o;
         this.runner = o.runner ?? realRun;
+        this.adapters =
+            o.adapters && o.adapters.length > 0
+                ? [...o.adapters]
+                : [
+                    new HerdrAdapter({
+                        runner: this.runner,
+                        herdrSession: o.herdrSession,
+                        panelSortMode: o.panelSortMode,
+                    }),
+                ];
+        for (const adapter of this.adapters) {
+            this.adapterByName.set(adapter.name, adapter);
+        }
         const sockPath = o.socketPath ?? gateSocketPath();
         this.gate = new AgyGateServer({
             sockPath,
@@ -1289,6 +1296,9 @@ export class HerdrAgentBridge {
                     ? null
                     : path.join(configDir(), "herdr-active-sessions.json");
         this.loadPersistedSessions();
+    }
+    sessionMapKey(adapterName, sessionKey) {
+        return adapterName === "herdr" ? sessionKey : `${adapterName}:${sessionKey}`;
     }
     get gateServer() {
         return this.gate.server;
@@ -1306,7 +1316,9 @@ export class HerdrAgentBridge {
             for (const item of arr) {
                 if (!item || typeof item !== "object" || typeof item.paneId !== "string" || typeof item.agent !== "string")
                     continue;
-                const key = sanitizeIdPart((typeof item.sessionId === "string" && item.sessionId) || `pane-${item.paneId}`);
+                const adapterName = typeof item.adapterName === "string" && item.adapterName ? item.adapterName : "herdr";
+                const sessionKey = sanitizeIdPart((typeof item.sessionId === "string" && item.sessionId) || `pane-${item.paneId}`);
+                const key = this.sessionMapKey(adapterName, sessionKey);
                 this.persistedSessions.set(key, {
                     agent: item.agent,
                     sessionId: typeof item.sessionId === "string" ? item.sessionId : null,
@@ -1317,6 +1329,7 @@ export class HerdrAgentBridge {
                     workspaceId: typeof item.workspaceId === "string" ? item.workspaceId : null,
                     title: typeof item.title === "string" ? item.title : null,
                     stateChangeSeq: 0,
+                    adapterName,
                 });
             }
         }
@@ -1336,6 +1349,7 @@ export class HerdrAgentBridge {
                 tabId: item.tabId,
                 workspaceId: item.workspaceId,
                 title: item.title,
+                ...(item.adapterName && item.adapterName !== "herdr" ? { adapterName: item.adapterName } : {}),
             }));
             const serialized = JSON.stringify(items, null, 2);
             if (serialized === this.lastSavedSessionsJson)
@@ -1401,8 +1415,22 @@ export class HerdrAgentBridge {
         }
         return this.poll().finally(() => this.scheduleNextBridgePoll());
     }
+    scheduleEventPoll() {
+        if (this.stopped || this.eventDebounceTimer)
+            return;
+        this.eventDebounceTimer = setTimeout(() => {
+            this.eventDebounceTimer = null;
+            void this.triggerPoll();
+        }, 150);
+        this.eventDebounceTimer.unref?.();
+    }
     start() {
         this.gate.start();
+        for (const adapter of this.adapters) {
+            if (adapter.subscribe) {
+                this.unsubscribes.push(adapter.subscribe(() => this.scheduleEventPoll()));
+            }
+        }
         void this.poll().finally(() => this.scheduleNextBridgePoll());
     }
     stop() {
@@ -1410,6 +1438,18 @@ export class HerdrAgentBridge {
         if (this.pollTimer)
             clearTimeout(this.pollTimer);
         this.pollTimer = null;
+        if (this.eventDebounceTimer)
+            clearTimeout(this.eventDebounceTimer);
+        this.eventDebounceTimer = null;
+        for (const unsub of this.unsubscribes) {
+            try {
+                unsub();
+            }
+            catch {
+                /* ignore */
+            }
+        }
+        this.unsubscribes = [];
         this.gate.stop();
         for (const s of this.sessionsByKey.values())
             s.stop();
@@ -1435,6 +1475,7 @@ export class HerdrAgentBridge {
         return this.pollPromise;
     }
     retireOrphanSession(info) {
+        const adapter = this.adapterByName.get(info.adapterName ?? "herdr") ?? this.adapters[0];
         const orphan = new BridgedAgentSession(info, {
             relayUrl: this.o.relayUrl,
             machineId: this.o.machineId,
@@ -1442,6 +1483,7 @@ export class HerdrAgentBridge {
             cfg: this.o.cfg,
             herdrSession: this.o.herdrSession,
             runner: this.runner,
+            adapter,
             onLog: this.o.onLog,
             connectionFactory: this.o.connectionFactory,
             retireOnly: true,
@@ -1456,40 +1498,70 @@ export class HerdrAgentBridge {
     }
     async runPoll() {
         try {
-            const env = this.o.herdrSession ? { HERDR_SESSION: this.o.herdrSession } : {};
-            const res = await this.runner("herdr", ["agent", "list"], { timeoutMs: 5_000, env });
+            const results = await Promise.all(this.adapters.map(async (adapter) => ({
+                adapter,
+                res: await adapter.listAgents().catch((e) => ({ ok: false, code: undefined, detail: errMsg(e) })),
+            })));
             if (this.stopped)
                 return;
-            if (res.code !== 0) {
+            const successfulAdapters = new Set();
+            const failedSummary = [];
+            for (const { adapter, res } of results) {
+                if (res.ok) {
+                    successfulAdapters.add(adapter.name);
+                }
+                else {
+                    failedSummary.push(`${adapter.name}${res.code !== undefined ? ` (code=${res.code})` : ""}${res.detail ? `: ${res.detail}` : ""}`);
+                }
+            }
+            const isSingleHerdr = this.adapters.length === 1 && this.adapters[0].name === "herdr";
+            if (successfulAdapters.size === 0) {
                 this.consecutiveListFailures += 1;
                 if (!this.herdrListFailing) {
                     this.herdrListFailing = true;
-                    const detail = (res.stderr || res.stdout || "").trim().slice(0, 200);
-                    this.o.onLog?.(`herdr agent list failed (code=${res.code})${detail ? `: ${detail}` : ""}`);
+                    if (isSingleHerdr) {
+                        const firstRes = results[0].res;
+                        const code = !firstRes.ok ? firstRes.code : undefined;
+                        const detail = !firstRes.ok ? firstRes.detail : "";
+                        this.o.onLog?.(`herdr agent list failed (code=${code ?? "err"})${detail ? `: ${detail}` : ""}`);
+                    }
+                    else {
+                        this.o.onLog?.(`multiplexer agent list failed: ${failedSummary.join("; ")}`);
+                    }
                 }
                 return;
             }
             this.consecutiveListFailures = 0;
             if (this.herdrListFailing) {
                 this.herdrListFailing = false;
-                this.o.onLog?.("herdr agent list recovered");
+                this.o.onLog?.(isSingleHerdr ? "herdr agent list recovered" : "multiplexer agent list recovered");
             }
             const now = Date.now();
             for (const [paneId, until] of this.closedPanesUntil.entries()) {
                 if (now >= until)
                     this.closedPanesUntil.delete(paneId);
             }
-            const sortMode = this.o.panelSortMode ?? readHerdrPanelSortMode();
-            const discovered = sortHerdrAgentsForDisplay(parseHerdrAgentList(res.stdout).filter((item) => {
-                const until = this.closedPanesUntil.get(item.paneId);
-                return !until || now >= until;
-            }), sortMode);
-            const discoveredKeys = new Set(discovered.map((item) => sanitizeIdPart(item.sessionId || `pane-${item.paneId}`)));
+            const discoveredEntries = [];
+            for (const { adapter, res } of results) {
+                if (!res.ok)
+                    continue;
+                const filtered = res.agents.filter((item) => {
+                    const until = this.closedPanesUntil.get(item.paneId);
+                    return !until || now >= until;
+                });
+                const sorted = adapter.sortAgents ? adapter.sortAgents(filtered) : filtered;
+                for (const item of sorted) {
+                    discoveredEntries.push({ adapter, item });
+                }
+            }
+            const discoveredKeys = new Set(discoveredEntries.map(({ adapter, item }) => this.sessionMapKey(adapter.name, sanitizeIdPart(item.sessionId || `pane-${item.paneId}`))));
             const seenKeys = new Set();
             let newCount = 0;
-            for (let idx = 0; idx < discovered.length; idx++) {
-                const item = { ...discovered[idx], orderIndex: idx + 1 };
-                const key = sanitizeIdPart(item.sessionId || `pane-${item.paneId}`);
+            for (let idx = 0; idx < discoveredEntries.length; idx++) {
+                const { adapter, item: rawItem } = discoveredEntries[idx];
+                const item = { ...rawItem, orderIndex: idx + 1 };
+                const rawSessionKey = sanitizeIdPart(item.sessionId || `pane-${item.paneId}`);
+                const key = this.sessionMapKey(adapter.name, rawSessionKey);
                 seenKeys.add(key);
                 this.missingPolls.delete(key);
                 const existing = this.sessionsByKey.get(key);
@@ -1528,6 +1600,7 @@ export class HerdrAgentBridge {
                         cfg: this.o.cfg,
                         herdrSession: this.o.herdrSession,
                         runner: this.runner,
+                        adapter,
                         onLog: this.o.onLog,
                         connectionFactory: this.o.connectionFactory,
                         startDelayMs,
@@ -1539,9 +1612,11 @@ export class HerdrAgentBridge {
                         session.allowed.add(k);
                     this.sessionsByKey.set(key, session);
                 }
-                this.persistedSessions.set(key, item);
+                this.persistedSessions.set(key, { ...item, adapterName: adapter.name });
             }
             for (const [key, session] of this.sessionsByKey.entries()) {
+                if (!successfulAdapters.has(session.adapterName))
+                    continue;
                 if (seenKeys.has(key)) {
                     this.gateCreatedAt.delete(key);
                     continue;
@@ -1561,8 +1636,11 @@ export class HerdrAgentBridge {
                     this.missingPolls.set(key, misses);
                 }
             }
-            // Retire any session persisted from a previous rp-host run that is no longer in Herdr
+            // Retire any session persisted from a previous rp-host run that is no longer present in its multiplexer
             for (const [key, persisted] of this.persistedSessions.entries()) {
+                const persistedAdapter = persisted.adapterName ?? "herdr";
+                if (!successfulAdapters.has(persistedAdapter))
+                    continue;
                 if (!seenKeys.has(key) && !this.sessionsByKey.has(key)) {
                     this.persistedSessions.delete(key);
                     this.retireOrphanSession(persisted);
@@ -1577,8 +1655,17 @@ export class HerdrAgentBridge {
     }
     async handleGateApprovalRequest(req, signal) {
         const { conversationId, paneId, command } = req;
-        const key = sanitizeIdPart(conversationId);
-        let session = this.sessionsByKey.get(key);
+        const rawKey = sanitizeIdPart(conversationId);
+        let session = this.sessionsByKey.get(rawKey);
+        if (!session) {
+            for (const adapter of this.adapters) {
+                const candidate = this.sessionsByKey.get(this.sessionMapKey(adapter.name, rawKey));
+                if (candidate) {
+                    session = candidate;
+                    break;
+                }
+            }
+        }
         if (!session && paneId) {
             for (const existing of this.sessionsByKey.values()) {
                 if (existing.paneId === paneId) {
@@ -1588,6 +1675,10 @@ export class HerdrAgentBridge {
             }
         }
         if (!session) {
+            const adapter = (paneId.startsWith("block:") ? this.adapterByName.get("rex") : undefined) ??
+                this.adapterByName.get("herdr") ??
+                this.adapters[0];
+            const key = this.sessionMapKey(adapter.name, rawKey);
             const cwd = Array.isArray(req.workspacePaths) && typeof req.workspacePaths[0] === "string"
                 ? req.workspacePaths[0]
                 : process.cwd();
@@ -1608,17 +1699,19 @@ export class HerdrAgentBridge {
                 cfg: this.o.cfg,
                 herdrSession: this.o.herdrSession,
                 runner: this.runner,
+                adapter,
                 onLog: this.o.onLog,
                 connectionFactory: this.o.connectionFactory,
                 onSessionClosedByCommand: (closedKey, closedPaneId) => {
                     if (closedPaneId) {
                         this.notifyPaneClosed(closedPaneId);
                     }
-                    if (this.sessionsByKey.has(closedKey)) {
-                        this.sessionsByKey.delete(closedKey);
-                        this.missingPolls.delete(closedKey);
-                        this.gateCreatedAt.delete(closedKey);
-                        if (this.persistedSessions.delete(closedKey))
+                    const mapKey = this.sessionMapKey(adapter.name, closedKey);
+                    if (this.sessionsByKey.has(mapKey)) {
+                        this.sessionsByKey.delete(mapKey);
+                        this.missingPolls.delete(mapKey);
+                        this.gateCreatedAt.delete(mapKey);
+                        if (this.persistedSessions.delete(mapKey))
                             this.savePersistedSessions();
                     }
                 },
