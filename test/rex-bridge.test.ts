@@ -92,6 +92,15 @@ describe("RexAdapter pure helpers", () => {
       detectRexAgentKind({ foreground: { name: "agy", argv0: "agy", cwd: "/repo" } }, [], "shell"),
     ).toBe("agy");
     expect(
+      detectRexAgentKind({ foreground: { name: "cursor-agent", argv0: "cursor-agent", cwd: "/repo" } }, [], "shell"),
+    ).toBe("cursor");
+    expect(
+      detectRexAgentKind({ foreground: { name: "cursor", argv0: "cursor", cwd: "/repo" } }, [], "shell"),
+    ).toBe("cursor");
+    expect(
+      detectRexAgentKind({ foreground: { name: "node", argv0: "node", cwd: "/repo" } }, [{ state: "working", app: "cursor-agent" }], "shell"),
+    ).toBe("cursor");
+    expect(
       detectRexAgentKind({ foreground: { name: "pi", argv0: "pi", cwd: "/repo" } }, [], "shell"),
     ).toBeNull();
     expect(
@@ -100,6 +109,37 @@ describe("RexAdapter pure helpers", () => {
     expect(
       detectRexAgentKind({ foreground: { name: "zsh", argv0: "-zsh", cwd: "/repo" } }, [], "shell"),
     ).toBeNull();
+  });
+
+  it("extracts wrapped agent tokens past boolean interpreter flags while skipping value-taking flag arguments", () => {
+    const nodeProc = { foreground: { name: "node", argv0: "node", cwd: "/repo" } };
+    const envProc = { foreground: { name: "env", argv0: "env", cwd: "/repo" } };
+    const pyProc = { foreground: { name: "python3", argv0: "python3", cwd: "/repo" } };
+
+    expect(
+      detectRexAgentKind(nodeProc, [], "shell", ["node", "--no-warnings", "/path/to/claude"]),
+    ).toBe("claude");
+    expect(
+      detectRexAgentKind(nodeProc, [], "shell", [
+        "node",
+        "--experimental-strip-types",
+        "/path/to/agy",
+        "--conversation",
+        "conv-12345678",
+      ]),
+    ).toBe("agy");
+    expect(
+      detectRexAgentKind(envProc, [], "shell", ["env", "-i", "claude"]),
+    ).toBe("claude");
+    expect(
+      detectRexAgentKind(pyProc, [], "shell", ["python3", "-u", "/path/to/claude"]),
+    ).toBe("claude");
+    expect(
+      detectRexAgentKind(envProc, [], "shell", ["env", "--cwd", "/tmp/pi", "claude"]),
+    ).toBe("claude");
+    expect(
+      detectRexAgentKind(nodeProc, [], "shell", ["node", "/path/to/claude", "--cwd", "/tmp/pi"]),
+    ).toBe("claude");
   });
 
   it("normalizes canonical/Herdr keys to Rex send-key syntax", () => {
@@ -355,6 +395,27 @@ describe("HerdrAgentBridge multi-adapter with RexAdapter", () => {
       bridge.stop();
     }
   });
+
+  it("returns rex_unavailable without calling herdr pane close when closing a block:* pane while rex is unavailable", async () => {
+    const closedPanes: string[] = [];
+    const mgrRun = fakeRun({
+      "herdr --version": () => ({ stdout: "herdr 0.9.0\n" }),
+      "herdr version": () => ({ stdout: "herdr 0.9.0\n" }),
+      "rex version": () => ({ code: 127, stderr: "rex not found" }),
+      "herdr pane close": () => ({ code: 1, stderr: "pane not found" }),
+    });
+    const mgr = new HostManager(normalizeHostConfig({ roots: ["/tmp"] }), {
+      run: mgrRun.run,
+      platform: "linux",
+      onPaneClosed: (paneId) => closedPanes.push(paneId),
+    });
+
+    expect(await mgr.detect()).toMatchObject({ herdr: "0.9.0", rex: null });
+    const result = await mgr.herdrClose("block:b1");
+    expect(result).toEqual({ paneId: "block:b1", ok: false, error: "rex_unavailable" });
+    expect(closedPanes).toEqual([]);
+    expect(mgrRun.calls.some((c) => c.cmd === "herdr" && c.args.includes("close"))).toBe(false);
+  });
 });
 
 describe("RexAdapter optimizations & polish", () => {
@@ -537,6 +598,89 @@ describe("RexAdapter optimizations & polish", () => {
 
     // Blocked agent should reject prompt with agent_blocked instead of typing into the dialog
     expect(await adapter.deliverPrompt("block:node1", "hello")).toEqual({ ok: false, error: "agent_blocked" });
+  });
+
+  it("reads foreground and child cmdlines for native agy, wrapped agy after OSC 7501, and wrapped agents running foreground subprocesses", async () => {
+    const f = fakeRun({
+      "rex --autostart=false ls --json": () => ({
+        stdout: JSON.stringify({ sessions: [{ session_id: "session:s1", label: "dev" }] }),
+      }),
+      "rex block ls -s session:s1 --json": () => ({
+        stdout: JSON.stringify({
+          blocks: [
+            { block_id: "block:agy-native", label: "shell", creator_name: "com.superlogical.terminal", window_id: "window:w1" },
+            { block_id: "block:agy-osc", label: "shell", creator_name: "com.superlogical.terminal", window_id: "window:w1" },
+            { block_id: "block:wrapped-subproc", label: "shell", creator_name: "com.superlogical.terminal", window_id: "window:w1" },
+          ],
+        }),
+      }),
+      "rex block call -s session:s1 -b block:agy-native process": () => ({
+        stdout: JSON.stringify({
+          last_exit: null,
+          child: { pid: 1000, name: "zsh", argv0: "-zsh", cwd: "/repo/a" },
+          foreground: { pid: 1001, name: "agy", argv0: "agy", cwd: "/repo/a" },
+        }),
+      }),
+      "rex block call -s session:s1 -b block:agy-native program_status": () => ({
+        stdout: JSON.stringify({ records: [] }),
+      }),
+      "rex block call -s session:s1 -b block:agy-osc process": () => ({
+        stdout: JSON.stringify({
+          last_exit: null,
+          child: { pid: 2000, name: "zsh", argv0: "-zsh", cwd: "/repo/b" },
+          foreground: { pid: 2001, name: "node", argv0: "node", cwd: "/repo/b" },
+        }),
+      }),
+      "rex block call -s session:s1 -b block:agy-osc program_status": () => ({
+        stdout: JSON.stringify({
+          records: [{ state: "working", app: "agy", msg: "Applying edit", updated_at: "2026-11-27T10:05:00Z" }],
+        }),
+      }),
+      "rex block call -s session:s1 -b block:wrapped-subproc process": () => ({
+        stdout: JSON.stringify({
+          last_exit: null,
+          child: { pid: 3001, name: "node", argv0: "node", cwd: "/repo/c" },
+          foreground: { pid: 3002, name: "bash", argv0: "bash", cwd: "/repo/c" },
+        }),
+      }),
+      "rex block call -s session:s1 -b block:wrapped-subproc program_status": () => ({
+        stdout: JSON.stringify({ records: [] }),
+      }),
+    });
+
+    const cmdlinesByPid: Record<number, string[]> = {
+      1000: ["-zsh"],
+      1001: ["agy", "--conversation", "conv-native1234"],
+      2000: ["-zsh"],
+      2001: ["node", "--experimental-strip-types", "/home/u/.local/bin/agy", "--conversation", "conv-wrapped5678"],
+      3001: ["node", "--no-warnings", "/home/u/.local/bin/claude"],
+      3002: ["bash", "-c", "npm test"],
+    };
+
+    const adapter = new RexAdapter({
+      runner: f.run,
+      readCmdline: (pid) => cmdlinesByPid[pid] ?? null,
+    });
+
+    const res = await adapter.listAgents();
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.agents).toHaveLength(3);
+    expect(res.agents.find((a) => a.paneId === "block:agy-native")).toMatchObject({
+      agent: "agy",
+      sessionId: "conv-native1234",
+      cwd: "/repo/a",
+    });
+    expect(res.agents.find((a) => a.paneId === "block:agy-osc")).toMatchObject({
+      agent: "agy",
+      sessionId: "conv-wrapped5678",
+      status: "working",
+      cwd: "/repo/b",
+    });
+    expect(res.agents.find((a) => a.paneId === "block:wrapped-subproc")).toMatchObject({
+      agent: "claude",
+      cwd: "/repo/c",
+    });
   });
 
   it("formats and emits OSC 7501 sequences for Rex and Ghostty only when TTY is enabled", () => {

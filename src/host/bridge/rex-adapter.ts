@@ -69,7 +69,8 @@ const KNOWN_EXTERNAL_AGENTS: Record<string, string> = {
   opencode: "opencode",
   gemini: "gemini",
   copilot: "copilot",
-  "cursor-agent": "cursor-agent",
+  cursor: "cursor",
+  "cursor-agent": "cursor",
 };
 
 const SKIPPED_BINARIES = new Set(["pi", "gentle-shell", "bash", "zsh", "fish", "sh", "dash", "ash", "tcsh", "csh", "pwsh", "powershell", "cmd"]);
@@ -95,14 +96,41 @@ function normalizeBinaryToken(raw: string | undefined | null): string {
   return path.basename(trimmed).replace(/\.(?:exe|cmd|bat)$/i, "").toLowerCase();
 }
 
+const VALUE_TAKING_FLAGS = new Set([
+  "--conversation",
+  "-e",
+  "--eval",
+  "-r",
+  "--require",
+  "--import",
+  "--loader",
+  "--conditions",
+  "-C",
+  "--cwd",
+  "-f",
+  "--file",
+  "-m",
+  "-c",
+  "-o",
+  "--output",
+  "-p",
+  "--print",
+]);
+
 function extractCmdlineExecTokens(cmdline?: readonly string[] | null): string[] {
   if (!Array.isArray(cmdline) || cmdline.length === 0) return [];
   const out: string[] = [];
   for (let i = 0; i < cmdline.length && out.length < 3; i++) {
     const raw = cmdline[i]!;
-    if (!raw || raw.startsWith("-")) continue;
-    // Skip values of flags that take an argument (e.g. `--conversation <id>` or `-r <mod>`)
-    if (i > 0 && cmdline[i - 1]!.startsWith("-") && !cmdline[i - 1]!.includes("=")) continue;
+    if (!raw) continue;
+    if (raw.startsWith("-")) {
+      // Only skip the following token for known value-taking flags without `=`
+      if (!raw.includes("=") && VALUE_TAKING_FLAGS.has(raw)) {
+        i++;
+      }
+      continue;
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(raw)) continue;
     const tok = normalizeBinaryToken(raw);
     if (tok) out.push(tok);
   }
@@ -113,9 +141,15 @@ export function detectRexAgentKind(
   proc: RexProcessInfo | null,
   records: readonly RexProgramStatusRecord[],
   blockLabel?: string | null,
-  cmdline?: readonly string[] | null,
+  cmdline?: readonly string[] | readonly (readonly string[])[] | null,
 ): string | null {
-  const cmdTokens = extractCmdlineExecTokens(cmdline);
+  const cmdlines: readonly (readonly string[])[] =
+    !Array.isArray(cmdline) || cmdline.length === 0
+      ? []
+      : Array.isArray(cmdline[0])
+        ? (cmdline as readonly (readonly string[])[])
+        : [cmdline as readonly string[]];
+  const cmdTokens = cmdlines.flatMap((c) => extractCmdlineExecTokens(c));
   const procTokens = [
     normalizeBinaryToken(proc?.foreground?.name),
     normalizeBinaryToken(proc?.foreground?.argv0),
@@ -254,7 +288,7 @@ export function mapRexKey(key: string): string {
 function extractConversationId(...candidates: Array<string | null | undefined>): string | null {
   for (const raw of candidates) {
     if (!raw) continue;
-    const m = /--conversation\s+([A-Za-z0-9_-]{8,128})/.exec(raw);
+    const m = /--conversation(?:=|\s+)([A-Za-z0-9_-]{8,128})/.exec(raw);
     if (m?.[1] && SAFE_CONV_ID_RE.test(m[1])) return m[1];
   }
   return null;
@@ -302,12 +336,31 @@ export class RexAdapter implements MultiplexerAdapter {
     return sid ? ["-s", sid, "-b", paneId] : ["-b", paneId];
   }
 
-  private readWrapperCmdline(proc: RexProcessInfo | null): string[] | null {
-    const candidate = proc?.foreground ?? proc?.child;
-    if (!candidate || typeof candidate.pid !== "number") return null;
-    const tok = normalizeBinaryToken(candidate.name || candidate.argv0 || candidate.path);
-    if (!tok || !RUNTIME_WRAPPERS.has(tok)) return null;
-    return this.readCmdlineFn(candidate.pid);
+  private readProcessCmdlines(
+    proc: RexProcessInfo | null,
+    onlyWrappers: boolean,
+    cache?: Map<number, string[] | null>,
+  ): string[][] {
+    const candidates = [proc?.foreground, proc?.child];
+    const seenPids = new Set<number>();
+    const out: string[][] = [];
+    for (const candidate of candidates) {
+      if (!candidate || typeof candidate.pid !== "number" || seenPids.has(candidate.pid)) continue;
+      seenPids.add(candidate.pid);
+      if (onlyWrappers) {
+        const tok = normalizeBinaryToken(candidate.name || candidate.argv0 || candidate.path);
+        if (!tok || !RUNTIME_WRAPPERS.has(tok)) continue;
+      }
+      let cmd: string[] | null;
+      if (cache?.has(candidate.pid)) {
+        cmd = cache.get(candidate.pid) ?? null;
+      } else {
+        cmd = this.readCmdlineFn(candidate.pid);
+        cache?.set(candidate.pid, cmd);
+      }
+      if (cmd && cmd.length > 0) out.push(cmd);
+    }
+    return out;
   }
 
   async listAgents(): Promise<MultiplexerListResult> {
@@ -382,20 +435,25 @@ export class RexAdapter implements MultiplexerAdapter {
         statusRes.code === 0 ? parseJsonSafe<{ records?: RexProgramStatusRecord[] }>(statusRes.stdout) : null;
       const records = Array.isArray(statusObj?.records) ? statusObj.records : [];
 
-      let cmdline: string[] | null = null;
+      const cmdlineCache = new Map<number, string[] | null>();
+      let cmdlines: string[][] = [];
       let agent = detectRexAgentKind(proc, records, blk.label);
       if (!agent) {
-        cmdline = this.readWrapperCmdline(proc);
-        if (cmdline) agent = detectRexAgentKind(proc, records, blk.label, cmdline);
+        cmdlines = this.readProcessCmdlines(proc, true, cmdlineCache);
+        if (cmdlines.length > 0) {
+          agent = detectRexAgentKind(proc, records, blk.label, cmdlines);
+        }
       }
       if (!agent) return null;
+      if (agent === "agy") {
+        cmdlines = this.readProcessCmdlines(proc, false, cmdlineCache);
+      }
 
       const mapped = mapRexProgramStatus(records);
       nextBlockStatusMap.set(blockId, mapped.status);
       const cwd = proc?.foreground?.cwd || proc?.child?.cwd || process.cwd();
       const title = mapped.title || (typeof blk.label === "string" && blk.label !== "shell" ? blk.label : sessionLabel);
-      const cmdlineJoined = cmdline ? cmdline.join(" ") : null;
-      const convId = extractConversationId(cmdlineJoined, title, blk.label, sessionLabel);
+      const convId = extractConversationId(...cmdlines.map((c) => c.join(" ")), title, blk.label, sessionLabel);
       return {
         agent,
         sessionId: convId,

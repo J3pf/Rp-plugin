@@ -19,7 +19,8 @@ const KNOWN_EXTERNAL_AGENTS = {
     opencode: "opencode",
     gemini: "gemini",
     copilot: "copilot",
-    "cursor-agent": "cursor-agent",
+    cursor: "cursor",
+    "cursor-agent": "cursor",
 };
 const SKIPPED_BINARIES = new Set(["pi", "gentle-shell", "bash", "zsh", "fish", "sh", "dash", "ash", "tcsh", "csh", "pwsh", "powershell", "cmd"]);
 const RELEVANT_REX_EVENT_TYPES = new Set([
@@ -43,16 +44,42 @@ function normalizeBinaryToken(raw) {
         return "";
     return path.basename(trimmed).replace(/\.(?:exe|cmd|bat)$/i, "").toLowerCase();
 }
+const VALUE_TAKING_FLAGS = new Set([
+    "--conversation",
+    "-e",
+    "--eval",
+    "-r",
+    "--require",
+    "--import",
+    "--loader",
+    "--conditions",
+    "-C",
+    "--cwd",
+    "-f",
+    "--file",
+    "-m",
+    "-c",
+    "-o",
+    "--output",
+    "-p",
+    "--print",
+]);
 function extractCmdlineExecTokens(cmdline) {
     if (!Array.isArray(cmdline) || cmdline.length === 0)
         return [];
     const out = [];
     for (let i = 0; i < cmdline.length && out.length < 3; i++) {
         const raw = cmdline[i];
-        if (!raw || raw.startsWith("-"))
+        if (!raw)
             continue;
-        // Skip values of flags that take an argument (e.g. `--conversation <id>` or `-r <mod>`)
-        if (i > 0 && cmdline[i - 1].startsWith("-") && !cmdline[i - 1].includes("="))
+        if (raw.startsWith("-")) {
+            // Only skip the following token for known value-taking flags without `=`
+            if (!raw.includes("=") && VALUE_TAKING_FLAGS.has(raw)) {
+                i++;
+            }
+            continue;
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(raw))
             continue;
         const tok = normalizeBinaryToken(raw);
         if (tok)
@@ -61,7 +88,12 @@ function extractCmdlineExecTokens(cmdline) {
     return out;
 }
 export function detectRexAgentKind(proc, records, blockLabel, cmdline) {
-    const cmdTokens = extractCmdlineExecTokens(cmdline);
+    const cmdlines = !Array.isArray(cmdline) || cmdline.length === 0
+        ? []
+        : Array.isArray(cmdline[0])
+            ? cmdline
+            : [cmdline];
+    const cmdTokens = cmdlines.flatMap((c) => extractCmdlineExecTokens(c));
     const procTokens = [
         normalizeBinaryToken(proc?.foreground?.name),
         normalizeBinaryToken(proc?.foreground?.argv0),
@@ -193,7 +225,7 @@ function extractConversationId(...candidates) {
     for (const raw of candidates) {
         if (!raw)
             continue;
-        const m = /--conversation\s+([A-Za-z0-9_-]{8,128})/.exec(raw);
+        const m = /--conversation(?:=|\s+)([A-Za-z0-9_-]{8,128})/.exec(raw);
         if (m?.[1] && SAFE_CONV_ID_RE.test(m[1]))
             return m[1];
     }
@@ -236,14 +268,31 @@ export class RexAdapter {
         const sid = this.blockSessionMap.get(paneId);
         return sid ? ["-s", sid, "-b", paneId] : ["-b", paneId];
     }
-    readWrapperCmdline(proc) {
-        const candidate = proc?.foreground ?? proc?.child;
-        if (!candidate || typeof candidate.pid !== "number")
-            return null;
-        const tok = normalizeBinaryToken(candidate.name || candidate.argv0 || candidate.path);
-        if (!tok || !RUNTIME_WRAPPERS.has(tok))
-            return null;
-        return this.readCmdlineFn(candidate.pid);
+    readProcessCmdlines(proc, onlyWrappers, cache) {
+        const candidates = [proc?.foreground, proc?.child];
+        const seenPids = new Set();
+        const out = [];
+        for (const candidate of candidates) {
+            if (!candidate || typeof candidate.pid !== "number" || seenPids.has(candidate.pid))
+                continue;
+            seenPids.add(candidate.pid);
+            if (onlyWrappers) {
+                const tok = normalizeBinaryToken(candidate.name || candidate.argv0 || candidate.path);
+                if (!tok || !RUNTIME_WRAPPERS.has(tok))
+                    continue;
+            }
+            let cmd;
+            if (cache?.has(candidate.pid)) {
+                cmd = cache.get(candidate.pid) ?? null;
+            }
+            else {
+                cmd = this.readCmdlineFn(candidate.pid);
+                cache?.set(candidate.pid, cmd);
+            }
+            if (cmd && cmd.length > 0)
+                out.push(cmd);
+        }
+        return out;
     }
     async listAgents() {
         const lsRes = await this.runner("rex", [...this.serverArgs(), "--autostart=false", "ls", "--json"], {
@@ -300,21 +349,25 @@ export class RexAdapter {
                 return null;
             const statusObj = statusRes.code === 0 ? parseJsonSafe(statusRes.stdout) : null;
             const records = Array.isArray(statusObj?.records) ? statusObj.records : [];
-            let cmdline = null;
+            const cmdlineCache = new Map();
+            let cmdlines = [];
             let agent = detectRexAgentKind(proc, records, blk.label);
             if (!agent) {
-                cmdline = this.readWrapperCmdline(proc);
-                if (cmdline)
-                    agent = detectRexAgentKind(proc, records, blk.label, cmdline);
+                cmdlines = this.readProcessCmdlines(proc, true, cmdlineCache);
+                if (cmdlines.length > 0) {
+                    agent = detectRexAgentKind(proc, records, blk.label, cmdlines);
+                }
             }
             if (!agent)
                 return null;
+            if (agent === "agy") {
+                cmdlines = this.readProcessCmdlines(proc, false, cmdlineCache);
+            }
             const mapped = mapRexProgramStatus(records);
             nextBlockStatusMap.set(blockId, mapped.status);
             const cwd = proc?.foreground?.cwd || proc?.child?.cwd || process.cwd();
             const title = mapped.title || (typeof blk.label === "string" && blk.label !== "shell" ? blk.label : sessionLabel);
-            const cmdlineJoined = cmdline ? cmdline.join(" ") : null;
-            const convId = extractConversationId(cmdlineJoined, title, blk.label, sessionLabel);
+            const convId = extractConversationId(...cmdlines.map((c) => c.join(" ")), title, blk.label, sessionLabel);
             return {
                 agent,
                 sessionId: convId,
