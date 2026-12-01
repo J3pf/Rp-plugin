@@ -331,6 +331,20 @@ export interface GitDiscardResult {
   ok: boolean;
 }
 
+export interface HostFileExport {
+  machineId: string;
+  cwd: string;
+  path: string;
+}
+
+export interface HostFileExportResult {
+  blobId: string;
+  name: string;
+  mime: string;
+  size: number;
+  sha256: string;
+}
+
 /** Message types the plugin sends that must never be dropped from the outbound queue. */
 export const CRITICAL_TYPES = new Set([
   "agent.hello",

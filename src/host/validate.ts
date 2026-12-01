@@ -155,7 +155,7 @@ export function isBlockedSecretPath(filePath: string, platform: NodeJS.Platform 
     if (BLOCKED_SECRET_DIRS.has(seg)) return true;
     if (i === segments.length - 1) {
       if (BLOCKED_SECRET_EXACT.has(seg)) return true;
-      if (seg.startsWith(".env.")) return true;
+      if (seg.startsWith(".env")) return true;
       if (/^id_(?:rsa|ed25519|ecdsa|dsa)(?:\..+)?$/.test(seg)) return true;
       const ext = (platform === "win32" ? path.win32 : path.posix).extname(seg);
       if (ext && BLOCKED_SECRET_EXTS.has(ext)) return true;
@@ -209,6 +209,8 @@ export interface ResolvedExportFile {
   name: string;
   size: number;
   mime: string;
+  dev: number;
+  ino: number;
 }
 
 /**
@@ -278,6 +280,8 @@ export function resolveFileWithinRoots(
     name,
     size: st.size,
     mime: guessExportMime(name),
+    dev: st.dev,
+    ino: st.ino,
   };
 }
 

@@ -30,6 +30,9 @@ describe("resolveFileWithinRoots & secret denylist", () => {
       "/repo/.env",
       "/repo/.env.local",
       "/repo/.env.production",
+      "/repo/.envrc",
+      "/repo/.env-production",
+      "/repo/.env_local",
       "/repo/certs/server.pem",
       "/repo/certs/tls.key",
       "/repo/ios/AuthKey.p8",
@@ -184,6 +187,89 @@ describe("exportHostFile & HostConnection host.file_export", () => {
       expect(seenContentType).toContain("multipart/form-data; boundary=");
       expect(seenBody).toContain('filename="artifact.txt"');
       expect(seenBody).toContain(bodyText);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("blocks symlink TOCTOU swap, handles growing files without Content-Length mismatch, and propagates relay error.message", async () => {
+    const root = makeTmp("rp-export-toctou-");
+    const repo = path.join(root, "app");
+    fs.mkdirSync(repo, { recursive: true });
+    const target = path.join(repo, "live.log");
+    const secret = path.join(repo, ".envrc");
+    fs.writeFileSync(target, "line1\n", "utf8");
+    fs.writeFileSync(secret, "SECRET_TOKEN=xyz\n", "utf8");
+
+    let mode: "ok" | "quota_error" = "ok";
+    let receivedBody = "";
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        receivedBody = Buffer.concat(chunks).toString("utf8");
+        if (mode === "quota_error") {
+          res.writeHead(413, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { code: "quota_exceeded", message: "blob quota exceeded" } }));
+          return;
+        }
+        const sha = crypto.createHash("sha256").update(receivedBody).digest("hex");
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            blobId: "01JGROW000000000000000001",
+            sha256: sha,
+            size: Buffer.byteLength("line1\nline2-appended\n"),
+            mime: "text/plain",
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const relayUrl = `http://127.0.0.1:${port}`;
+    const cfg = normalizeHostConfig({ roots: [root] });
+
+    try {
+      // 1. Growing file between stat and open succeeds via chunked transfer without Content-Length mismatch
+      const grown = await exportHostFile({
+        relayUrl,
+        token: "m-tok",
+        cfg,
+        cwd: repo,
+        path: "live.log",
+        getAgent: async () => {
+          fs.appendFileSync(target, "line2-appended\n", "utf8");
+          return undefined;
+        },
+      });
+      expect(grown.blobId).toBe("01JGROW000000000000000001");
+      expect(receivedBody).toContain("line1\nline2-appended\n");
+
+      // 2. Relay nested { error: { code, message } } is surfaced cleanly
+      mode = "quota_error";
+      await expect(
+        exportHostFile({ relayUrl, token: "m-tok", cfg, cwd: repo, path: "live.log" }),
+      ).rejects.toThrow(/blob quota exceeded/);
+
+      // 3. Symlink swap between resolveFileWithinRoots and openVerifiedExportFd is rejected via O_NOFOLLOW
+      mode = "ok";
+      const swapTarget = path.join(repo, "swap.txt");
+      fs.writeFileSync(swapTarget, "innocent", "utf8");
+      await expect(
+        exportHostFile({
+          relayUrl,
+          token: "m-tok",
+          cfg,
+          cwd: repo,
+          path: "swap.txt",
+          getAgent: async () => {
+            fs.unlinkSync(swapTarget);
+            fs.symlinkSync(secret, swapTarget);
+            return undefined;
+          },
+        }),
+      ).rejects.toThrow(/symlink|changed/i);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

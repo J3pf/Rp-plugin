@@ -193,6 +193,10 @@ describe("wire contract (PROTOCOLO v1)", () => {
       }),
     ).not.toEqual([]);
     expect(validators["host.git_discard.result"]!({ cwd: "/repo", path: "", ok: true })).not.toEqual([]);
+    expect(validators["host.file_export.result"]).toBeDefined();
+    expect(
+      validators["host.file_export.result"]!({ blobId: "", name: "", mime: "text/plain", size: -1, sha256: "bad" }),
+    ).not.toEqual([]);
   });
 
   it("rp-host messages validate", async () => {
@@ -277,6 +281,21 @@ describe("wire contract (PROTOCOLO v1)", () => {
       expect(discard.t).toBe("host.git_discard.result");
       expect(validateEnvelope(discard)).toEqual([]);
       expect(discard.d).toMatchObject({ ok: true, path: "new.txt" });
+
+      relay.httpResponses.set("/v1/blobs", () => ({
+        status: 201,
+        body: {
+          blobId: "01JCONTRACTBLOB0001",
+          mime: "text/plain",
+          size: 12,
+          sha256: "a".repeat(64),
+          expiresAt: Date.now() + 60_000,
+        },
+      }));
+      const exported = await ask("host.file_export", { machineId: "M", cwd: repoDir, path: "file.txt" });
+      expect(exported.t).toBe("host.file_export.result");
+      expect(validateEnvelope(exported)).toEqual([]);
+      expect(exported.d).toMatchObject({ blobId: "01JCONTRACTBLOB0001", name: "file.txt", size: 12 });
     } finally {
       hc.stop();
       fs.rmSync(root, { recursive: true, force: true });

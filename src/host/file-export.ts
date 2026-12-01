@@ -4,16 +4,11 @@ import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import { getProxyAgent, toHttpUrl } from "../shared/http.ts";
+import type { HostFileExportResult } from "../shared/protocol.ts";
 import type { HostConfig } from "./config.ts";
-import { HostError, MAX_EXPORT_FILE_BYTES, resolveFileWithinRoots } from "./validate.ts";
+import { HostError, MAX_EXPORT_FILE_BYTES, type ResolvedExportFile, resolveFileWithinRoots } from "./validate.ts";
 
-export interface HostFileExportResult {
-  blobId: string;
-  name: string;
-  mime: string;
-  size: number;
-  sha256: string;
-}
+export type { HostFileExportResult };
 
 export interface ExportHostFileOptions {
   relayUrl: string;
@@ -24,27 +19,70 @@ export interface ExportHostFileOptions {
   redactContent?: boolean;
   maxBytes?: number;
   timeoutMs?: number;
+  /** @internal test seam for deterministic TOCTOU / proxy verification */
+  getAgent?: typeof getProxyAgent;
 }
 
 function sanitizeHeaderFilename(name: string): string {
   return name.replace(/[\r\n"\\]/g, "_").slice(0, 200) || "file";
 }
 
+function openVerifiedExportFd(resolved: ResolvedExportFile, maxBytes: number): { fd: number; size: number } {
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number;
+  try {
+    fd = fs.openSync(resolved.realPath, flags);
+  } catch (err: any) {
+    if (err?.code === "ELOOP") {
+      throw new HostError("bad_request", "file path changed to a symlink");
+    }
+    if (err?.code === "ENOENT") {
+      throw new HostError("not_found", "file does not exist");
+    }
+    throw new HostError("bad_request", err?.message ?? "cannot open file");
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      throw new HostError("bad_request", "target is not a regular file");
+    }
+    if (st.dev !== resolved.dev || st.ino !== resolved.ino) {
+      throw new HostError("bad_request", "file changed during export");
+    }
+    if (st.size > maxBytes) {
+      throw new HostError("bad_request", `file exceeds maximum export size of ${maxBytes} bytes`);
+    }
+    return { fd, size: st.size };
+  } catch (err) {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      /* ignore close errors */
+    }
+    throw err;
+  }
+}
+
 async function streamMultipartUpload(
   url: string,
   token: string,
-  filePath: string,
+  agent: Awaited<ReturnType<typeof getProxyAgent>>,
+  fd: number,
   filename: string,
   mime: string,
-  size: number,
+  maxBytes: number,
   timeoutMs = 60_000,
 ): Promise<{ blobId: string; sha256: string; size: number; mime: string }> {
   const u = new URL(url);
   if (u.protocol !== "http:" && u.protocol !== "https:") {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      /* ignore */
+    }
     throw new HostError("internal", `unsupported relay protocol: ${u.protocol}`);
   }
   const lib = u.protocol === "https:" ? https : http;
-  const agent = await getProxyAgent();
   const boundary = `----RpHostExport${crypto.randomBytes(12).toString("hex")}`;
   const safeName = sanitizeHeaderFilename(filename);
   const preamble = Buffer.from(
@@ -52,17 +90,28 @@ async function streamMultipartUpload(
     "utf8",
   );
   const epilogue = Buffer.from(`\r\n--${boundary}--\r\n`, "utf8");
-  const contentLength = preamble.length + size + epilogue.length;
 
   return new Promise((resolve, reject) => {
     let settled = false;
     let fileStream: fs.ReadStream | null = null;
+    let fdOwnedByStream = false;
+    const closeRawFd = () => {
+      if (!fdOwnedByStream) {
+        fdOwnedByStream = true;
+        try {
+          fs.closeSync(fd);
+        } catch {
+          /* ignore */
+        }
+      }
+    };
     const done = (err: Error | null, value?: { blobId: string; sha256: string; size: number; mime: string }) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (err) {
         fileStream?.destroy();
+        closeRawFd();
         reject(err);
       } else {
         resolve(value!);
@@ -77,7 +126,6 @@ async function streamMultipartUpload(
         headers: {
           Authorization: `Bearer ${token}`,
           "Content-Type": `multipart/form-data; boundary=${boundary}`,
-          "Content-Length": String(contentLength),
         },
       },
       (res) => {
@@ -97,7 +145,12 @@ async function streamMultipartUpload(
           }
           const status = res.statusCode ?? 0;
           if (status !== 201 && status !== 200) {
-            const msg = typeof json?.message === "string" ? json.message : `upload failed (${status})`;
+            const msg =
+              typeof json?.error?.message === "string"
+                ? json.error.message
+                : typeof json?.message === "string"
+                  ? json.message
+                  : `upload failed (${status})`;
             done(new HostError(status === 413 || status === 400 ? "bad_request" : "internal", msg));
             return;
           }
@@ -129,15 +182,33 @@ async function streamMultipartUpload(
     req.on("error", (err) => done(new HostError("internal", err.message)));
 
     req.write(preamble);
-    fileStream = fs.createReadStream(filePath);
+    fdOwnedByStream = true;
+    fileStream = fs.createReadStream("", { fd, autoClose: true });
+    let streamedBytes = 0;
+    fileStream.on("data", (chunk: string | Buffer) => {
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      streamedBytes += buf.length;
+      if (streamedBytes > maxBytes) {
+        const limitErr = new HostError("bad_request", `file exceeds maximum export size of ${maxBytes} bytes`);
+        fileStream?.destroy();
+        req.destroy(limitErr);
+        done(limitErr);
+        return;
+      }
+      if (!req.write(buf)) {
+        fileStream?.pause();
+        req.once("drain", () => {
+          if (!settled) fileStream?.resume();
+        });
+      }
+    });
     fileStream.on("error", (err) => {
       req.destroy(err);
       done(new HostError("internal", err.message));
     });
     fileStream.on("end", () => {
-      req.end(epilogue);
+      if (!settled) req.end(epilogue);
     });
-    fileStream.pipe(req, { end: false });
   });
 }
 
@@ -148,13 +219,16 @@ export async function exportHostFile(opts: ExportHostFileOptions): Promise<HostF
   const maxBytes = opts.maxBytes ?? MAX_EXPORT_FILE_BYTES;
   const resolved = resolveFileWithinRoots(opts.cfg, opts.cwd, opts.path, maxBytes);
   const uploadUrl = toHttpUrl(opts.relayUrl, "/v1/blobs");
+  const agent = await (opts.getAgent ?? getProxyAgent)();
+  const { fd } = openVerifiedExportFd(resolved, maxBytes);
   const uploaded = await streamMultipartUpload(
     uploadUrl,
     opts.token,
-    resolved.realPath,
+    agent,
+    fd,
     resolved.name,
     resolved.mime,
-    resolved.size,
+    maxBytes,
     opts.timeoutMs,
   );
   return {

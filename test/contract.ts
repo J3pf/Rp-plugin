@@ -299,6 +299,18 @@ export const validators: Record<string, (d: any) => string[]> = {
       },
       "host.herdr_layout.result",
     ),
+  "host.file_export.result": (d) =>
+    check(
+      d,
+      {
+        blobId: isStr,
+        name: isStr,
+        mime: isStr,
+        size: (v) => typeof v === "number" && Number.isInteger(v) && v >= 0,
+        sha256: (v) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v),
+      },
+      "host.file_export.result",
+    ),
 };
 
 export function validateEnvelope(e: any): string[] {

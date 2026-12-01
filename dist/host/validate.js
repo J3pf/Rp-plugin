@@ -151,7 +151,7 @@ export function isBlockedSecretPath(filePath, platform = process.platform) {
         if (i === segments.length - 1) {
             if (BLOCKED_SECRET_EXACT.has(seg))
                 return true;
-            if (seg.startsWith(".env."))
+            if (seg.startsWith(".env"))
                 return true;
             if (/^id_(?:rsa|ed25519|ecdsa|dsa)(?:\..+)?$/.test(seg))
                 return true;
@@ -261,6 +261,8 @@ export function resolveFileWithinRoots(cfg, cwd, requestedPath, maxBytes = MAX_E
         name,
         size: st.size,
         mime: guessExportMime(name),
+        dev: st.dev,
+        ino: st.ino,
     };
 }
 export function validatePaneId(id) {
