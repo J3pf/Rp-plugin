@@ -31,6 +31,8 @@ const RELEVANT_REX_EVENT_TYPES = new Set([
     "block_closed",
     "block_label_changed",
     "program_status_changed",
+    "ports_changed",
+    "terminal.ports_changed",
     "child_exited",
     "terminal.child_exited",
     "title_changed",
@@ -182,6 +184,51 @@ function mapOscState(state) {
         default:
             return "idle";
     }
+}
+function resolveRexPortLabel(proc) {
+    if (!proc)
+        return null;
+    const rawScript = typeof proc.script === "string" ? path.basename(proc.script.trim()) : "";
+    const cleanScript = rawScript.replace(/\.(?:m?js|cjs|ts|mts|cts|py|rb|sh|exe|cmd|bat)$/i, "");
+    const rawName = normalizeBinaryToken(proc.name || proc.argv0);
+    const candidate = rawName && !RUNTIME_WRAPPERS.has(rawName)
+        ? rawName
+        : cleanScript && cleanScript !== "index" && cleanScript !== "main" && cleanScript !== "server"
+            ? cleanScript
+            : rawName || cleanScript;
+    const sanitized = candidate.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 32);
+    return sanitized || null;
+}
+export function parseRexPortsResponse(raw) {
+    if (!raw || typeof raw !== "object")
+        return [];
+    const obj = raw;
+    if (!Array.isArray(obj.ports) || obj.ports.length === 0)
+        return [];
+    const procByPid = new Map();
+    if (Array.isArray(obj.processes)) {
+        for (const p of obj.processes) {
+            if (typeof p?.pid === "number" && Number.isInteger(p.pid) && p.pid > 0) {
+                procByPid.set(p.pid, p);
+            }
+        }
+    }
+    const seen = new Set();
+    const out = [];
+    for (const entry of obj.ports) {
+        const port = entry?.port;
+        if (typeof port !== "number" || !Number.isInteger(port) || port < 1024 || port > 65535 || seen.has(port)) {
+            continue;
+        }
+        if (typeof entry.protocol === "string" && entry.protocol.trim() && !/^tcp/i.test(entry.protocol.trim())) {
+            continue;
+        }
+        seen.add(port);
+        const proc = typeof entry.pid === "number" ? procByPid.get(entry.pid) : undefined;
+        out.push({ port, label: resolveRexPortLabel(proc) });
+    }
+    out.sort((a, b) => a.port - b.port);
+    return out.slice(0, 8);
 }
 export function mapRexProgramStatus(records) {
     if (!records.length)
@@ -365,6 +412,8 @@ export class RexAdapter {
             }
             const mapped = mapRexProgramStatus(records);
             nextBlockStatusMap.set(blockId, mapped.status);
+            const portsRes = await this.runner("rex", [...this.serverArgs(), "block", "call", "-s", sessionId, "-b", blockId, "ports"], { timeoutMs: 2_000 }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+            const devPorts = portsRes.code === 0 ? parseRexPortsResponse(parseJsonSafe(portsRes.stdout)) : [];
             const cwd = proc?.foreground?.cwd || proc?.child?.cwd || process.cwd();
             const title = mapped.title || (typeof blk.label === "string" && blk.label !== "shell" ? blk.label : sessionLabel);
             const convId = extractConversationId(...cmdlines.map((c) => c.join(" ")), title, blk.label, sessionLabel);
@@ -378,6 +427,7 @@ export class RexAdapter {
                 workspaceId: sessionId,
                 title,
                 stateChangeSeq: mapped.stateChangeSeq,
+                ...(devPorts.length > 0 ? { devPorts } : {}),
             };
         });
         const discovered = inspected.filter((item) => item !== null);

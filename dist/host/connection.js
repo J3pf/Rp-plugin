@@ -5,6 +5,7 @@ import { CLOSE, envelope, parseEnvelope } from "../shared/protocol.js";
 import { WsKeepalive, createRelayWebSocket, isFatalCloseCode, toWsUrl } from "../shared/http.js";
 import { backoffDelay, errMsg } from "../shared/util.js";
 import { HostError, listDirs, validateSessionId } from "./validate.js";
+import { exportHostFile } from "./file-export.js";
 import { gitDiff, gitDiscard } from "./git.js";
 const MAX_CONCURRENT_RPCS = 4;
 const MAX_QUEUED_RPCS = 32;
@@ -327,6 +328,18 @@ export class HostConnection {
                 case "host.git_discard": {
                     const res = await gitDiscard(this.o.cfg, String(d.cwd ?? ""), String(d.path ?? ""));
                     return reply("host.git_discard.result", res);
+                }
+                case "host.file_export": {
+                    const exporter = this.o.fileExporter ?? exportHostFile;
+                    const res = await exporter({
+                        relayUrl: this.o.relayUrl,
+                        token: this.o.token,
+                        cfg: this.o.cfg,
+                        cwd: String(d.cwd ?? ""),
+                        path: String(d.path ?? ""),
+                        redactContent: !!this.o.redactContent,
+                    });
+                    return reply("host.file_export.result", res);
                 }
                 case "host.herdr_layout":
                     return reply("host.herdr_layout.result", await this.o.manager.herdrLayout());

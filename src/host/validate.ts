@@ -120,6 +120,167 @@ export function validateSessionId(id: unknown): string {
   return id;
 }
 
+export const MAX_EXPORT_FILE_BYTES = 25 * 1024 * 1024;
+
+const BLOCKED_SECRET_DIRS = new Set([".ssh", ".gnupg", ".aws", ".docker", ".git", ".rp", ".pi"]);
+const BLOCKED_SECRET_EXACT = new Set([
+  ".env",
+  ".netrc",
+  ".npmrc",
+  ".pypirc",
+  ".pgpass",
+  "keystore.properties",
+  "google-services.json",
+  "googleservice-info.plist",
+  "host.json",
+  "credentials",
+  "credentials.json",
+  "secrets.json",
+  "secrets.yaml",
+  "secrets.yml",
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  "id_dsa",
+]);
+const BLOCKED_SECRET_EXTS = new Set([".pem", ".key", ".p8", ".p12", ".pfx", ".jks", ".keystore"]);
+
+/** Returns true if any path segment or filename matches known secret, key, or VCS credential patterns. */
+export function isBlockedSecretPath(filePath: string, platform: NodeJS.Platform = process.platform): boolean {
+  const normalized = filePath.replace(/\\/g, "/");
+  const segments = normalized.split("/").filter(Boolean);
+  if (segments.length === 0) return true;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!.toLowerCase();
+    if (BLOCKED_SECRET_DIRS.has(seg)) return true;
+    if (i === segments.length - 1) {
+      if (BLOCKED_SECRET_EXACT.has(seg)) return true;
+      if (seg.startsWith(".env.")) return true;
+      if (/^id_(?:rsa|ed25519|ecdsa|dsa)(?:\..+)?$/.test(seg)) return true;
+      const ext = (platform === "win32" ? path.win32 : path.posix).extname(seg);
+      if (ext && BLOCKED_SECRET_EXTS.has(ext)) return true;
+    }
+  }
+  return false;
+}
+
+const EXPORT_MIME_BY_EXT: Record<string, string> = {
+  ".pdf": "application/pdf",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".svg": "image/svg+xml",
+  ".json": "application/json",
+  ".txt": "text/plain",
+  ".log": "text/plain",
+  ".md": "text/markdown",
+  ".csv": "text/csv",
+  ".html": "text/html",
+  ".htm": "text/html",
+  ".xml": "application/xml",
+  ".zip": "application/zip",
+  ".gz": "application/gzip",
+  ".tar": "application/x-tar",
+  ".apk": "application/vnd.android.package-archive",
+  ".ts": "text/plain",
+  ".tsx": "text/plain",
+  ".js": "text/javascript",
+  ".mjs": "text/javascript",
+  ".kt": "text/plain",
+  ".kts": "text/plain",
+  ".py": "text/plain",
+  ".go": "text/plain",
+  ".rs": "text/plain",
+  ".sh": "text/plain",
+  ".yaml": "text/yaml",
+  ".yml": "text/yaml",
+  ".toml": "text/plain",
+};
+
+export function guessExportMime(filename: string): string {
+  const ext = path.extname(filename).toLowerCase();
+  return EXPORT_MIME_BY_EXT[ext] ?? "application/octet-stream";
+}
+
+export interface ResolvedExportFile {
+  realPath: string;
+  name: string;
+  size: number;
+  mime: string;
+}
+
+/**
+ * Two-pass lexical + realpath validation for exporting a regular file within an agent's cwd and host roots,
+ * enforcing size limits and blocking secret/credential files before and after symlink resolution.
+ */
+export function resolveFileWithinRoots(
+  cfg: HostConfig,
+  cwd: string,
+  requestedPath: string,
+  maxBytes = MAX_EXPORT_FILE_BYTES,
+  platform: NodeJS.Platform = process.platform,
+): ResolvedExportFile {
+  if (typeof requestedPath !== "string" || !requestedPath.trim() || requestedPath.length > 1024 || requestedPath.includes("\0")) {
+    throw new HostError("bad_request", "invalid file path");
+  }
+  const realCwd = resolveWithinRoots(cfg, cwd, platform);
+  const p = platform === "win32" ? path.win32 : path.posix;
+  const resolvePath = platform === process.platform ? path.resolve : p.resolve;
+
+  const candidate = p.isAbsolute(requestedPath) ? resolvePath(requestedPath) : resolvePath(realCwd, requestedPath);
+  if (!isInside(realCwd, candidate, platform)) {
+    throw new HostError("bad_request", "file path is outside the agent workspace");
+  }
+  if (isBlockedSecretPath(candidate, platform)) {
+    throw new HostError("bad_request", "exporting secret or credential files is forbidden");
+  }
+
+  let real: string;
+  try {
+    real = fs.realpathSync(candidate);
+  } catch {
+    throw new HostError("not_found", "file does not exist");
+  }
+  if (!isInside(realCwd, real, platform)) {
+    throw new HostError("bad_request", "file path escapes the agent workspace");
+  }
+  const canonicalRoots = cfg.roots.map((r) => {
+    const absRoot = resolvePath(r);
+    try {
+      return fs.realpathSync(absRoot);
+    } catch {
+      return absRoot;
+    }
+  });
+  if (!canonicalRoots.some((r) => isInside(r, real, platform))) {
+    throw new HostError("bad_request", "file path is outside the allowed roots");
+  }
+  if (isBlockedSecretPath(real, platform)) {
+    throw new HostError("bad_request", "exporting secret or credential files is forbidden");
+  }
+
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(real);
+  } catch {
+    throw new HostError("not_found", "file does not exist");
+  }
+  if (!st.isFile()) throw new HostError("bad_request", "target is not a regular file");
+  if (st.size > maxBytes) {
+    throw new HostError("bad_request", `file exceeds maximum export size of ${maxBytes} bytes`);
+  }
+
+  const name = p.basename(real).slice(0, 200) || "file";
+  return {
+    realPath: real,
+    name,
+    size: st.size,
+    mime: guessExportMime(name),
+  };
+}
+
 export function validatePaneId(id: unknown): string {
   if (typeof id !== "string" || !/^[0-9A-Za-z][0-9A-Za-z_.:-]{0,63}$/.test(id)) {
     throw new HostError("bad_request", "invalid paneId");

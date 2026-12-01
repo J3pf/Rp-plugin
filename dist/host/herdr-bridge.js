@@ -20,7 +20,7 @@ import { AGY_GATE_PROMPT_TIMEOUT_MS, gateSocketPath, installAgyHooks, runAgyHook
 import { AgyGateServer } from "./bridge/gate-server.js";
 import { MAX_AGY_QUESTIONNAIRE_BATCH, buildAskQuestionKeystrokePlan, buildAskQuestionPromptSpec, deliverAskQuestionPlanWithAdapter, } from "./bridge/agy-ask-question.js";
 import { HerdrAdapter } from "./bridge/multiplexer.js";
-import { extractRecentCommandOutput, herdrPriorityStatusRank, mapHerdrAgentStatus, parseHerdrAgentList, readHerdrPanelSortMode, sortHerdrAgentsForDisplay, } from "./bridge/herdr-discovery.js";
+import { extractRecentCommandOutput, herdrPriorityStatusRank, mapHerdrAgentStatus, parseHerdrAgentList, readHerdrPanelSortMode, serializeDevPortsSpec, sortHerdrAgentsForDisplay, } from "./bridge/herdr-discovery.js";
 import { configDir } from "../shared/platform.js";
 import { encodeHerdrTabId, newId, } from "../shared/protocol.js";
 import { LruSet, atomicWriteFileSync, errMsg, safeUser, stripAnsi, truncateBytes } from "../shared/util.js";
@@ -60,7 +60,7 @@ export class BridgedAgentSession {
     lastSentName = "";
     lastSentTabId = null;
     lastSentOrderIndex = undefined;
-    lastSentContextSpec = "";
+    lastSentStatusesJson = "";
     lastSentModelId = "";
     lastSentModel = null;
     orderHelloTimer = null;
@@ -168,18 +168,30 @@ export class BridgedAgentSession {
         const { model } = readExternalAgentModelWithState(this.info.agent, this.info.cwd, this.info.sessionId, undefined, this.transcriptReader ? { knownTranscriptModel: null } : undefined);
         return model.id || null;
     }
-    syncContextIfChanged(direct = false) {
+    buildMergedStatuses() {
+        const items = {};
         const ctx = this.getContextUsage();
-        if (!ctx || ctx.tokens <= 0 || ctx.contextWindow <= 0)
-            return;
-        const spec = `${ctx.tokens}/${ctx.contextWindow}`;
-        if (spec !== this.lastSentContextSpec) {
-            this.lastSentContextSpec = spec;
-            if (direct) {
-                this.conn.sendDirect("agent.statuses", { items: { "rp:context": spec } });
+        if (ctx && ctx.tokens > 0 && ctx.contextWindow > 0) {
+            items["rp:context"] = `${ctx.tokens}/${ctx.contextWindow}`;
+        }
+        if (!this.d.cfg.redactContent) {
+            const portsSpec = serializeDevPortsSpec(this.info.devPorts);
+            if (portsSpec) {
+                items["rp:ports"] = portsSpec;
             }
-            else {
-                this.conn.send("agent.statuses", { items: { "rp:context": spec } });
+        }
+        return items;
+    }
+    syncStatusesIfChanged(direct = false, force = false) {
+        if (!direct && !this.conn.connected)
+            return;
+        const items = this.buildMergedStatuses();
+        const serialized = JSON.stringify(items);
+        if (this.lastSentStatusesJson === "" && serialized === "{}")
+            return;
+        if (force || serialized !== this.lastSentStatusesJson) {
+            if (this.conn.sendDirect("agent.statuses", { items })) {
+                this.lastSentStatusesJson = serialized;
             }
         }
     }
@@ -206,7 +218,7 @@ export class BridgedAgentSession {
             return;
         this.lastSentModel = nextModel;
         this.lastSentModelId = nextModel.id;
-        this.syncContextIfChanged(false);
+        this.syncStatusesIfChanged(false);
         this.conn.sendDirect("agent.hello", this.makeHello());
         this.sendEvent({ type: "model_select", model: nextModel });
     }
@@ -321,7 +333,7 @@ export class BridgedAgentSession {
         const prevOrderIndex = this.info.orderIndex;
         const prevIsDone = this.effectiveStatus() === "done";
         const prevEmitted = this.lastEmittedStatus;
-        this.info = { ...this.info, ...next };
+        this.info = { ...this.info, ...next, devPorts: next.devPorts ?? [] };
         this.currentStatus = next.status;
         const nextIsDone = this.effectiveStatus() === "done";
         if (this.conn.connected && this.initialSnapshotSent) {
@@ -332,6 +344,7 @@ export class BridgedAgentSession {
             else if (prevOrderIndex !== this.info.orderIndex) {
                 this.scheduleOrderHello();
             }
+            this.syncStatusesIfChanged(false);
         }
         if (this.conn.connected &&
             (this.info.workspaceId !== prevWorkspace || this.info.paneId !== prevPane)) {
@@ -419,7 +432,7 @@ export class BridgedAgentSession {
         this.lastActiveTask = detail;
         this.lastEmittedStatus = status;
         this.conn.sendDirect("agent.status", { status, ...(detail ? { detail } : {}) });
-        this.syncContextIfChanged(true);
+        this.syncStatusesIfChanged(true, true);
         this.conn.needsSnapshot = false;
         for (const p of pendingAnswers(w))
             this.broker.handleAnswer(p.promptId, p.answer);
@@ -607,7 +620,7 @@ export class BridgedAgentSession {
         const meta = readExternalAgentMetadata(this.info.agent, this.info.cwd, this.info.sessionId, terminalText);
         if (meta.usage) {
             this.externalContextUsage = meta.usage;
-            this.syncContextIfChanged();
+            this.syncStatusesIfChanged();
         }
         this.applyExternalModel(meta.model, meta.uncertain);
     }
@@ -647,7 +660,7 @@ export class BridgedAgentSession {
         }
         if (offsetAdvanced || events.length > 0) {
             this.syncSessionNameIfChanged();
-            this.syncContextIfChanged();
+            this.syncStatusesIfChanged();
             this.syncModelIfChanged();
         }
         if (events.length > 0 || prunedBg > 0) {

@@ -1,0 +1,191 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { normalizeHostConfig } from "../src/host/config.ts";
+import { HostConnection } from "../src/host/connection.ts";
+import { exportHostFile } from "../src/host/file-export.ts";
+import { HostManager } from "../src/host/manager.ts";
+import { HostError, isBlockedSecretPath, resolveFileWithinRoots } from "../src/host/validate.ts";
+import { envelope, type Envelope } from "../src/shared/protocol.ts";
+
+const tempDirs: string[] = [];
+function makeTmp(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("resolveFileWithinRoots & secret denylist", () => {
+  it("blocks all sensitive secret, key, and VCS paths", () => {
+    const blocked = [
+      "/repo/.env",
+      "/repo/.env.local",
+      "/repo/.env.production",
+      "/repo/certs/server.pem",
+      "/repo/certs/tls.key",
+      "/repo/ios/AuthKey.p8",
+      "/repo/android/release.jks",
+      "/repo/android/upload.keystore",
+      "/repo/android/keystore.properties",
+      "/repo/app/google-services.json",
+      "/repo/ios/GoogleService-Info.plist",
+      "/repo/host.json",
+      "/repo/id_rsa",
+      "/repo/id_ed25519",
+      "/repo/id_ed25519.pub",
+      "/repo/.ssh/config",
+      "/repo/.aws/credentials",
+      "/repo/.git/config",
+      "/repo/secrets.yaml",
+    ];
+    for (const p of blocked) {
+      expect(isBlockedSecretPath(p), `expected ${p} to be blocked`).toBe(true);
+    }
+
+    const allowed = [
+      "/repo/dist/report.pdf",
+      "/repo/screenshots/login.png",
+      "/repo/README.md",
+      "/repo/build/outputs/apk/debug/app-debug.apk",
+      "/repo/src/env_parser.ts",
+    ];
+    for (const p of allowed) {
+      expect(isBlockedSecretPath(p), `expected ${p} to be allowed`).toBe(false);
+    }
+  });
+
+  it("enforces cwd/root boundaries, blocks symlink escapes, secret symlinks, directories, and oversized files", () => {
+    const root = makeTmp("rp-export-root-");
+    const outside = makeTmp("rp-export-outside-");
+    const repoA = path.join(root, "repo-a");
+    const repoB = path.join(root, "repo-b");
+    fs.mkdirSync(path.join(repoA, "dist"), { recursive: true });
+    fs.mkdirSync(repoB, { recursive: true });
+
+    const okFile = path.join(repoA, "dist", "report.pdf");
+    fs.writeFileSync(okFile, "PDF-DATA");
+    const secretFile = path.join(repoA, ".env.local");
+    fs.writeFileSync(secretFile, "API_KEY=secret");
+    const siblingFile = path.join(repoB, "notes.txt");
+    fs.writeFileSync(siblingFile, "other repo");
+    const outsideFile = path.join(outside, "passwd");
+    fs.writeFileSync(outsideFile, "root:x:0:0");
+
+    // Symlink pointing outside roots and symlink pointing to .env.local
+    const escapeLink = path.join(repoA, "dist", "escape.txt");
+    fs.symlinkSync(outsideFile, escapeLink);
+    const secretLink = path.join(repoA, "dist", "innocent.txt");
+    fs.symlinkSync(secretFile, secretLink);
+
+    const cfg = normalizeHostConfig({ roots: [root] });
+
+    // Valid relative & absolute paths inside cwd
+    const r1 = resolveFileWithinRoots(cfg, repoA, "dist/report.pdf");
+    expect(r1.name).toBe("report.pdf");
+    expect(r1.mime).toBe("application/pdf");
+    expect(r1.size).toBe(8);
+    expect(resolveFileWithinRoots(cfg, repoA, okFile).realPath).toBe(r1.realPath);
+
+    // Reject traversal, sibling repo, absolute outside, secret files, symlink escapes, dirs, oversized
+    expect(() => resolveFileWithinRoots(cfg, repoA, "../repo-b/notes.txt")).toThrow(HostError);
+    expect(() => resolveFileWithinRoots(cfg, repoA, outsideFile)).toThrow(HostError);
+    expect(() => resolveFileWithinRoots(cfg, repoA, ".env.local")).toThrow(HostError);
+    expect(() => resolveFileWithinRoots(cfg, repoA, "dist/escape.txt")).toThrow(HostError);
+    expect(() => resolveFileWithinRoots(cfg, repoA, "dist/innocent.txt")).toThrow(HostError);
+    expect(() => resolveFileWithinRoots(cfg, repoA, "dist")).toThrow(HostError);
+    expect(() => resolveFileWithinRoots(cfg, repoA, "dist/report.pdf", 4)).toThrow(HostError);
+    expect(() => resolveFileWithinRoots(cfg, repoA, "dist/missing.pdf")).toThrow(HostError);
+  });
+});
+
+describe("exportHostFile & HostConnection host.file_export", () => {
+  it("streams multipart upload with machine bearer token and rejects when redactContent is enabled", async () => {
+    const root = makeTmp("rp-export-http-");
+    const repo = path.join(root, "app");
+    fs.mkdirSync(repo, { recursive: true });
+    const filePath = path.join(repo, "artifact.txt");
+    const bodyText = "build-report-ok-12345";
+    fs.writeFileSync(filePath, bodyText, "utf8");
+    const expectedSha = crypto.createHash("sha256").update(bodyText).digest("hex");
+
+    let seenAuth = "";
+    let seenContentType = "";
+    let seenBody = "";
+    const server = http.createServer((req, res) => {
+      if (req.method === "POST" && req.url === "/v1/blobs") {
+        seenAuth = req.headers.authorization ?? "";
+        seenContentType = req.headers["content-type"] ?? "";
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+          seenBody = Buffer.concat(chunks).toString("utf8");
+          res.writeHead(201, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              blobId: "01JA00000000000000000000B9",
+              sha256: expectedSha,
+              size: Buffer.byteLength(bodyText),
+              mime: "text/plain",
+            }),
+          );
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const relayUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const cfg = normalizeHostConfig({ roots: [root] });
+
+      // Redact mode must refuse before touching disk/network
+      await expect(
+        exportHostFile({ relayUrl, token: "m-tok", cfg, cwd: repo, path: "artifact.txt", redactContent: true }),
+      ).rejects.toThrow(/redactContent/);
+
+      // Happy path through HostConnection.handle("host.file_export")
+      const mgr = new HostManager(cfg);
+      const sent: Envelope[] = [];
+      const conn = new HostConnection({
+        relayUrl,
+        machineId: "M1",
+        token: "m-tok",
+        cfg,
+        manager: mgr,
+        redactContent: false,
+      });
+      (conn as any).sendEnv = (e: Envelope) => sent.push(e);
+
+      await conn.handle(
+        envelope("host.file_export", { machineId: "M1", cwd: repo, path: "artifact.txt" }, { id: "req-1" }),
+      );
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.t).toBe("host.file_export.result");
+      expect(sent[0]!.re).toBe("req-1");
+      expect(sent[0]!.d).toEqual({
+        blobId: "01JA00000000000000000000B9",
+        name: "artifact.txt",
+        mime: "text/plain",
+        size: Buffer.byteLength(bodyText),
+        sha256: expectedSha,
+      });
+      expect(seenAuth).toBe("Bearer m-tok");
+      expect(seenContentType).toContain("multipart/form-data; boundary=");
+      expect(seenBody).toContain('filename="artifact.txt"');
+      expect(seenBody).toContain(bodyText);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});

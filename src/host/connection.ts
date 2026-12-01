@@ -7,6 +7,7 @@ import { backoffDelay, errMsg } from "../shared/util.ts";
 import type { HostConfig } from "./config.ts";
 import type { HostManager } from "./manager.ts";
 import { HostError, listDirs, validateSessionId } from "./validate.ts";
+import { exportHostFile, type ExportHostFileOptions, type HostFileExportResult } from "./file-export.ts";
 import { gitDiff, gitDiscard } from "./git.ts";
 
 const MAX_CONCURRENT_RPCS = 4;
@@ -50,6 +51,7 @@ export interface HostConnectionOptions {
   now?: () => number;
   maxConcurrentRpcs?: number;
   maxQueuedRpcs?: number;
+  fileExporter?: (opts: ExportHostFileOptions) => Promise<HostFileExportResult>;
 }
 
 export class HostConnection {
@@ -346,6 +348,18 @@ export class HostConnection {
         case "host.git_discard": {
           const res = await gitDiscard(this.o.cfg, String(d.cwd ?? ""), String(d.path ?? ""));
           return reply("host.git_discard.result", res);
+        }
+        case "host.file_export": {
+          const exporter = this.o.fileExporter ?? exportHostFile;
+          const res = await exporter({
+            relayUrl: this.o.relayUrl,
+            token: this.o.token,
+            cfg: this.o.cfg,
+            cwd: String(d.cwd ?? ""),
+            path: String(d.path ?? ""),
+            redactContent: !!this.o.redactContent,
+          });
+          return reply("host.file_export.result", res);
         }
         case "host.herdr_layout":
           return reply("host.herdr_layout.result", await this.o.manager.herdrLayout());

@@ -4,6 +4,29 @@ import os from "node:os";
 import path from "node:path";
 import { LruMap, SAFE_CONV_ID_RE } from "../../shared/util.js";
 import { parseJson, pick } from "../backends/herdr.js";
+export function serializeDevPortsSpec(ports) {
+    if (!Array.isArray(ports) || ports.length === 0)
+        return null;
+    const seen = new Set();
+    const normalized = [];
+    for (const entry of ports) {
+        const port = entry?.port;
+        if (!Number.isInteger(port) || port < 1 || port > 65535 || seen.has(port))
+            continue;
+        seen.add(port);
+        const cleanLabel = typeof entry.label === "string"
+            ? entry.label.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 32) || null
+            : null;
+        normalized.push({ port, label: cleanLabel });
+    }
+    if (normalized.length === 0)
+        return null;
+    normalized.sort((a, b) => a.port - b.port);
+    return normalized
+        .slice(0, 8)
+        .map((p) => (p.label ? `${p.port}:${p.label}` : String(p.port)))
+        .join(",");
+}
 const CONV_RE = /--conversation\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
 export function mapHerdrAgentStatus(rawStatus) {
     switch (rawStatus) {
