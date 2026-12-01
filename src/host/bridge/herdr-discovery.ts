@@ -8,6 +8,11 @@ import { parseJson, pick } from "../backends/herdr.ts";
 
 export type HerdrPanelSortMode = "priority" | "spaces";
 
+export interface DiscoveredDevPort {
+  port: number;
+  label: string | null;
+}
+
 export interface HerdrDiscoveredAgent {
   agent: string;
   sessionId: string | null;
@@ -19,6 +24,29 @@ export interface HerdrDiscoveredAgent {
   title: string | null;
   stateChangeSeq: number;
   orderIndex?: number;
+  devPorts?: DiscoveredDevPort[];
+}
+
+export function serializeDevPortsSpec(ports?: readonly DiscoveredDevPort[] | null): string | null {
+  if (!Array.isArray(ports) || ports.length === 0) return null;
+  const seen = new Set<number>();
+  const normalized: DiscoveredDevPort[] = [];
+  for (const entry of ports) {
+    const port = entry?.port;
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || seen.has(port)) continue;
+    seen.add(port);
+    const cleanLabel =
+      typeof entry.label === "string"
+        ? entry.label.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 32) || null
+        : null;
+    normalized.push({ port, label: cleanLabel });
+  }
+  if (normalized.length === 0) return null;
+  normalized.sort((a, b) => a.port - b.port);
+  return normalized
+    .slice(0, 8)
+    .map((p) => (p.label ? `${p.port}:${p.label}` : String(p.port)))
+    .join(",");
 }
 
 export type HerdrAgentItem = HerdrDiscoveredAgent;

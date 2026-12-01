@@ -8,6 +8,7 @@ import { DEFAULT_CONFIG } from "../src/extension/config.ts";
 import { detectStaticEnv } from "../src/extension/environment.ts";
 import type { Runner } from "../src/host/runner.ts";
 import { HerdrAgentBridge } from "../src/host/herdr-bridge.ts";
+import { serializeDevPortsSpec } from "../src/host/bridge/herdr-discovery.ts";
 import { HerdrAdapter } from "../src/host/bridge/multiplexer.ts";
 import { normalizeHostConfig } from "../src/host/config.ts";
 import { HostManager } from "../src/host/manager.ts";
@@ -16,6 +17,7 @@ import {
   detectRexAgentKind,
   mapRexKey,
   mapRexProgramStatus,
+  parseRexPortsResponse,
   type RexEventsChild,
 } from "../src/host/bridge/rex-adapter.ts";
 import { Osc7501Emitter, formatOsc7501, shouldEmitOsc7501 } from "../src/extension/osc7501.ts";
@@ -715,6 +717,168 @@ describe("RexAdapter optimizations & polish", () => {
       const raw = Buffer.from(b64!, "base64");
       expect(raw.length).toBeLessThanOrEqual(512);
       expect(() => strictUtf8.decode(raw)).not.toThrow();
+    }
+  });
+
+  it("parses Rex terminal ports, skips privileged/UDP ports, and caps/sorts results", () => {
+    const parsed = parseRexPortsResponse({
+      status: "ok",
+      ports: [
+        { port: 5173, address: "127.0.0.1", protocol: "tcp", pid: 101 },
+        { port: 3000, address: "0.0.0.0", protocol: "tcp6", pid: 102 },
+        { port: 80, address: "0.0.0.0", protocol: "tcp", pid: 103 }, // privileged -> skipped
+        { port: 5353, address: "0.0.0.0", protocol: "udp", pid: 104 }, // udp -> skipped
+        { port: 5173, address: "::1", protocol: "tcp", pid: 101 }, // dup -> skipped
+        { port: 8080, address: "127.0.0.1", protocol: "tcp", pid: 999 }, // unknown pid -> null label
+      ],
+      processes: [
+        { pid: 101, name: "node", script: "/repo/node_modules/.bin/vite" },
+        { pid: 102, name: "next-server", argv0: "next-server" },
+      ],
+    });
+    expect(parsed).toEqual([
+      { port: 3000, label: "next-server" },
+      { port: 5173, label: "vite" },
+      { port: 8080, label: null },
+    ]);
+    expect(serializeDevPortsSpec(parsed)).toBe("3000:next-server,5173:vite,8080");
+    expect(serializeDevPortsSpec([])).toBeNull();
+  });
+
+  it("publishes rp:ports via agent.statuses, clears them on close, and respects redactContent", async () => {
+    let portsPayload: unknown = {
+      ports: [{ port: 5173, protocol: "tcp", pid: 42 }],
+      processes: [{ pid: 42, name: "node", script: "vite" }],
+    };
+    const f = fakeRun({
+      "rex --autostart=false ls --json": () => ({
+        stdout: JSON.stringify({ sessions: [{ session_id: "session:s1", label: "web" }] }),
+      }),
+      "rex block ls -s session:s1 --json": () => ({
+        stdout: JSON.stringify({
+          blocks: [
+            {
+              block_id: "block:b1",
+              label: "claude",
+              creator_name: "com.superlogical.terminal",
+              window_id: "window:w1",
+            },
+            {
+              block_id: "block:shell",
+              label: "zsh",
+              creator_name: "com.superlogical.terminal",
+              window_id: "window:w2",
+            },
+          ],
+        }),
+      }),
+      "rex block call -s session:s1 -b block:b1 process": () => ({
+        stdout: JSON.stringify({ last_exit: null, foreground: { pid: 10, name: "claude", cwd: "/repo/web" } }),
+      }),
+      "rex block call -s session:s1 -b block:b1 program_status": () => ({
+        stdout: JSON.stringify({ records: [{ state: "working", app: "claude", updated_at: "2026-12-01T10:00:00Z" }] }),
+      }),
+      "rex block call -s session:s1 -b block:b1 ports": () => ({
+        stdout: JSON.stringify(portsPayload),
+      }),
+      "rex block call -s session:s1 -b block:shell process": () => ({
+        stdout: JSON.stringify({ last_exit: null, foreground: { pid: 11, name: "zsh", cwd: "/repo/web" } }),
+      }),
+      "rex block call -s session:s1 -b block:shell program_status": () => ({
+        stdout: JSON.stringify({ records: [] }),
+      }),
+    });
+
+    const adapter = new RexAdapter({ runner: f.run });
+    const transports: FakeTransport[] = [];
+    const bridge = new HerdrAgentBridge({
+      machineId: "M1",
+      token: "tok",
+      relayUrl: "ws://127.0.0.1:1",
+      cfg: { ...DEFAULT_CONFIG, redactContent: false },
+      herdrSession: null,
+      adapters: [adapter],
+      runner: f.run,
+      pollIntervalMs: 60_000,
+      connectionFactory: (opts) =>
+        new Connection({
+          ...opts,
+          transportFactory: (name, h) => {
+            const t = new FakeTransport(name, h);
+            transports.push(t);
+            queueMicrotask(() => t.open());
+            return t;
+          },
+        }),
+    });
+
+    try {
+      await bridge.poll();
+      // Bare shell block must never incur a `ports` RPC call
+      expect(f.calls.some((c) => c.args.includes("block:shell") && c.args.includes("ports"))).toBe(false);
+
+      await waitUntil(() => transports[0]?.sent.some((m) => m.t === "agent.hello"));
+      const hello = transports[0]!.sent.find((m) => m.t === "agent.hello")!;
+      transports[0]!.deliver(
+        envelope("agent.welcome", { serverTime: Date.now(), lastSeq: null, pendingAnswers: [] }, { re: hello.id }),
+      );
+
+      await waitUntil(() =>
+        transports[0]!.sent.some((m) => m.t === "agent.statuses" && m.d.items?.["rp:ports"] === "5173:vite"),
+      );
+      const statusFrame = transports[0]!.sent.find(
+        (m) => m.t === "agent.statuses" && m.d.items?.["rp:ports"] === "5173:vite",
+      )!;
+      expect(validateEnvelope(statusFrame)).toEqual([]);
+
+      // Closing the dev server clears rp:ports in the next merged agent.statuses frame
+      portsPayload = { ports: [], processes: [] };
+      await bridge.poll();
+      await waitUntil(() => {
+        const frames = transports[0]!.sent.filter((m) => m.t === "agent.statuses");
+        return frames.length >= 2 && frames[frames.length - 1]!.d.items?.["rp:ports"] === undefined;
+      });
+    } finally {
+      bridge.stop();
+    }
+
+    // Redacted mode suppresses rp:ports completely
+    portsPayload = {
+      ports: [{ port: 5173, protocol: "tcp", pid: 42 }],
+      processes: [{ pid: 42, name: "node", script: "vite" }],
+    };
+    const redactedTransports: FakeTransport[] = [];
+    const redactedBridge = new HerdrAgentBridge({
+      machineId: "M1",
+      token: "tok",
+      relayUrl: "ws://127.0.0.1:1",
+      cfg: { ...DEFAULT_CONFIG, redactContent: true },
+      herdrSession: null,
+      adapters: [new RexAdapter({ runner: f.run })],
+      runner: f.run,
+      pollIntervalMs: 60_000,
+      connectionFactory: (opts) =>
+        new Connection({
+          ...opts,
+          transportFactory: (name, h) => {
+            const t = new FakeTransport(name, h);
+            redactedTransports.push(t);
+            queueMicrotask(() => t.open());
+            return t;
+          },
+        }),
+    });
+    try {
+      await redactedBridge.poll();
+      await waitUntil(() => redactedTransports[0]?.sent.some((m) => m.t === "agent.hello"));
+      const hello = redactedTransports[0]!.sent.find((m) => m.t === "agent.hello")!;
+      redactedTransports[0]!.deliver(
+        envelope("agent.welcome", { serverTime: Date.now(), lastSeq: null, pendingAnswers: [] }, { re: hello.id }),
+      );
+      await waitUntil(() => redactedTransports[0]!.sent.some((m) => m.t === "agent.status"));
+      expect(redactedTransports[0]!.sent.some((m) => m.t === "agent.statuses" && m.d.items?.["rp:ports"])).toBe(false);
+    } finally {
+      redactedBridge.stop();
     }
   });
 });

@@ -48,6 +48,7 @@ import {
   mapHerdrAgentStatus,
   parseHerdrAgentList,
   readHerdrPanelSortMode,
+  serializeDevPortsSpec,
   sortHerdrAgentsForDisplay,
   type HerdrAgentItem,
   type HerdrDiscoveredAgent,
@@ -140,7 +141,7 @@ export class BridgedAgentSession {
   private lastSentName = "";
   private lastSentTabId: string | null = null;
   private lastSentOrderIndex: number | undefined = undefined;
-  private lastSentContextSpec = "";
+  private lastSentStatusesJson = "";
   private lastSentModelId = "";
   private lastSentModel: { provider: string; id: string } | null = null;
   private orderHelloTimer: NodeJS.Timeout | null = null;
@@ -272,16 +273,31 @@ export class BridgedAgentSession {
     return model.id || null;
   }
 
-  private syncContextIfChanged(direct = false): void {
+  private buildMergedStatuses(): Record<string, string> {
+    const items: Record<string, string> = {};
     const ctx = this.getContextUsage();
-    if (!ctx || ctx.tokens <= 0 || ctx.contextWindow <= 0) return;
-    const spec = `${ctx.tokens}/${ctx.contextWindow}`;
-    if (spec !== this.lastSentContextSpec) {
-      this.lastSentContextSpec = spec;
+    if (ctx && ctx.tokens > 0 && ctx.contextWindow > 0) {
+      items["rp:context"] = `${ctx.tokens}/${ctx.contextWindow}`;
+    }
+    if (!this.d.cfg.redactContent) {
+      const portsSpec = serializeDevPortsSpec(this.info.devPorts);
+      if (portsSpec) {
+        items["rp:ports"] = portsSpec;
+      }
+    }
+    return items;
+  }
+
+  private syncStatusesIfChanged(direct = false): void {
+    const items = this.buildMergedStatuses();
+    const serialized = JSON.stringify(items);
+    if (this.lastSentStatusesJson === "" && serialized === "{}") return;
+    if (serialized !== this.lastSentStatusesJson) {
+      this.lastSentStatusesJson = serialized;
       if (direct) {
-        this.conn.sendDirect("agent.statuses", { items: { "rp:context": spec } });
+        this.conn.sendDirect("agent.statuses", { items });
       } else {
-        this.conn.send("agent.statuses", { items: { "rp:context": spec } });
+        this.conn.send("agent.statuses", { items });
       }
     }
   }
@@ -307,7 +323,7 @@ export class BridgedAgentSession {
     if (uncertain || !nextModel.id || nextModel.id === this.lastSentModelId) return;
     this.lastSentModel = nextModel;
     this.lastSentModelId = nextModel.id;
-    this.syncContextIfChanged(false);
+    this.syncStatusesIfChanged(false);
     this.conn.sendDirect("agent.hello", this.makeHello());
     this.sendEvent({ type: "model_select", model: nextModel });
   }
@@ -436,7 +452,7 @@ export class BridgedAgentSession {
     const prevOrderIndex = this.info.orderIndex;
     const prevIsDone = this.effectiveStatus() === "done";
     const prevEmitted = this.lastEmittedStatus;
-    this.info = { ...this.info, ...next };
+    this.info = { ...this.info, ...next, devPorts: next.devPorts ?? [] };
     this.currentStatus = next.status;
     const nextIsDone = this.effectiveStatus() === "done";
 
@@ -447,6 +463,7 @@ export class BridgedAgentSession {
       } else if (prevOrderIndex !== this.info.orderIndex) {
         this.scheduleOrderHello();
       }
+      this.syncStatusesIfChanged(false);
     }
 
     if (
@@ -545,7 +562,7 @@ export class BridgedAgentSession {
     this.lastActiveTask = detail;
     this.lastEmittedStatus = status;
     this.conn.sendDirect("agent.status", { status, ...(detail ? { detail } : {}) });
-    this.syncContextIfChanged(true);
+    this.syncStatusesIfChanged(true);
     this.conn.needsSnapshot = false;
     for (const p of pendingAnswers(w)) this.broker.handleAnswer(p.promptId, p.answer);
   }
@@ -738,7 +755,7 @@ export class BridgedAgentSession {
     );
     if (meta.usage) {
       this.externalContextUsage = meta.usage;
-      this.syncContextIfChanged();
+      this.syncStatusesIfChanged();
     }
     this.applyExternalModel(meta.model, meta.uncertain);
   }
@@ -779,7 +796,7 @@ export class BridgedAgentSession {
     }
     if (offsetAdvanced || events.length > 0) {
       this.syncSessionNameIfChanged();
-      this.syncContextIfChanged();
+      this.syncStatusesIfChanged();
       this.syncModelIfChanged();
     }
     if (events.length > 0 || prunedBg > 0) {
