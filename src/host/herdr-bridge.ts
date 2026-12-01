@@ -288,16 +288,14 @@ export class BridgedAgentSession {
     return items;
   }
 
-  private syncStatusesIfChanged(direct = false): void {
+  private syncStatusesIfChanged(direct = false, force = false): void {
+    if (!direct && !this.conn.connected) return;
     const items = this.buildMergedStatuses();
     const serialized = JSON.stringify(items);
     if (this.lastSentStatusesJson === "" && serialized === "{}") return;
-    if (serialized !== this.lastSentStatusesJson) {
-      this.lastSentStatusesJson = serialized;
-      if (direct) {
-        this.conn.sendDirect("agent.statuses", { items });
-      } else {
-        this.conn.send("agent.statuses", { items });
+    if (force || serialized !== this.lastSentStatusesJson) {
+      if (this.conn.sendDirect("agent.statuses", { items })) {
+        this.lastSentStatusesJson = serialized;
       }
     }
   }
@@ -562,7 +560,7 @@ export class BridgedAgentSession {
     this.lastActiveTask = detail;
     this.lastEmittedStatus = status;
     this.conn.sendDirect("agent.status", { status, ...(detail ? { detail } : {}) });
-    this.syncStatusesIfChanged(true);
+    this.syncStatusesIfChanged(true, true);
     this.conn.needsSnapshot = false;
     for (const p of pendingAnswers(w)) this.broker.handleAnswer(p.promptId, p.answer);
   }

@@ -842,6 +842,106 @@ describe("RexAdapter optimizations & polish", () => {
       bridge.stop();
     }
 
+    // Regression: rp:context + rp:ports coexist without clobbering, disconnected updates never flush stale ports,
+    // and reconnect re-emits active rp:ports on the new agent.welcome.
+    portsPayload = {
+      ports: [{ port: 5173, protocol: "tcp", pid: 42 }],
+      processes: [{ pid: 42, name: "node", script: "vite" }],
+    };
+    const reconnectTransports: FakeTransport[] = [];
+    const reconnectBridge = new HerdrAgentBridge({
+      machineId: "M1",
+      token: "tok",
+      relayUrl: "ws://127.0.0.1:1",
+      cfg: { ...DEFAULT_CONFIG, redactContent: false },
+      herdrSession: null,
+      adapters: [new RexAdapter({ runner: f.run })],
+      runner: f.run,
+      pollIntervalMs: 60_000,
+      connectionFactory: (opts) =>
+        new Connection({
+          ...opts,
+          transportFactory: (name, h) => {
+            const t = new FakeTransport(name, h);
+            reconnectTransports.push(t);
+            queueMicrotask(() => t.open());
+            return t;
+          },
+        }),
+    });
+    try {
+      await reconnectBridge.poll();
+      await waitUntil(() => reconnectTransports[0]?.sent.some((m) => m.t === "agent.hello"));
+      const session = reconnectBridge.getActiveSessions()[0] as any;
+      // Simulate context usage discovered while still disconnected (before agent.welcome)
+      session.externalContextUsage = { tokens: 12000, contextWindow: 200000 };
+      session.syncStatusesIfChanged(false);
+      // Now dev server stops BEFORE agent.welcome arrives
+      portsPayload = { ports: [], processes: [] };
+      await reconnectBridge.poll();
+
+      const hello1 = reconnectTransports[0]!.sent.find((m) => m.t === "agent.hello")!;
+      reconnectTransports[0]!.deliver(
+        envelope("agent.welcome", { serverTime: Date.now(), lastSeq: null, pendingAnswers: [] }, { re: hello1.id }),
+      );
+      await waitUntil(() => reconnectTransports[0]!.sent.some((m) => m.t === "agent.statuses"));
+      const afterWelcome1 = reconnectTransports[0]!.sent.filter((m) => m.t === "agent.statuses");
+      // Must emit ONLY rp:context and NEVER flush a stale queued rp:ports frame
+      expect(afterWelcome1).toHaveLength(1);
+      expect(afterWelcome1[0]!.d.items).toEqual({ "rp:context": "12000/200000" });
+
+      // Start dev server while connected -> both rp:context and rp:ports are present
+      portsPayload = {
+        ports: [{ port: 5173, protocol: "tcp", pid: 42 }],
+        processes: [{ pid: 42, name: "node", script: "vite" }],
+      };
+      await reconnectBridge.poll();
+      await waitUntil(() =>
+        reconnectTransports[0]!.sent.some(
+          (m) =>
+            m.t === "agent.statuses" &&
+            m.d.items?.["rp:context"] === "12000/200000" &&
+            m.d.items?.["rp:ports"] === "5173:vite",
+        ),
+      );
+
+      // Update context while port stays open -> rp:ports is preserved alongside new rp:context
+      session.externalContextUsage = { tokens: 24000, contextWindow: 200000 };
+      session.syncStatusesIfChanged(false);
+      await waitUntil(() =>
+        reconnectTransports[0]!.sent.some(
+          (m) =>
+            m.t === "agent.statuses" &&
+            m.d.items?.["rp:context"] === "24000/200000" &&
+            m.d.items?.["rp:ports"] === "5173:vite",
+        ),
+      );
+
+      // Reconnect (second agent.welcome) must re-emit active merged statuses even though unchanged
+      const countBeforeReconnect = reconnectTransports[0]!.sent.filter((m) => m.t === "agent.statuses").length;
+      reconnectTransports[0]!.deliver(
+        envelope("agent.welcome", { serverTime: Date.now(), lastSeq: null, pendingAnswers: [] }, { re: hello1.id }),
+      );
+      await waitUntil(
+        () => reconnectTransports[0]!.sent.filter((m) => m.t === "agent.statuses").length > countBeforeReconnect,
+      );
+      const latestAfterReconnect = reconnectTransports[0]!.sent.filter((m) => m.t === "agent.statuses").at(-1)!;
+      expect(latestAfterReconnect.d.items).toEqual({
+        "rp:context": "24000/200000",
+        "rp:ports": "5173:vite",
+      });
+
+      // Closing dev server clears only rp:ports while preserving rp:context
+      portsPayload = { ports: [], processes: [] };
+      await reconnectBridge.poll();
+      await waitUntil(() => {
+        const last = reconnectTransports[0]!.sent.filter((m) => m.t === "agent.statuses").at(-1);
+        return last?.d.items?.["rp:context"] === "24000/200000" && last?.d.items?.["rp:ports"] === undefined;
+      });
+    } finally {
+      reconnectBridge.stop();
+    }
+
     // Redacted mode suppresses rp:ports completely
     portsPayload = {
       ports: [{ port: 5173, protocol: "tcp", pid: 42 }],
