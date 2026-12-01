@@ -292,7 +292,7 @@ export class BridgedAgentSession {
     if (!direct && !this.conn.connected) return;
     const items = this.buildMergedStatuses();
     const serialized = JSON.stringify(items);
-    if (this.lastSentStatusesJson === "" && serialized === "{}") return;
+    if (!force && this.lastSentStatusesJson === "" && serialized === "{}") return;
     if (force || serialized !== this.lastSentStatusesJson) {
       if (this.conn.sendDirect("agent.statuses", { items })) {
         this.lastSentStatusesJson = serialized;

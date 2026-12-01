@@ -980,5 +980,44 @@ describe("RexAdapter optimizations & polish", () => {
     } finally {
       redactedBridge.stop();
     }
+
+    // Regression (JD-01): onWelcome must send empty agent.statuses ({}) when no ports/context are active
+    // so the relay clears any stale persisted rp:ports from a prior run.
+    portsPayload = { ports: [], processes: [] };
+    const emptyPortsTransports: FakeTransport[] = [];
+    const emptyPortsBridge = new HerdrAgentBridge({
+      machineId: "M1",
+      token: "tok",
+      relayUrl: "ws://127.0.0.1:1",
+      cfg: { ...DEFAULT_CONFIG, redactContent: false },
+      herdrSession: null,
+      adapters: [new RexAdapter({ runner: f.run })],
+      runner: f.run,
+      pollIntervalMs: 60_000,
+      connectionFactory: (opts) =>
+        new Connection({
+          ...opts,
+          transportFactory: (name, h) => {
+            const t = new FakeTransport(name, h);
+            emptyPortsTransports.push(t);
+            queueMicrotask(() => t.open());
+            return t;
+          },
+        }),
+    });
+    try {
+      await emptyPortsBridge.poll();
+      await waitUntil(() => emptyPortsTransports[0]?.sent.some((m) => m.t === "agent.hello"));
+      const hello = emptyPortsTransports[0]!.sent.find((m) => m.t === "agent.hello")!;
+      emptyPortsTransports[0]!.deliver(
+        envelope("agent.welcome", { serverTime: Date.now(), lastSeq: null, pendingAnswers: [] }, { re: hello.id }),
+      );
+      await waitUntil(() => emptyPortsTransports[0]!.sent.some((m) => m.t === "agent.statuses"));
+      const emptyFrame = emptyPortsTransports[0]!.sent.find((m) => m.t === "agent.statuses")!;
+      expect(emptyFrame.d.items).toEqual({});
+      expect(validateEnvelope(emptyFrame)).toEqual([]);
+    } finally {
+      emptyPortsBridge.stop();
+    }
   });
 });
