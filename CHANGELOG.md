@@ -5,6 +5,19 @@ All notable changes to `@j3pf/pi-rp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-02
+
+Superlogical Rex backend support, live dev-server port publishing, guarded PC-to-mobile file export, and `gentle-pi 5.x` test alignment.
+
+### Added
+- **Superlogical Rex Backend & Bridge (`RexAdapter`)**: Added `rex` spawn/kill support in `rp-host` and extracted `MultiplexerAdapter` with `RexAdapter` supporting OSC 7501 status parsing, reconnecting event streams, bounded `capturePane` via `format` + `blob_read` looping to EOF (keeping UTF-8 boundaries), wrapped CLI detection, and per-multiplexer stale status pruning.
+- **Live Dev Server Port Detection (`rp:ports`)**: Detects active localhost/dev server ports for bridged agents and publishes merged `rp:ports` status updates (with empty `agent.statuses` forced on `welcome` to clear stale ports).
+- **Guarded PC-to-Mobile File Export (`host.file_export`)**: Streams validated project files to the relay (`POST /v1/hosts/blobs`) with root/symlink confinement (`O_RDONLY | O_NOFOLLOW` + `fstatSync` `dev`/`ino` verification), `.env*` and secret blocklist enforcement, live `maxBytes` transfer caps, and contract validation.
+
+### Fixed
+- **Rex Bridge Hardening**: Fixed positional block argument on `rex block close`, preserved `ENOENT` teardown handling, avoided queueing stale `agent.statuses` while disconnected, and hardened cmdline inspection, cursor kind, boolean flags, and block close guards.
+- **gentle-pi 5.x E2E Suite**: Widened `test/gentle-shell-e2e.test.ts` `hello` version assertion to accept `4.x` and `5.x`.
+
 ## [0.5.1] - 2026-11-26
 
 Fix for the phone free-text answer path added in 0.5.0.
