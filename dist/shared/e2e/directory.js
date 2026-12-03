@@ -35,7 +35,19 @@ export function sealedDevices(devices) {
  * unreadable for everyone but one phone. Multi-device conversational fan-out is tracked in
  * odd/tasks/multi-endpoint.md.
  */
-export function sealTarget(devices) {
+export function sealTarget(devices, announced = devices.length) {
     const candidates = sealedDevices(devices);
-    return candidates.length === 1 ? candidates[0] : null;
+    if (candidates.length !== 1)
+        return null;
+    // The relay delivers `prompt.opened` to every app connection, so the decision cannot be "exactly one
+    // enc1 candidate": one peer that cannot open sealed content would receive ciphertext it cannot read.
+    // Sealing is allowed only when every announced peer is that single enc1 device.
+    if (announced !== 1 || devices.length !== 1)
+        return null;
+    return candidates[0];
+}
+/** How many peers the relay announced, including entries we dropped for lacking a usable key. */
+export function announcedDeviceCount(raw) {
+    const list = Array.isArray(raw) ? raw : raw?.devices;
+    return Array.isArray(list) ? list.length : 0;
 }

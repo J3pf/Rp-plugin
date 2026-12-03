@@ -1,4 +1,4 @@
-import { parseDevices, sealTarget, sealedDevices } from "../shared/e2e/directory.js";
+import { announcedDeviceCount, parseDevices, sealTarget, sealedDevices } from "../shared/e2e/directory.js";
 import { CAP_ENC, deriveContentKey, sealJson, sealText, sealedAad } from "../shared/e2e/seal.js";
 const encoder = (v) => (typeof v === "string" ? v : null);
 /**
@@ -10,6 +10,7 @@ const encoder = (v) => (typeof v === "string" ? v : null);
  */
 export function createSealer(o) {
     let devices = [];
+    let announced = 0;
     let cache = null;
     const keyFor = (device) => {
         if (cache && cache.deviceId === device.deviceId)
@@ -64,7 +65,7 @@ export function createSealer(o) {
     };
     const sealPromptOpen = (d) => {
         const promptId = String(d.promptId ?? "");
-        const target = sealTarget(devices);
+        const target = sealTarget(devices, announced);
         const out = { ...d };
         out.push = pushBodies(d, promptId);
         if (!target)
@@ -82,6 +83,7 @@ export function createSealer(o) {
             return o.identity ? [CAP_ENC] : [];
         },
         updateDevices(raw) {
+            announced = announcedDeviceCount(raw);
             const next = parseDevices(raw);
             if (next.length !== devices.length || next.some((d, i) => d.deviceId !== devices[i]?.deviceId || d.pubkey !== devices[i]?.pubkey)) {
                 o.onLog?.(`e2e: ${next.length} device key(s) known, ${sealedDevices(next).length} with ${CAP_ENC}`);
@@ -90,12 +92,12 @@ export function createSealer(o) {
             cache = null;
         },
         devices: () => devices,
-        target: () => sealTarget(devices),
+        target: () => sealTarget(devices, announced),
         async transform(t, d, opts) {
             if (!d || typeof d !== "object")
                 return d;
             const body = d;
-            const target = sealTarget(devices);
+            const target = sealTarget(devices, announced);
             switch (t) {
                 case "prompt.open":
                     return sealPromptOpen(body);

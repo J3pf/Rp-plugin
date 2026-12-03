@@ -1,5 +1,5 @@
 import type { MachineIdentity } from "../shared/e2e/identity.ts";
-import { type DeviceKey, parseDevices, sealTarget, sealedDevices } from "../shared/e2e/directory.ts";
+import { type DeviceKey, announcedDeviceCount, parseDevices, sealTarget, sealedDevices } from "../shared/e2e/directory.ts";
 import { CAP_ENC, type Sealed, deriveContentKey, sealJson, sealText, sealedAad } from "../shared/e2e/seal.ts";
 
 export interface SealingContext {
@@ -54,6 +54,7 @@ const encoder = (v: unknown): string | null => (typeof v === "string" ? v : null
  */
 export function createSealer(o: SealerOptions): Sealer {
   let devices: DeviceKey[] = [];
+  let announced = 0;
   let cache: { deviceId: string; key: Buffer } | null = null;
 
   const keyFor = (device: DeviceKey): Buffer => {
@@ -109,7 +110,7 @@ export function createSealer(o: SealerOptions): Sealer {
 
   const sealPromptOpen = (d: Record<string, unknown>): Record<string, unknown> => {
     const promptId = String(d.promptId ?? "");
-    const target = sealTarget(devices);
+    const target = sealTarget(devices, announced);
     const out: Record<string, unknown> = { ...d };
     out.push = pushBodies(d, promptId);
     if (!target) return out;
@@ -125,6 +126,7 @@ export function createSealer(o: SealerOptions): Sealer {
       return o.identity ? [CAP_ENC] : [];
     },
     updateDevices(raw: unknown) {
+      announced = announcedDeviceCount(raw);
       const next = parseDevices(raw);
       if (next.length !== devices.length || next.some((d, i) => d.deviceId !== devices[i]?.deviceId || d.pubkey !== devices[i]?.pubkey)) {
         o.onLog?.(`e2e: ${next.length} device key(s) known, ${sealedDevices(next).length} with ${CAP_ENC}`);
@@ -133,11 +135,11 @@ export function createSealer(o: SealerOptions): Sealer {
       cache = null;
     },
     devices: () => devices,
-    target: () => sealTarget(devices),
+    target: () => sealTarget(devices, announced),
     async transform(t: string, d: unknown, opts?: { id?: string }) {
       if (!d || typeof d !== "object") return d;
       const body = d as Record<string, unknown>;
-      const target = sealTarget(devices);
+      const target = sealTarget(devices, announced);
 
       switch (t) {
         case "prompt.open":

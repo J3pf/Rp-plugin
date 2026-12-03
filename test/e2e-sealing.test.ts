@@ -2,7 +2,7 @@ import { createPrivateKey } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { generateMachineIdentity } from "../src/shared/e2e/identity.ts";
 import { deriveContentKey, openJson, openText, sealedAad, type Sealed } from "../src/shared/e2e/seal.ts";
-import { parseDevices } from "../src/shared/e2e/directory.ts";
+import { parseDevices, sealTarget } from "../src/shared/e2e/directory.ts";
 import { createSealer } from "../src/extension/sealing.ts";
 
 const machine = generateMachineIdentity();
@@ -141,5 +141,27 @@ describe("device directory", () => {
     ] });
     expect(devices.map((d) => d.deviceId)).toEqual(["a"]);
     expect(parseDevices(undefined)).toEqual([]);
+  });
+});
+
+describe("seal target selection", () => {
+  const enc = { deviceId: "d1", pubkey: "a".repeat(80), caps: ["enc1"] };
+  const plain = { deviceId: "d2", pubkey: "b".repeat(80), caps: [] };
+
+  it("seals for the only enc1 device when it is the only paired peer", () => {
+    expect(sealTarget([enc])).toBe(enc);
+  });
+
+  it("refuses to seal when a paired peer cannot open sealed content", () => {
+    // The relay broadcasts prompt.opened to every app connection, so sealing for one phone while
+    // another cannot read it would deliver unreadable content to that other phone.
+    expect(sealTarget([enc, plain])).toBeNull();
+    // Same when a peer was announced without a usable key and therefore dropped by parseDevices.
+    expect(sealTarget([enc], 2)).toBeNull();
+  });
+
+  it("stays in clear with several enc1 devices", () => {
+    const enc2 = { deviceId: "d3", pubkey: "c".repeat(80), caps: ["enc1"] };
+    expect(sealTarget([enc, enc2])).toBeNull();
   });
 });
