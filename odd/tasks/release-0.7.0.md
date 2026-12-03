@@ -241,3 +241,28 @@ tests, run 5 times consecutively: **5/5 green, exit 0, five of five**.
 boundary (`sealTarget` returns null until a peer is announced), but "pinned session refuses until the directory
 settles" is a different promise and belongs to the owner. The second test is the one to flip if that is the
 decision.
+
+## Log (P5, 2026-12-03)
+
+**L32 — sealing moved to when the directory can answer, under a bound, with the v1 clear path intact.**
+Owner decision, taken from the branch L31 left open: a send issued before the welcome now WAITS for the
+directory and leaves sealed, instead of going out in clear during the connection window.
+
+What moved: `Connection.send` no longer transforms a body while the connection is unwelcomed. It enqueues the
+**raw** body and `flush()` seals it, in call order, once the welcome has populated the directory. This also
+fixes a second defect the same probe exposed: the old seal chain was a microtask, so a send issued just before
+the welcome could be enqueued *after* the welcome's flush and then sit in the queue forever.
+
+The bound, named: `directoryWaitMs` (default 3000 ms). Waiting is armed when the send is queued, not when a
+welcome finally flushes it, so a welcome that never arrives still ends in a visible failure. At the bound the
+queue does not resolve the wait by sending clear and does not go mute: it latches a sealing failure, logs the
+drop, calls `onSealFailure` naming the wait and the number of sends, and every later send reports the latch.
+
+"When waiting helps" is enforced by one predicate, `Sealer.awaitDirectory()`: a pin exists, no issue is
+latched, and the directory has announced **nothing at all**. Keyless v1 (no pin, no announced device) returns
+false and keeps the clear path exactly as before; an announced-but-unusable peer is settled, so it takes the
+existing abort path - the two things L31 warned not to confuse stay distinct.
+
+RED before GREEN, deterministically, with `relay.autoWelcome = false`: the inverted test failed on the clear
+send it used to assert, the keyless test could not see a send at all, and the bound test saw a clear envelope
+where it now expects a visible failure. `test/e2e-wire.test.ts` is 7 tests and ran 5/5 green five times.

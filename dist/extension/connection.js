@@ -18,6 +18,11 @@ const LONG_POLL_FAST_POLL_THRESHOLD_MS = 500;
 const LONG_POLL_FAST_POLL_BASE_BACKOFF_MS = 100;
 const LONG_POLL_FAST_POLL_MAX_BACKOFF_MS = 5_000;
 const DEFAULT_STABILITY_WINDOW_MS = 5_000;
+/**
+ * How long a queued send waits for the device directory before failing visibly. Generous by design: the v1
+ * welcome arrives immediately after `agent.hello`, so this only fires when it never arrives at all.
+ */
+const DEFAULT_DIRECTORY_WAIT_MS = 3_000;
 const DEFAULT_MAX_QUEUE_MESSAGES = 500;
 const DEFAULT_MAX_QUEUE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_WS_FAILURES_BEFORE_LONG_POLL = 3;
@@ -683,11 +688,23 @@ export class Connection {
         }
         return min;
     }
-    /** Send now if connected, otherwise queue (bounded). Bodies are sealed in order when a sealer is set. */
+    /** Send now if connected, otherwise queue. Bodies are sealed when the connection can address the directory. */
     send(t, d, opts = {}) {
         const sealer = this.o.sealer;
         if (!sealer) {
             this.sendEnvelope(t, d, opts);
+            return;
+        }
+        // Before the welcome the directory does not exist yet, and sealing decided against an empty directory
+        // is exactly how a pinned session used to leak clear. Keep the raw body and let flush() seal it, in
+        // call order, once the welcome has populated the directory.
+        if (!this.connected) {
+            const env = envelope(t, d, opts);
+            this.enqueue(env, CRITICAL_TYPES.has(t), false, JSON.stringify(env), undefined, { t, d, opts });
+            // The bound starts when the send is queued, not when a welcome finally flushes it: a welcome that never
+            // arrives must still end in a visible failure, never in a mute queue.
+            if (sealer.awaitDirectory?.())
+                this.armDirectoryWait();
             return;
         }
         // One chain keeps sealing order identical to call order: prompt.open never overtakes prompt.settled.
@@ -747,10 +764,12 @@ export class Connection {
         }
         return this.t.send(env, payload);
     }
-    enqueue(env, critical, front, payload, bytes) {
+    enqueue(env, critical, front, payload, bytes, pending) {
         const serialized = payload ?? JSON.stringify(env);
         const size = bytes ?? frameByteLength(serialized);
         const item = { env, payload: serialized, critical, bytes: size };
+        if (pending)
+            item.pending = pending;
         if (front)
             this.queue.unshift(item);
         else
@@ -772,13 +791,104 @@ export class Connection {
             this.needsSnapshot = true;
         }
     }
+    flushingQueue = false;
+    directoryDeadline = null;
+    directoryTimer = null;
+    clearDirectoryTimer() {
+        if (this.directoryTimer) {
+            clearTimeout(this.directoryTimer);
+            this.directoryTimer = null;
+        }
+    }
+    /** Starts the one bounded wait a queued send may spend on a directory that has announced nothing yet. */
+    armDirectoryWait() {
+        if (this.directoryDeadline !== null)
+            return;
+        const waitMs = this.o.directoryWaitMs ?? DEFAULT_DIRECTORY_WAIT_MS;
+        this.directoryDeadline = Date.now() + waitMs;
+        this.clearDirectoryTimer();
+        this.directoryTimer = setTimeout(() => {
+            this.directoryTimer = null;
+            this.flush();
+        }, waitMs);
+        this.directoryTimer.unref?.();
+    }
     flush() {
-        const q = this.queue;
-        this.queue = [];
-        this.queueBytes = 0;
-        for (const item of q) {
-            if (!this.t?.send(item.env, item.payload))
-                this.enqueue(item.env, item.critical, false, item.payload, item.bytes);
+        void this.flushQueue();
+    }
+    /**
+     * Drains the queue in call order, sealing each pending body at flush time. A body whose sealing decision
+     * needs a directory that has not announced anything yet waits here, bounded by `directoryWaitMs`.
+     */
+    async flushQueue() {
+        if (this.flushingQueue)
+            return;
+        this.flushingQueue = true;
+        try {
+            while (this.queue.length) {
+                const item = this.queue[0];
+                const outcome = item.pending ? await this.sealQueued(item) : "ready";
+                if (outcome === "defer")
+                    return;
+                this.queue.shift();
+                this.queueBytes = Math.max(0, this.queueBytes - item.bytes);
+                if (outcome === "drop")
+                    continue;
+                if (!this.t?.send(item.env, item.payload)) {
+                    this.queue.unshift(item);
+                    this.queueBytes += item.bytes;
+                    return;
+                }
+            }
+        }
+        finally {
+            this.flushingQueue = false;
+        }
+    }
+    async sealQueued(item) {
+        const sealer = this.o.sealer;
+        const pending = item.pending;
+        if (!sealer) {
+            item.pending = undefined;
+            return "ready";
+        }
+        if (this.sealFailure) {
+            this.log(`e2e: not sending ${pending.t}, an earlier sealing failure is latched`);
+            this.o.onSealFailure?.(`${this.sealFailure} (${pending.t} también bloqueado)`);
+            return "drop";
+        }
+        // Waiting is only worth it while a pin exists and the directory has announced nothing at all: a keyless
+        // v1 pairing has nothing to wait for, and an announced-but-unusable peer is settled (it aborts or clears).
+        if (sealer.awaitDirectory?.()) {
+            const waitMs = this.o.directoryWaitMs ?? DEFAULT_DIRECTORY_WAIT_MS;
+            this.armDirectoryWait();
+            const left = (this.directoryDeadline ?? 0) - Date.now();
+            if (left > 0)
+                return "defer";
+            // The bound was reached. Never resolve the wait by sending clear, and never go mute.
+            this.sealFailure = `RP: el directorio de dispositivos no asentó en ${waitMs} ms; ${this.queue.length} envío(s) no se mandaron para no salir en claro`;
+            this.clearDirectoryTimer();
+            this.directoryDeadline = null;
+            this.log(`e2e: directory did not settle within ${waitMs} ms, dropping ${this.queue.length} queued send(s)`);
+            this.o.onSealFailure?.(this.sealFailure);
+            return "drop";
+        }
+        this.directoryDeadline = null;
+        this.clearDirectoryTimer();
+        try {
+            const body = await sealer.transform(pending.t, pending.d, { id: pending.opts.id });
+            item.env = envelope(pending.t, body, pending.opts);
+            item.payload = JSON.stringify(item.env);
+            item.bytes = frameByteLength(item.payload);
+            item.pending = undefined;
+            return "ready";
+        }
+        catch (err) {
+            const message = `RP: no se pudo cifrar ${pending.t}; el envío se canceló para no mandarlo en claro (${err.message})`;
+            this.sealFailure = message;
+            this.log(`e2e: sealing ${pending.t} failed, send aborted: ${err.message}`);
+            this.o.onSealFailure?.(message);
+            return "drop";
         }
     }
 }
