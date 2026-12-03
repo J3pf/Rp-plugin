@@ -12,7 +12,8 @@ import { GENTLE_ASK_TOOLS, type StaticEnv, type HerdrLocation } from "./environm
 import { detectPiVersion, detectGentleVersion, detectActiveTheme, gentleFreeTextByDefault, gentleRangeLabel, gentleVersionSupported, terminalStdin, toolNames, warnOnce } from "./compat.ts";
 import { Connection, type ConnState, type TransportName } from "./connection.ts";
 import { createSealer, type Sealer } from "./sealing.ts";
-import { loadOrCreateMachineIdentity } from "../shared/e2e/identity.ts";
+import type { DeviceKey } from "../shared/e2e/directory.ts";
+import { loadOrCreateMachineIdentity, readDevicePins, type DevicePin } from "../shared/e2e/identity.ts";
 import { machineKeyPath } from "../shared/platform.ts";
 import { Forwarder, type ForwardedEvent } from "./forwarder.ts";
 import { buildSnapshotEntries } from "./snapshot.ts";
@@ -294,9 +295,11 @@ export class Runtime {
    */
   private buildSealer(): Sealer | null {
     try {
-      const { identity } = loadOrCreateMachineIdentity(machineKeyPath());
+      const stored = loadOrCreateMachineIdentity(machineKeyPath());
       return createSealer({
-        identity,
+        identity: stored.identity,
+        pins: stored.devicePins,
+        savePins: stored.saveDevicePins,
         ctx: () => ({
           agentId: this.agentId,
           agentLabel: this.info.sessionName ?? `pi@${os.hostname()}`,
@@ -310,6 +313,19 @@ export class Runtime {
       this.notify(`RP: sin cifrado de extremo a extremo (${(err as Error).message})`, "warning");
       return null;
     }
+  }
+
+  /** Pins currently accepted by this runtime; disk fallback is read-only and does not create a key. */
+  devicePins(): DevicePin[] {
+    return this.sealer?.pins() ?? readDevicePins(machineKeyPath());
+  }
+
+  deviceRePairCandidate(deviceId: string): DeviceKey | null {
+    return this.sealer?.rePairCandidate(deviceId) ?? null;
+  }
+
+  rePairDevice(deviceId: string, expectedPubkey: string): boolean {
+    return this.sealer?.rePairDevice(deviceId, expectedPubkey) ?? false;
   }
 
   // ---------- lifecycle ----------
@@ -512,7 +528,12 @@ export class Runtime {
   }
 
   private onWelcome(w: WelcomeBody): void {
-    this.sealer?.updateDevices((w as { devices?: unknown }).devices);
+    try {
+      this.sealer?.updateDevices((w as { devices?: unknown }).devices, { trustFirstUse: true });
+      for (const issue of this.sealer?.issues() ?? []) this.notify(`RP: ${issue}`, "error");
+    } catch (err) {
+      this.notify(`RP: no se pudieron guardar las claves de dispositivos; se bloqueó el cifrado (${(err as Error).message})`, "error");
+    }
     this.sendSnapshot(true, w.lastSeq);
     this.conn.sendDirect("agent.status", { status: this.statuses.current });
     const items = this.filterStatuses(this.statuses.snapshot());

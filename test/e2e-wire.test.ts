@@ -40,6 +40,8 @@ describe("sealed content on the wire", () => {
 
     const sealer = createSealer({
       identity: machine,
+      pins: [{ deviceId: "dev-1", pubkey: phone.pubkey }],
+      savePins: () => {},
       ctx: () => ({ agentId: "a1", agentLabel: "pi@pc", machineId: "m1", machineName: "PC", machineContext: "personal" }),
     });
     const conn = new Connection({
@@ -49,7 +51,7 @@ describe("sealed content on the wire", () => {
       instance: "i1",
       sealer,
       makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
-      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices),
+      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices, { trustFirstUse: true }),
       onMessage: () => {},
       onState: () => {},
     });
@@ -83,6 +85,8 @@ describe("sealed content on the wire", () => {
     relay.welcomeBody = { serverTime: Date.now(), lastSeq: null, pendingAnswers: [], devices: [{ deviceId: "dev-bad", pubkey: invalidSpki, caps: [CAP_ENC] }] };
 
     const sealer = createSealer({
+      pins: [{ deviceId: "dev-bad", pubkey: invalidSpki }],
+      savePins: () => {},
       identity: machine,
       ctx: () => ({ agentId: "a1", agentLabel: "pi@pc", machineId: "m1", machineName: "PC", machineContext: "personal" }),
     });

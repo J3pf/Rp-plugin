@@ -1,3 +1,4 @@
+import { keyFingerprint } from "../shared/e2e/identity.js";
 import { announcedDeviceCount, parseDevices, sealTarget, sealedDevices } from "../shared/e2e/directory.js";
 import { CAP_ENC, deriveContentKey, sealJson, sealText, sealedAad } from "../shared/e2e/seal.js";
 const encoder = (v) => (typeof v === "string" ? v : null);
@@ -9,9 +10,35 @@ const encoder = (v) => (typeof v === "string" ? v : null);
  * relay needs them to route, store and page.
  */
 export function createSealer(o) {
+    let pins = o.pins.map((pin) => ({ ...pin }));
+    let advertised = [];
     let devices = [];
     let announced = 0;
+    let issues = [];
     let cache = null;
+    const applyAdvertised = (nextAdvertised) => {
+        const next = [];
+        const nextIssues = [];
+        for (const device of nextAdvertised) {
+            const pin = pins.find((candidate) => candidate.deviceId === device.deviceId);
+            if (!pin) {
+                nextIssues.push(`unknown device, re-pair required: ${device.deviceId} (SHA-256 ${keyFingerprint(device.pubkey)})`);
+            }
+            else if (pin.pubkey !== device.pubkey) {
+                nextIssues.push(`device key changed, re-pair required: ${device.deviceId} (SHA-256 ${keyFingerprint(device.pubkey)})`);
+            }
+            else {
+                next.push(device);
+            }
+        }
+        if (next.length !== devices.length || next.some((d, i) => d.deviceId !== devices[i]?.deviceId || d.pubkey !== devices[i]?.pubkey)) {
+            o.onLog?.(`e2e: ${next.length} pinned device key(s) known, ${sealedDevices(next).length} with ${CAP_ENC}`);
+        }
+        advertised = nextAdvertised;
+        devices = next;
+        issues = nextIssues;
+        cache = null;
+    };
     const keyFor = (device) => {
         if (cache && cache.deviceId === device.deviceId)
             return cache.key;
@@ -82,16 +109,35 @@ export function createSealer(o) {
         get caps() {
             return o.identity ? [CAP_ENC] : [];
         },
-        updateDevices(raw) {
+        updateDevices(raw, opts = {}) {
             announced = announcedDeviceCount(raw);
-            const next = parseDevices(raw);
-            if (next.length !== devices.length || next.some((d, i) => d.deviceId !== devices[i]?.deviceId || d.pubkey !== devices[i]?.pubkey)) {
-                o.onLog?.(`e2e: ${next.length} device key(s) known, ${sealedDevices(next).length} with ${CAP_ENC}`);
+            const nextAdvertised = parseDevices(raw);
+            if (opts.trustFirstUse && pins.length === 0 && nextAdvertised.length > 0) {
+                const firstUsePins = nextAdvertised.map(({ deviceId, pubkey }) => ({ deviceId, pubkey }));
+                o.savePins(firstUsePins);
+                pins = firstUsePins;
             }
-            devices = next;
-            cache = null;
+            applyAdvertised(nextAdvertised);
         },
         devices: () => devices,
+        pins: () => pins.map((pin) => ({ ...pin })),
+        issues: () => [...issues],
+        rePairCandidate(deviceId) {
+            const candidate = advertised.find((device) => device.deviceId === deviceId);
+            return candidate && pins.find((pin) => pin.deviceId === deviceId)?.pubkey !== candidate.pubkey ? candidate : null;
+        },
+        rePairDevice(deviceId, expectedPubkey) {
+            const candidate = advertised.find((device) => device.deviceId === deviceId && device.pubkey === expectedPubkey);
+            if (!candidate)
+                return false;
+            const nextPins = [...pins.filter((pin) => pin.deviceId !== deviceId), { deviceId, pubkey: expectedPubkey }];
+            o.savePins(nextPins);
+            pins = nextPins;
+            applyAdvertised(advertised);
+            return true;
+        },
+        // R1-003 and R1-001 together: seal only when the single enc1 candidate is the only announced peer,
+        // counting peers dropped for an unknown or changed pin as still-present pairings.
         target: () => sealTarget(devices, announced),
         async transform(t, d, opts) {
             if (!d || typeof d !== "object")

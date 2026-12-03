@@ -10,7 +10,7 @@ import { GENTLE_ASK_TOOLS } from "./environment.js";
 import { detectPiVersion, detectGentleVersion, detectActiveTheme, gentleFreeTextByDefault, gentleRangeLabel, gentleVersionSupported, terminalStdin, toolNames, warnOnce } from "./compat.js";
 import { Connection } from "./connection.js";
 import { createSealer } from "./sealing.js";
-import { loadOrCreateMachineIdentity } from "../shared/e2e/identity.js";
+import { loadOrCreateMachineIdentity, readDevicePins } from "../shared/e2e/identity.js";
 import { machineKeyPath } from "../shared/platform.js";
 import { Forwarder } from "./forwarder.js";
 import { buildSnapshotEntries } from "./snapshot.js";
@@ -254,9 +254,11 @@ export class Runtime {
      */
     buildSealer() {
         try {
-            const { identity } = loadOrCreateMachineIdentity(machineKeyPath());
+            const stored = loadOrCreateMachineIdentity(machineKeyPath());
             return createSealer({
-                identity,
+                identity: stored.identity,
+                pins: stored.devicePins,
+                savePins: stored.saveDevicePins,
                 ctx: () => ({
                     agentId: this.agentId,
                     agentLabel: this.info.sessionName ?? `pi@${os.hostname()}`,
@@ -271,6 +273,16 @@ export class Runtime {
             this.notify(`RP: sin cifrado de extremo a extremo (${err.message})`, "warning");
             return null;
         }
+    }
+    /** Pins currently accepted by this runtime; disk fallback is read-only and does not create a key. */
+    devicePins() {
+        return this.sealer?.pins() ?? readDevicePins(machineKeyPath());
+    }
+    deviceRePairCandidate(deviceId) {
+        return this.sealer?.rePairCandidate(deviceId) ?? null;
+    }
+    rePairDevice(deviceId, expectedPubkey) {
+        return this.sealer?.rePairDevice(deviceId, expectedPubkey) ?? false;
     }
     // ---------- lifecycle ----------
     start() {
@@ -481,7 +493,14 @@ export class Runtime {
         });
     }
     onWelcome(w) {
-        this.sealer?.updateDevices(w.devices);
+        try {
+            this.sealer?.updateDevices(w.devices, { trustFirstUse: true });
+            for (const issue of this.sealer?.issues() ?? [])
+                this.notify(`RP: ${issue}`, "error");
+        }
+        catch (err) {
+            this.notify(`RP: no se pudieron guardar las claves de dispositivos; se bloqueó el cifrado (${err.message})`, "error");
+        }
         this.sendSnapshot(true, w.lastSeq);
         this.conn.sendDirect("agent.status", { status: this.statuses.current });
         const items = this.filterStatuses(this.statuses.snapshot());

@@ -139,6 +139,8 @@ Una vez instalado el plugin en Pi:
    /rp doctor
    ```
 
+4. **Confianza de dispositivos y cifrado**: al primer uso, el plugin fija la clave del dispositivo que recibe del relay; esto es confianza en el primer uso (TOFU), no una verificación fuera de banda. Si esa clave cambia, el dispositivo no recibe contenido cifrado y Pi exige re-emparejarlo. Consulta los dispositivos fijados con `/rp device trust`. Para reemplazar una clave, usa `/rp device re-pair <deviceId>` y confirma únicamente después de revisar el `deviceId` y la huella SHA-256 completa que Pi muestra. Las claves fijadas se guardan junto a la identidad de máquina en `machine.key`.
+
 ### Modo directo: emparejar sin montar un relay
 
 Si no tienes dónde alojar el relay, el plugin puede levantar uno **embebido** detrás de un túnel automático y darte el QR para el móvil. No hace falta un servidor propio ni un dominio.

@@ -1,4 +1,5 @@
-import type { MachineIdentity } from "../shared/e2e/identity.ts";
+import type { DevicePin, MachineIdentity } from "../shared/e2e/identity.ts";
+import { keyFingerprint } from "../shared/e2e/identity.ts";
 import { type DeviceKey, announcedDeviceCount, parseDevices, sealTarget, sealedDevices } from "../shared/e2e/directory.ts";
 import { CAP_ENC, type Sealed, deriveContentKey, sealJson, sealText, sealedAad } from "../shared/e2e/seal.ts";
 
@@ -13,8 +14,13 @@ export interface SealingContext {
 export interface Sealer {
   /** Advertised in `agent.hello`: sealed content is possible as soon as we know the devices. */
   caps: string[];
-  updateDevices(raw: unknown): void;
+  updateDevices(raw: unknown, opts?: { trustFirstUse?: boolean }): void;
   devices(): DeviceKey[];
+  pins(): DevicePin[];
+  issues(): string[];
+  rePairCandidate(deviceId: string): DeviceKey | null;
+  /** Replaces/adds one pin only if the currently advertised key still matches the confirmed key. */
+  rePairDevice(deviceId: string, expectedPubkey: string): boolean;
   target(): DeviceKey | null;
   /** Seals the content fields of one outbound envelope body. Unknown types pass through untouched. */
   transform(t: string, d: unknown, opts?: { id?: string }): Promise<unknown>;
@@ -22,6 +28,8 @@ export interface Sealer {
 
 export interface SealerOptions {
   identity: MachineIdentity;
+  pins: DevicePin[];
+  savePins: (pins: DevicePin[]) => void;
   ctx: () => SealingContext;
   onLog?: (line: string) => void;
 }
@@ -53,9 +61,34 @@ const encoder = (v: unknown): string | null => (typeof v === "string" ? v : null
  * relay needs them to route, store and page.
  */
 export function createSealer(o: SealerOptions): Sealer {
+  let pins = o.pins.map((pin) => ({ ...pin }));
+  let advertised: DeviceKey[] = [];
   let devices: DeviceKey[] = [];
   let announced = 0;
+  let issues: string[] = [];
   let cache: { deviceId: string; key: Buffer } | null = null;
+
+  const applyAdvertised = (nextAdvertised: DeviceKey[]): void => {
+    const next: DeviceKey[] = [];
+    const nextIssues: string[] = [];
+    for (const device of nextAdvertised) {
+      const pin = pins.find((candidate) => candidate.deviceId === device.deviceId);
+      if (!pin) {
+        nextIssues.push(`unknown device, re-pair required: ${device.deviceId} (SHA-256 ${keyFingerprint(device.pubkey)})`);
+      } else if (pin.pubkey !== device.pubkey) {
+        nextIssues.push(`device key changed, re-pair required: ${device.deviceId} (SHA-256 ${keyFingerprint(device.pubkey)})`);
+      } else {
+        next.push(device);
+      }
+    }
+    if (next.length !== devices.length || next.some((d, i) => d.deviceId !== devices[i]?.deviceId || d.pubkey !== devices[i]?.pubkey)) {
+      o.onLog?.(`e2e: ${next.length} pinned device key(s) known, ${sealedDevices(next).length} with ${CAP_ENC}`);
+    }
+    advertised = nextAdvertised;
+    devices = next;
+    issues = nextIssues;
+    cache = null;
+  };
 
   const keyFor = (device: DeviceKey): Buffer => {
     if (cache && cache.deviceId === device.deviceId) return cache.key;
@@ -125,16 +158,34 @@ export function createSealer(o: SealerOptions): Sealer {
     get caps() {
       return o.identity ? [CAP_ENC] : [];
     },
-    updateDevices(raw: unknown) {
+    updateDevices(raw: unknown, opts: { trustFirstUse?: boolean } = {}) {
       announced = announcedDeviceCount(raw);
-      const next = parseDevices(raw);
-      if (next.length !== devices.length || next.some((d, i) => d.deviceId !== devices[i]?.deviceId || d.pubkey !== devices[i]?.pubkey)) {
-        o.onLog?.(`e2e: ${next.length} device key(s) known, ${sealedDevices(next).length} with ${CAP_ENC}`);
+      const nextAdvertised = parseDevices(raw);
+      if (opts.trustFirstUse && pins.length === 0 && nextAdvertised.length > 0) {
+        const firstUsePins = nextAdvertised.map(({ deviceId, pubkey }) => ({ deviceId, pubkey }));
+        o.savePins(firstUsePins);
+        pins = firstUsePins;
       }
-      devices = next;
-      cache = null;
+      applyAdvertised(nextAdvertised);
     },
     devices: () => devices,
+    pins: () => pins.map((pin) => ({ ...pin })),
+    issues: () => [...issues],
+    rePairCandidate(deviceId: string) {
+      const candidate = advertised.find((device) => device.deviceId === deviceId);
+      return candidate && pins.find((pin) => pin.deviceId === deviceId)?.pubkey !== candidate.pubkey ? candidate : null;
+    },
+    rePairDevice(deviceId: string, expectedPubkey: string) {
+      const candidate = advertised.find((device) => device.deviceId === deviceId && device.pubkey === expectedPubkey);
+      if (!candidate) return false;
+      const nextPins = [...pins.filter((pin) => pin.deviceId !== deviceId), { deviceId, pubkey: expectedPubkey }];
+      o.savePins(nextPins);
+      pins = nextPins;
+      applyAdvertised(advertised);
+      return true;
+    },
+    // R1-003 and R1-001 together: seal only when the single enc1 candidate is the only announced peer,
+    // counting peers dropped for an unknown or changed pin as still-present pairings.
     target: () => sealTarget(devices, announced),
     async transform(t: string, d: unknown, opts?: { id?: string }) {
       if (!d || typeof d !== "object") return d;

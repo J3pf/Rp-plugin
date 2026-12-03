@@ -5,7 +5,8 @@ import path from "node:path";
 import dns from "node:dns/promises";
 import { createRelayWebSocket, httpRequest, toHttpUrl, toWsUrl } from "../shared/http.js";
 import { CLOSE } from "../shared/protocol.js";
-import { piHomes } from "../shared/platform.js";
+import { machineKeyPath, piHomes } from "../shared/platform.js";
+import { keyFingerprint, readDevicePins } from "../shared/e2e/identity.js";
 import { errMsg, splitCommand } from "../shared/util.js";
 import { GATE_MODES, updateConfigFile } from "./config.js";
 import { setActiveDirect, startDirectMode, stopActiveDirect } from "./direct.js";
@@ -17,7 +18,13 @@ export const PLUGIN_PACKAGE = "@j3pf/pi-rp";
 export const PLUGIN_GIT_SOURCE = "git:github.com/J3pf/Rp-plugin";
 /** Flags that take a value; everything else is a boolean switch. */
 const VALUE_FLAGS = ["name", "context", "tunnel", "data-dir", "relay-path", "relay-command"];
-const SUBCOMMANDS = ["pair", "serve", "status", "doctor", "on", "off", "gate", "test", "unpair"];
+const SUBCOMMANDS = ["pair", "serve", "status", "doctor", "on", "off", "gate", "test", "unpair", "device"];
+const DEVICE_USAGE = [
+    "RP device — confianza de dispositivos cifrados.",
+    "  /rp device trust                 lista dispositivos fijados y huellas SHA-256 completas",
+    "  /rp device re-pair <deviceId>    confirma una nueva clave para un dispositivo",
+    "La primera clave se confía al recibirla por primera vez del relay; un cambio exige re-emparejar.",
+].join("\n");
 /** Split a command line honoring single/double quotes. */
 export const tokenize = splitCommand;
 export function parseFlags(tokens) {
@@ -41,7 +48,7 @@ export function parseFlags(tokens) {
 }
 export function registerCommands(pi, hooks) {
     pi.registerCommand("rp", {
-        description: "RP: pair|serve|status|doctor|on|off|gate|test|unpair",
+        description: "RP: pair|serve|status|doctor|on|off|gate|test|unpair|device trust|device re-pair <deviceId>",
         getArgumentCompletions: (prefix) => {
             const items = SUBCOMMANDS.filter((s) => s.startsWith(prefix.trim())).map((s) => ({ value: s, label: s }));
             return items.length ? items : null;
@@ -69,6 +76,8 @@ export function registerCommands(pi, hooks) {
                         return await cmdTest(hooks, ctx);
                     case "unpair":
                         return await cmdUnpair(hooks, ctx);
+                    case "device":
+                        return await cmdDevice(hooks, tokens, ctx);
                     default:
                         ctx.ui.notify(`RP: subcomando desconocido "${sub}". Usa: ${SUBCOMMANDS.join(" | ")}`, "warning");
                 }
@@ -78,6 +87,47 @@ export function registerCommands(pi, hooks) {
             }
         },
     });
+}
+// ---------- device trust / explicit re-pair ----------
+async function cmdDevice(h, tokens, ctx) {
+    const { positional } = parseFlags(tokens);
+    const action = positional[0];
+    if (action === "trust") {
+        const pins = h.getRuntime()?.devicePins() ?? readDevicePins(machineKeyPath());
+        if (!pins.length) {
+            ctx.ui.notify("RP: todavía no hay dispositivos fijados; la primera clave recibida del relay se confiará en su primer uso.", "info");
+            return;
+        }
+        const rows = pins.map((pin) => `  ${pin.deviceId} · SHA-256 ${keyFingerprint(pin.pubkey)}`);
+        ctx.ui.notify(`RP: dispositivos fijados (huellas SHA-256 completas):\n${rows.join("\n")}`, "info");
+        return;
+    }
+    if (action !== "re-pair" || !positional[1]) {
+        ctx.ui.notify(DEVICE_USAGE, "warning");
+        return;
+    }
+    const deviceId = positional[1];
+    const runtime = h.getRuntime();
+    const candidate = runtime?.deviceRePairCandidate(deviceId);
+    if (!runtime || !candidate) {
+        ctx.ui.notify(`RP: no hay una nueva clave anunciada para ${deviceId}; debe estar conectado el dispositivo que se va a re-emparejar.`, "warning");
+        return;
+    }
+    if (!ctx.hasUI) {
+        ctx.ui.notify("RP: re-emparejar requiere confirmación interactiva; no se cambió ninguna clave.", "warning");
+        return;
+    }
+    const fingerprint = keyFingerprint(candidate.pubkey);
+    const confirmed = await ctx.ui.confirm("RP: confirmar re-emparejamiento del dispositivo", `deviceId: ${deviceId}\nNueva huella SHA-256 completa: ${fingerprint}\n\nLa clave fijada será reemplazada. Confirma solo si quieres confiar en esta nueva clave.`);
+    if (!confirmed) {
+        ctx.ui.notify("RP: re-emparejamiento cancelado; la clave fijada no cambió.", "info");
+        return;
+    }
+    if (!runtime.rePairDevice(deviceId, candidate.pubkey)) {
+        ctx.ui.notify(`RP: la clave anunciada para ${deviceId} cambió durante la confirmación; vuelve a revisar /rp device trust.`, "error");
+        return;
+    }
+    ctx.ui.notify(`RP: dispositivo ${deviceId} re-emparejado con SHA-256 ${fingerprint}.`, "info");
 }
 // ---------- pair ----------
 export async function pairMachine(relayUrl, code, body) {

@@ -19,15 +19,18 @@ function opener(identity: ReturnType<typeof generateMachineIdentity>, machinePub
   return (value: unknown, t: string, id?: string) => openText(key, value as never, sealedAad(machine.keyId, t, id));
 }
 
-function makeSealer(devices: unknown) {
+function makeSealer(devices: unknown, pins: Array<{ deviceId: string; pubkey: string }> = [], trustFirstUse = true) {
   const logs: string[] = [];
+  let savedPins = pins.map((pin) => ({ ...pin }));
   const sealer = createSealer({
     identity: machine,
+    pins,
+    savePins: (next) => { savedPins = next.map((pin) => ({ ...pin })); },
     ctx: () => ({ agentId: "agent-1", agentLabel: "pi@pc", machineId: "m1", machineName: "PC", machineContext: "personal" }),
     onLog: (m) => logs.push(m),
   });
-  sealer.updateDevices(parseDevices(devices));
-  return { sealer, logs };
+  sealer.updateDevices(parseDevices(devices), { trustFirstUse });
+  return { sealer, logs, savedPins: () => savedPins };
 }
 
 const OPEN_PROMPT = {
@@ -92,6 +95,49 @@ describe("sealing outbound content", () => {
     const body = (await v1Device.transform("prompt.open", OPEN_PROMPT)) as Record<string, unknown>;
     expect(body.push).toEqual([]);
     expect(body.title).toBe(OPEN_PROMPT.title);
+  });
+
+  it("pins first-use devices before treating their keys as trusted", () => {
+    const { sealer, savedPins } = makeSealer({ devices: [device(phone, "dev-1")] });
+    expect(savedPins()).toEqual([{ deviceId: "dev-1", pubkey: phone.pubkey }]);
+    expect(sealer.pins()).toEqual(savedPins());
+    expect(sealer.target()?.deviceId).toBe("dev-1");
+  });
+
+  it("seals for the pinned public key", async () => {
+    const { sealer } = makeSealer({ devices: [device(phone, "dev-1")] }, [{ deviceId: "dev-1", pubkey: phone.pubkey }], false);
+    const sealed = (await sealer.transform("prompt.open", OPEN_PROMPT)) as Record<string, any>;
+    expect(sealer.target()?.deviceId).toBe("dev-1");
+    expect(opener(phone, machine.pubkey, phone.keyId)(sealed.title, "prompt.open", "P1")).toBe(OPEN_PROMPT.title);
+  });
+
+  it("rejects a changed key, surfaces re-pair required, and does not seal", async () => {
+    const { sealer } = makeSealer({ devices: [device(tablet, "dev-1")] }, [{ deviceId: "dev-1", pubkey: phone.pubkey }], false);
+    const sealed = (await sealer.transform("prompt.open", OPEN_PROMPT)) as Record<string, any>;
+    expect(sealer.target()).toBeNull();
+    expect(sealer.issues().join(" ")).toContain("device key changed, re-pair required");
+    expect(sealed.title).toBe(OPEN_PROMPT.title);
+    expect(sealed.push).toEqual([]);
+  });
+
+  it("does not seal to an unknown enc1 device", async () => {
+    const { sealer } = makeSealer({ devices: [device(tablet, "unknown")] }, [{ deviceId: "known", pubkey: phone.pubkey }], false);
+    const sealed = (await sealer.transform("prompt.open", OPEN_PROMPT)) as Record<string, any>;
+    expect(sealer.devices()).toEqual([]);
+    expect(sealer.target()).toBeNull();
+    expect(sealed.title).toBe(OPEN_PROMPT.title);
+    expect(sealed.push).toEqual([]);
+  });
+
+  it("seals only to the replacement key after explicit re-pair", async () => {
+    const { sealer } = makeSealer({ devices: [device(tablet, "dev-1")] }, [{ deviceId: "dev-1", pubkey: phone.pubkey }], false);
+    expect(sealer.target()).toBeNull();
+    expect(sealer.rePairDevice("dev-1", tablet.pubkey)).toBe(true);
+    const sealed = (await sealer.transform("prompt.open", OPEN_PROMPT)) as Record<string, any>;
+    expect(sealer.target()?.pubkey).toBe(tablet.pubkey);
+    expect(sealed.push.map((p: any) => p.deviceId)).toEqual(["dev-1"]);
+    expect(opener(tablet, machine.pubkey, tablet.keyId)(sealed.title, "prompt.open", "P1")).toBe(OPEN_PROMPT.title);
+    expect(opener(phone, machine.pubkey, phone.keyId)(sealed.title, "prompt.open", "P1")).toBeNull();
   });
 
   it("seals previews and streaming text, and never seals ids or types", async () => {

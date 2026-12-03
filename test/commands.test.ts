@@ -4,12 +4,15 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { tokenize, parseFlags, pairMachine, pluginDeclaredIn, checkDeclared, formatChecks, runDoctor, formatStatus, registerCommands, PLUGIN_PACKAGE } from "../src/extension/commands.ts";
 import { normalizeConfig } from "../src/extension/config.ts";
+import { generateMachineIdentity, keyFingerprint } from "../src/shared/e2e/identity.ts";
 import { FakeRelay, baseConfig, makeCtx, makePi, makeUi } from "./helpers.ts";
 
 let relay: FakeRelay | undefined;
+const deviceTestDirs: string[] = [];
 afterEach(async () => {
   await relay?.stop();
   relay = undefined;
+  for (const dir of deviceTestDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
 describe("command parsing", () => {
@@ -202,6 +205,66 @@ describe("/rp command", () => {
     expect(s.ctx.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining("desconocido"), "warning");
     await s.run("test");
     expect(s.ctx.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining("no está activo"), "warning");
+  });
+  it("device trust lists saved device ids and full fingerprints", async () => {
+    const { pi, commands } = makePi();
+    const pin = { deviceId: "phone-1", pubkey: generateMachineIdentity().pubkey };
+    const deviceDir = fs.mkdtempSync(path.join(os.tmpdir(), "rpdevice-"));
+    deviceTestDirs.push(deviceDir);
+    const cfgPath = path.join(deviceDir, "config.json");
+    registerCommands(pi as never, {
+      cfg: baseConfig("https://relay.example") as never,
+      cfgPath,
+      getRuntime: () => ({ devicePins: () => [pin] } as never),
+      startRuntime() {},
+      stopRuntime: async () => {},
+    });
+    const ctx = makeCtx();
+    await commands.get("rp")!.handler("device trust", ctx as never);
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("phone-1"), "info");
+    expect(ctx.ui.notify.mock.calls[0]![0]).toContain(keyFingerprint(pin.pubkey));
+  });
+  it("device re-pair displays the full fingerprint and only replaces after confirmation", async () => {
+    const { pi, commands } = makePi();
+    const candidate = { deviceId: "phone-1", pubkey: generateMachineIdentity().pubkey };
+    const rePairDevice = vi.fn(() => true);
+    const runtime = { devicePins: () => [], deviceRePairCandidate: () => candidate, rePairDevice };
+    const deviceDir = fs.mkdtempSync(path.join(os.tmpdir(), "rpdevice2-"));
+    deviceTestDirs.push(deviceDir);
+    const cfgPath = path.join(deviceDir, "config.json");
+    registerCommands(pi as never, {
+      cfg: baseConfig("https://relay.example") as never,
+      cfgPath,
+      getRuntime: () => runtime as never,
+      startRuntime() {},
+      stopRuntime: async () => {},
+    });
+    const ctx = makeCtx();
+    ctx.ui.confirm = vi.fn(async () => true);
+    await commands.get("rp")!.handler("device re-pair phone-1", ctx as never);
+    expect(ctx.ui.confirm.mock.calls[0]![1]).toContain("phone-1");
+    expect(ctx.ui.confirm.mock.calls[0]![1]).toContain(keyFingerprint(candidate.pubkey));
+    expect(rePairDevice).toHaveBeenCalledWith("phone-1", candidate.pubkey);
+  });
+  it("device re-pair cancellation leaves the pin untouched", async () => {
+    const { pi, commands } = makePi();
+    const candidate = { deviceId: "phone-1", pubkey: generateMachineIdentity().pubkey };
+    const rePairDevice = vi.fn(() => true);
+    const deviceDir = fs.mkdtempSync(path.join(os.tmpdir(), "rpdevice3-"));
+    deviceTestDirs.push(deviceDir);
+    const cfgPath = path.join(deviceDir, "config.json");
+    registerCommands(pi as never, {
+      cfg: baseConfig("https://relay.example") as never,
+      cfgPath,
+      getRuntime: () => ({ devicePins: () => [], deviceRePairCandidate: () => candidate, rePairDevice } as never),
+      startRuntime() {},
+      stopRuntime: async () => {},
+    });
+    const ctx = makeCtx();
+    ctx.ui.confirm = vi.fn(async () => false);
+    await commands.get("rp")!.handler("device re-pair phone-1", ctx as never);
+    expect(rePairDevice).not.toHaveBeenCalled();
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("cancelado"), "info");
   });
 });
 

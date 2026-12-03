@@ -9,6 +9,7 @@ import {
   generateMachineIdentity,
   keyIdForPubkey,
   loadOrCreateMachineIdentity,
+  readDevicePins,
   spkiFromPrivateKey,
 } from "../src/shared/e2e/identity.ts";
 
@@ -35,6 +36,20 @@ describe("machine identity", () => {
     expect(second.identity.keyId).toBe(first.identity.keyId);
     expect(second.identity.pubkey).toBe(first.identity.pubkey);
     expect(second.identity.privateKeyPem).toBe(first.identity.privateKeyPem);
+  });
+
+  it("persists device pins in the same machine-key store and reloads them", () => {
+    const p = keyPath();
+    const first = loadOrCreateMachineIdentity(p);
+    const pins = [{ deviceId: "phone-1", pubkey: generateMachineIdentity().pubkey }];
+
+    first.saveDevicePins(pins);
+
+    expect(readDevicePins(p)).toEqual(pins);
+    const second = loadOrCreateMachineIdentity(p);
+    expect(second.devicePins).toEqual(pins);
+    expect(second.identity.privateKeyPem).toBe(first.identity.privateKeyPem);
+    expect(fs.statSync(p).mode & 0o777).toBe(0o600);
   });
 
   it("derives the fingerprint as the first 22 base64url chars of SHA-256(SPKI DER)", () => {
