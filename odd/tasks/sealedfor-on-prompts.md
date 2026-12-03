@@ -67,11 +67,17 @@ S9. `pushId` is **optional inside the inner body**, so our deliberate absence is
     `packages/protocol/src/push.ts:15` declares `pushId: Type.Optional(Id)`; `common.ts:123` declares
     what the machine sends as `push: Type.Optional(Type.Array(Type.Object({ deviceId: Id, body: Sealed }),
     { maxItems: 64 }))`. Assert **absent and relay-composed**. Do not add a slot.
-S10. **The machine must enforce `maxLength 500` on the plaintext `message` before sealing.** `body` is
-    typed `Sealed`, so relay never validates the inner `PushPromptBody` and there is no server-side
-    check to catch a violation. The only enforcer in the chain is the phone's parser, so a body that
-    violates the bound fails on the device and passes every test we own unless we assert it.
-    **Reject, do not truncate**: a silently shortened prompt message is a second silent failure.
+S10. **CORRECTED — there is no 500-character bound on what we seal.** The authority is
+    `packages/protocol/src/push.ts:15`:
+    `message: OptNullable(Type.Union([Type.String({ maxLength: 500 }), Sealed]))`.
+    The cap applies to the **plaintext string branch** of the union. The `Sealed` branch has **no
+    length bound**, so sealing a long message violates nothing and a "reject over 500 characters"
+    path would reject traffic that is perfectly valid per the contract. **Do not add it.**
+    The real assertion is the union itself: `message` must be the **`Sealed` variant**, never the plain
+    `string` variant, while the rest of the body is sealed. If any path can emit `message` as a plain
+    string in an otherwise sealed body, **that** is the defect worth a test and a fix.
+    It must be recorded that sealing is what we do, and that the 500 cap is on the other branch — the
+    earlier version of this spec had it backwards.
 S11. Our body never carries `redacted: true` — fact, not inference. Relay's dispatcher builds
     `PushPromptBody & { pushId?, redacted? }` itself at `src/push/dispatcher.ts:271` for the variants
     it produces (plaintext, content-free); a machine-sealed body seals real content by definition.
@@ -84,13 +90,22 @@ Relay cannot see the plaintext, so it cannot validate it. That is not a gap in r
 of end-to-end encryption — and it means **our tests are the only place these contracts can fail**. The
 next person to touch `pushBodies` needs to know that before they "simplify" them.
 
+### The real upper bound lives elsewhere (do not solve it here)
+
+`MAX_FRAME_BYTES = 1 MiB` (`constants.ts:31`), enforced as the WebSocket `maxPayload`, with roughly a
+third of inflation from base64 + JSON on a sealed payload. A near-limit sealed message can trip
+`too_large` and close the connection. That is **T21**, already a follow-up on relay's side: a frame-size
+question, not a 500-character question. Keep it visible; do not fix it in this unit.
+
 ### The unit, therefore
 
 1. `sealedFor` equals the sealed target's `deviceId`.
 2. The decrypted inner payload matches `PushPromptBody` with `title` / `options[].label` / `message`
-   sealed and **no plaintext field beside them**.
+   all in the **`Sealed` variant** and no plaintext field beside them.
 3. The outer body is exactly `{ pushId, enc }`.
-4. A message over 500 characters is **rejected at our boundary**, not sealed and shipped.
+
+A fourth assertion and a real fix are added **if and only if** a path is found where `message` leaves as
+a plain string while the rest is sealed — that would violate the union.
 
 ## Tasks (updated)
 
