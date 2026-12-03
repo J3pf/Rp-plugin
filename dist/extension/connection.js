@@ -685,17 +685,29 @@ export class Connection {
         }
         // One chain keeps sealing order identical to call order: prompt.open never overtakes prompt.settled.
         this.sealChain = this.sealChain.then(async () => {
+            if (this.sealFailure) {
+                this.o.onLog?.(`e2e: not sending ${t}, an earlier sealing failure is latched`);
+                return;
+            }
             let body = d;
             try {
                 body = await sealer.transform(t, d, { id: opts.id });
             }
             catch (err) {
-                this.o.onLog?.(`e2e: sealing ${t} failed, sending it in clear: ${err.message}`);
+                // Fail closed. Sealing was selected, so a failure here is an unexpected state, not the documented
+                // clear-text degradation (that is sealTarget() returning null). Sending the plaintext would leak it.
+                const message = `RP: no se pudo cifrar ${t}; el envío se canceló para no mandarlo en claro (${err.message})`;
+                this.sealFailure = message;
+                this.o.onLog?.(`e2e: sealing ${t} failed, send aborted: ${err.message}`);
+                this.o.onSealFailure?.(message);
+                return;
             }
             this.sendEnvelope(t, body, opts);
         });
     }
     sealChain = Promise.resolve();
+    /** Set on the first sealing failure: the chain never silently continues in clear for this session. */
+    sealFailure = null;
     sendEnvelope(t, d, opts = {}) {
         const env = envelope(t, d, opts);
         const payload = JSON.stringify(env);

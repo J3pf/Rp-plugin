@@ -38,6 +38,8 @@ export interface ConnectionOptions {
   /** Seals the content fields of each outbound body before it becomes an envelope (protocol v2). */
   sealer?: { transform(t: string, d: unknown, opts?: { id?: string }): Promise<unknown> };
   onLog?: (msg: string) => void;
+  /** Sealing was selected and failed: the send was aborted so no plaintext escapes. Must reach the user. */
+  onSealFailure?: (message: string) => void;
   /** Identify this agent to the long-poll endpoints. */
   agentId: string;
   instance: string;
@@ -718,17 +720,29 @@ export class Connection {
     }
     // One chain keeps sealing order identical to call order: prompt.open never overtakes prompt.settled.
     this.sealChain = this.sealChain.then(async () => {
+      if (this.sealFailure) {
+        this.o.onLog?.(`e2e: not sending ${t}, an earlier sealing failure is latched`);
+        return;
+      }
       let body: unknown = d;
       try {
         body = await sealer.transform(t, d, { id: opts.id });
       } catch (err) {
-        this.o.onLog?.(`e2e: sealing ${t} failed, sending it in clear: ${(err as Error).message}`);
+        // Fail closed. Sealing was selected, so a failure here is an unexpected state, not the documented
+        // clear-text degradation (that is sealTarget() returning null). Sending the plaintext would leak it.
+        const message = `RP: no se pudo cifrar ${t}; el envío se canceló para no mandarlo en claro (${(err as Error).message})`;
+        this.sealFailure = message;
+        this.o.onLog?.(`e2e: sealing ${t} failed, send aborted: ${(err as Error).message}`);
+        this.o.onSealFailure?.(message);
+        return;
       }
       this.sendEnvelope(t, body, opts);
     });
   }
 
   private sealChain: Promise<void> = Promise.resolve();
+  /** Set on the first sealing failure: the chain never silently continues in clear for this session. */
+  private sealFailure: string | null = null;
 
   private sendEnvelope<D>(t: string, d: D, opts: { id?: string; re?: string } = {}): void {
     const env = envelope(t, d, opts);

@@ -74,4 +74,43 @@ describe("sealed content on the wire", () => {
     expect(relay.all.findIndex((e) => e.t === "prompt.open")).toBeLessThan(relay.all.findIndex((e) => e.t === "prompt.settled"));
     conn.stop();
   });
+
+  it("aborts the send instead of falling back to clear when sealing fails", async () => {
+    relay = await new FakeRelay().start();
+    const machine = loadOrCreateMachineIdentity(path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rpwirebad-")), "machine.key")).identity;
+    // Passes the 60-char length check in parseDevices, but is not a valid SPKI key: deriveContentKey throws.
+    const invalidSpki = "A".repeat(80);
+    relay.welcomeBody = { serverTime: Date.now(), lastSeq: null, pendingAnswers: [], devices: [{ deviceId: "dev-bad", pubkey: invalidSpki, caps: [CAP_ENC] }] };
+
+    const sealer = createSealer({
+      identity: machine,
+      ctx: () => ({ agentId: "a1", agentLabel: "pi@pc", machineId: "m1", machineName: "PC", machineContext: "personal" }),
+    });
+    const failures: string[] = [];
+    const conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices),
+      onMessage: () => {},
+      onState: () => {},
+      onSealFailure: (m) => failures.push(m),
+    });
+    conn.start();
+    await received(relay, "agent.hello");
+    await new Promise((r) => setTimeout(r, 50));
+
+    conn.send("prompt.open", { promptId: "P1", kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
+    await new Promise((r) => setTimeout(r, 200));
+
+    // Fail closed: nothing reached the relay, and the user was told.
+    expect(relay.all.filter((e) => e.t === "prompt.open")).toHaveLength(0);
+    expect(JSON.stringify(relay.all)).not.toContain("¿Permitir?");
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toContain("no se pudo cifrar");
+    conn.stop();
+  });
 });

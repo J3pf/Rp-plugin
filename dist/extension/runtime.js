@@ -244,6 +244,7 @@ export class Runtime {
             onState: (s, t, d) => this.onConnState(s, t, d),
             onFatal: (code, reason) => this.onFatal(code, reason),
             onLog: (m) => this.log(m),
+            onSealFailure: (m) => this.notify(m, "error"),
         };
         this.conn = opts.connectionFactory ? opts.connectionFactory(connOpts) : new Connection(connOpts);
     }
