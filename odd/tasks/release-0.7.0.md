@@ -1,8 +1,8 @@
 # Release 0.7.0 — notas de la release
 
-Estado: **preparado, sin publicar**. El tag `v0.7.0` y el `gh release create` esperan autorización del owner y
-el aterrizaje de la unidad correctiva del relay: las notas no deben prometer una capacidad de sesión que el
-relay todavía no honra.
+Estado: **preparado, sin publicar**. El tag `v0.7.0` y el `gh release create` esperan solo la autorización del
+owner. El gate del relay está **cerrado**: `Rp-relay` v0.10.0 (tag `d1bb912`) ya publica lo que `/rp serve`
+consume — ver L26.
 
 ## Qué entra
 
@@ -36,7 +36,12 @@ Arreglar `ws` no se hizo en esta unidad: queda como seguimiento con fecha.
 
 ## Pendiente (lo resuelve el orquestador, no este repo)
 
-PENDIENTE: capacidades de sesión de la app — depende de la unidad correctiva del relay.
+**Cerrado el 2026-12-03.** Las capacidades de sesión que `/rp serve` invoca ya existen en la versión publicada
+del relay (`Rp-relay` v0.10.0, tag `d1bb912`), ancla inmutable porque los consumidores pinean el tag, no `main`:
+`pair machine --json` y `pair device --json` emiten la misma forma `{ code, uri, expiresAt, relayUrl }`, con
+`uri = rp://pair?u=...&c=code` también para machine (`Rp-relay/src/cli/pair.ts:40-53`), y `qr` existe
+(`src/cli/qr.ts:4-16`: QR ASCII de `argv.join(" ")`, sin argumentos imprime usage y sale 1). No hay unidad
+correctiva del relay que esperar.
 
 ## Verificación real de esta release
 
@@ -154,3 +159,32 @@ unspent on the delta `5c94ff4..ca13981`.
 (which conditions never fires, and which tests preceded it in the file) — diagnosis only; (2) run
 `rex-bridge` on both trees and characterise or abandon it explicitly; (3) fix what (1) names with RED
 observed in a **cold clone**, never a warm worktree; (4) then the delta lineage.
+
+## Log (P2, 2026-12-03)
+
+**L26 — the relay gate is closed, and one assumption behind it was wrong.** `Rp-relay` v0.10.0 (tag
+`d1bb912`) already ships what `/rp serve` calls: `pair machine --json` and `pair device --json` return the
+same `{ code, uri, expiresAt, relayUrl }`, with `uri = rp://pair?u=...&c=code` for machine too
+(`src/cli/pair.ts:40-53`), and `qr` exists (`src/cli/qr.ts:4-16`). The header above said the tag waited on a
+relay corrective unit that no longer has anything to correct. **Second, corrected:** `caps` lives only in
+`app.hello`; `AgentHello` does not declare it (`packages/protocol/src/agent.ts:20`) and the relay does not
+read it there. The agent learns caps from `AgentWelcome.caps` and per device from `devices[].caps`. A
+`caps?: string[]` on `AgentHelloBody` is dead code the server ignores while the client believes it sent
+something — named here as a candidate unit, not touched in this one.
+
+**L27 — `rex-bridge` is characterized, and it was never harness noise: it was RP killing its own process
+group.** Method: a per-file sweep of all 44 test files in a cold clone (`/tmp/rp-cold-d616c8c`, checkout
+`d616c8c`), each file in its own session so a process-group signal cannot escape. Result: 43 files pass and
+exactly one dies — `test/rex-bridge.test.ts`, exit `-15` (SIGTERM) at 1.3s, before any test reports.
+`test/e2e-wire.test.ts` alone is green (4 tests, 465ms). Bisect: the describe `RexAdapter CLI operations &
+event subscription`, then the test `subscribes to rex events NDJSON and survives immediate teardown on
+missing binary (async ENOENT)`. A `ChildProcess.prototype.kill` trace written with `appendFileSync` (console
+output is lost when the group dies) pinned the caller: `src/host/bridge/rex-adapter.ts:770`,
+`sig=SIGTERM pid=undefined handle=true`, immediately followed by `SIGTERM RECEIVED` in the runner process.
+Mechanism: a spawn whose ENOENT has not been delivered yet still holds a pid-less libuv handle, so the signal
+goes to **process group 0** — the caller's own group. A probe outside vitest (after the async ENOENT had been
+delivered) showed `kill('SIGTERM')` returning `false` and nothing dying, which is why this only bites the
+synchronous-teardown path. Deterministic across both trees and all three pools: default, `--pool=threads`,
+`--pool=forks` → `-15` in 6 of 6 runs. This is why the full suite died at 1-15s in a cold clone and why a
+warm single file looked green: the runner was the victim, not the harness. Correcting L23: it is not a gap in
+characterization, it is a product defect with a one-line cause.
