@@ -2003,6 +2003,10 @@ export class HerdrAgentBridge {
     });
   }
 
+  getAdapter(name: string): MultiplexerAdapter | null {
+    return this.adapterByName.get(name) ?? null;
+  }
+
   resolveTerminalPane(paneId: string, backend?: string): { adapter: MultiplexerAdapter; paneId: string } | null {
     for (const session of this.sessionsByKey.values()) {
       if (session.paneId !== paneId) continue;

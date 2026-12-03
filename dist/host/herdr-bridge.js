@@ -1832,6 +1832,9 @@ export class HerdrAgentBridge {
             signal,
         });
     }
+    getAdapter(name) {
+        return this.adapterByName.get(name) ?? null;
+    }
     resolveTerminalPane(paneId, backend) {
         for (const session of this.sessionsByKey.values()) {
             if (session.paneId !== paneId)

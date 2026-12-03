@@ -54,7 +54,7 @@ export function execGit(cwd, args, timeout = 5000, ceilingDirs) {
         killTimer.unref?.();
     });
 }
-function canonicalRootsFor(cfg) {
+export function canonicalRootsFor(cfg) {
     return cfg.roots.map((r) => {
         const abs = path.resolve(r);
         try {
@@ -65,7 +65,7 @@ function canonicalRootsFor(cfg) {
         }
     });
 }
-function ceilingDirsFor(cfg, canonicalRoots) {
+export function ceilingDirsFor(cfg, canonicalRoots) {
     const allRoots = new Set();
     for (const r of cfg.roots)
         allRoots.add(path.resolve(r));
@@ -84,7 +84,7 @@ function ceilingDirsFor(cfg, canonicalRoots) {
     }
     return [...ceilings];
 }
-async function resolveGitRepoRoot(cwd, canonicalRoots, ceilingDirs, timeoutMs = 5000) {
+export async function resolveGitRepoRoot(cwd, canonicalRoots, ceilingDirs, timeoutMs = 5000) {
     const topRes = await execGit(cwd, ["rev-parse", "--show-toplevel"], timeoutMs, ceilingDirs);
     if (topRes.code !== 0) {
         const stderr = topRes.stderr.trim();

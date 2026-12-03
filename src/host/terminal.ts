@@ -35,6 +35,7 @@ export interface ResolvedTerminalPane {
 }
 
 export type TerminalPaneResolver = (paneId: string, backend?: string) => ResolvedTerminalPane | null;
+export type TerminalAdapterResolver = (backend: "herdr" | "rex") => ResolvedTerminalPane["adapter"] | null;
 
 export interface HostTermSnapshotRequest {
   paneId: string;
@@ -66,6 +67,7 @@ export interface HostTerminalDeps {
   redactContent: boolean;
   manager?: Pick<HostManager, "list">;
   resolvePane?: TerminalPaneResolver;
+  resolveAdapter?: TerminalAdapterResolver;
   execTmux?: (args: string[], timeoutMs: number) => Promise<string>;
 }
 
@@ -116,6 +118,18 @@ function resolveManagedTarget(
   }
   const spawned = deps.manager?.list() ?? [];
   for (const rec of spawned) {
+    if (rec.herdr?.paneId && rec.herdr.paneId === paneId && (!backend || backend === "herdr")) {
+      const adapter = deps.resolveAdapter?.("herdr");
+      if (adapter) {
+        return { kind: "adapter", target: { adapter, paneId: rec.herdr.paneId } };
+      }
+    }
+    if (rec.rex?.blockId && rec.rex.blockId === paneId && (!backend || backend === "rex")) {
+      const adapter = deps.resolveAdapter?.("rex");
+      if (adapter) {
+        return { kind: "adapter", target: { adapter, paneId: rec.rex.blockId } };
+      }
+    }
     if (rec.tmuxSession && rec.tmuxSession === paneId && (!backend || backend === "tmux")) {
       return { kind: "tmux", session: rec.tmuxSession };
     }

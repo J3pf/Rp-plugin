@@ -66,7 +66,7 @@ export function execGit(
   });
 }
 
-function canonicalRootsFor(cfg: HostConfig): string[] {
+export function canonicalRootsFor(cfg: HostConfig): string[] {
   return cfg.roots.map((r) => {
     const abs = path.resolve(r);
     try {
@@ -77,7 +77,7 @@ function canonicalRootsFor(cfg: HostConfig): string[] {
   });
 }
 
-function ceilingDirsFor(cfg: HostConfig, canonicalRoots: string[]): string[] {
+export function ceilingDirsFor(cfg: HostConfig, canonicalRoots: string[]): string[] {
   const allRoots = new Set<string>();
   for (const r of cfg.roots) allRoots.add(path.resolve(r));
   for (const r of canonicalRoots) allRoots.add(r);
@@ -94,11 +94,11 @@ function ceilingDirsFor(cfg: HostConfig, canonicalRoots: string[]): string[] {
   return [...ceilings];
 }
 
-type RepoRootResolution =
+export type RepoRootResolution =
   | { ok: true; repoRoot: string; cwdPrefix: string }
   | { ok: false; outsideRoots: boolean; notRepo: boolean; stderr: string };
 
-async function resolveGitRepoRoot(
+export async function resolveGitRepoRoot(
   cwd: string,
   canonicalRoots: string[],
   ceilingDirs: string[],

@@ -62,6 +62,18 @@ function resolveManagedTarget(paneId, backend, deps) {
     }
     const spawned = deps.manager?.list() ?? [];
     for (const rec of spawned) {
+        if (rec.herdr?.paneId && rec.herdr.paneId === paneId && (!backend || backend === "herdr")) {
+            const adapter = deps.resolveAdapter?.("herdr");
+            if (adapter) {
+                return { kind: "adapter", target: { adapter, paneId: rec.herdr.paneId } };
+            }
+        }
+        if (rec.rex?.blockId && rec.rex.blockId === paneId && (!backend || backend === "rex")) {
+            const adapter = deps.resolveAdapter?.("rex");
+            if (adapter) {
+                return { kind: "adapter", target: { adapter, paneId: rec.rex.blockId } };
+            }
+        }
         if (rec.tmuxSession && rec.tmuxSession === paneId && (!backend || backend === "tmux")) {
             return { kind: "tmux", session: rec.tmuxSession };
         }

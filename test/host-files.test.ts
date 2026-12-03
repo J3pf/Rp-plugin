@@ -83,4 +83,32 @@ describe("host files list & read", () => {
     expect(() => readHostFile(cfg, repo, "../outside.txt")).toThrow(HostError);
     expect(() => readHostFile(cfg, repo, "notes.txt", { redactContent: true })).toThrow(HostError);
   });
+
+  it("blocks listing when cwd is inside a secret/VCS directory and enforces GIT_CEILING_DIRECTORIES above roots", async () => {
+    const outer = makeTmp("rp-files-ceiling-");
+    execFileSync("git", ["init", "-b", "main"], { cwd: outer, stdio: "pipe" });
+    // Put a .gitignore in the parent repo ABOVE roots that ignores *.txt;
+    // if git escapes above roots, git ls-files would respect the parent repo and omit visible.txt!
+    fs.writeFileSync(path.join(outer, ".gitignore"), "*.txt\n");
+    const root = path.join(outer, "allowed-root");
+    const sshDir = path.join(root, ".ssh");
+    const repo = path.join(root, "repo");
+    fs.mkdirSync(sshDir, { recursive: true });
+    fs.mkdirSync(repo, { recursive: true });
+    fs.writeFileSync(path.join(sshDir, "config"), "Host secret\n");
+    fs.writeFileSync(path.join(sshDir, "authorized_keys"), "ssh-ed25519 AAAA\n");
+    execFileSync("git", ["init", "-b", "main"], { cwd: repo, stdio: "pipe" });
+    const sub = path.join(root, "plain");
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(path.join(sub, "visible.txt"), "ok\n");
+
+    const cfg = normalizeHostConfig({ roots: [root] });
+
+    await expect(listHostFiles(cfg, sshDir)).rejects.toThrow(HostError);
+    await expect(listHostFiles(cfg, path.join(repo, ".git"))).rejects.toThrow(HostError);
+
+    // Parent .git above roots must NOT be consulted: walkBoundedFiles sees visible.txt
+    const listed = await listHostFiles(cfg, sub);
+    expect(listed.files.map((f) => f.path)).toEqual(["visible.txt"]);
+  });
 });

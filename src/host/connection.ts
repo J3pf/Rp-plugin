@@ -10,7 +10,7 @@ import { HostError, listDirs, validateSessionId } from "./validate.ts";
 import { exportHostFile, type ExportHostFileOptions, type HostFileExportResult } from "./file-export.ts";
 import { listHostFiles, readHostFile } from "./files.ts";
 import { gitDiff, gitDiscard } from "./git.ts";
-import { sendHostTerminalInput, snapshotHostTerminal, type TerminalPaneResolver } from "./terminal.ts";
+import { sendHostTerminalInput, snapshotHostTerminal, type TerminalAdapterResolver, type TerminalPaneResolver } from "./terminal.ts";
 import { handleTunnelHttpRequest } from "./tunnel.ts";
 
 const MAX_CONCURRENT_RPCS = 4;
@@ -56,6 +56,7 @@ export interface HostConnectionOptions {
   maxQueuedRpcs?: number;
   fileExporter?: (opts: ExportHostFileOptions) => Promise<HostFileExportResult>;
   resolveTerminalPane?: TerminalPaneResolver;
+  resolveTerminalAdapter?: TerminalAdapterResolver;
   getActiveDevPorts?: () => Set<number>;
 }
 
@@ -392,6 +393,7 @@ export class HostConnection {
               redactContent: !!this.o.redactContent,
               manager: this.o.manager,
               resolvePane: this.o.resolveTerminalPane,
+              resolveAdapter: this.o.resolveTerminalAdapter,
             },
           );
           return reply("host.term.snapshot.result", res);
@@ -408,6 +410,7 @@ export class HostConnection {
               redactContent: !!this.o.redactContent,
               manager: this.o.manager,
               resolvePane: this.o.resolveTerminalPane,
+              resolveAdapter: this.o.resolveTerminalAdapter,
             },
           );
           return reply("host.term.input.result", res);

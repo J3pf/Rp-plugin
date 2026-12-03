@@ -368,6 +368,7 @@ export class HostConnection {
                         redactContent: !!this.o.redactContent,
                         manager: this.o.manager,
                         resolvePane: this.o.resolveTerminalPane,
+                        resolveAdapter: this.o.resolveTerminalAdapter,
                     });
                     return reply("host.term.snapshot.result", res);
                 }
@@ -381,6 +382,7 @@ export class HostConnection {
                         redactContent: !!this.o.redactContent,
                         manager: this.o.manager,
                         resolvePane: this.o.resolveTerminalPane,
+                        resolveAdapter: this.o.resolveTerminalAdapter,
                     });
                     return reply("host.term.input.result", res);
                 }

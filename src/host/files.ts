@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { HostConfig } from "./config.ts";
-import { execGit } from "./git.ts";
+import { canonicalRootsFor, ceilingDirsFor, execGit, resolveGitRepoRoot } from "./git.ts";
 import { HostError, isBlockedSecretPath, isInside, MAX_EXPORT_FILE_BYTES, resolveFileWithinRoots, resolveWithinRoots } from "./validate.ts";
 
 export interface HostFileEntry {
@@ -100,6 +100,9 @@ export async function listHostFiles(
     throw new HostError("bad_request", "file listing is disabled in redactContent mode");
   }
   const cwd = resolveWithinRoots(cfg, requestedCwd);
+  if (isBlockedSecretPath(cwd)) {
+    throw new HostError("bad_request", "directory is blocked by secret denylist");
+  }
   const limit = Math.max(1, Math.min(MAX_RETURN_LIMIT, Math.floor(opts.limit ?? DEFAULT_LIMIT)));
   const rawQuery = (opts.query ?? "").trim().toLowerCase().slice(0, 200);
   const tokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
@@ -107,7 +110,12 @@ export async function listHostFiles(
   let candidates: string[] = [];
   let scanTruncated = false;
 
-  const gitRes = await execGit(cwd, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], 5000);
+  const canonicalRoots = canonicalRootsFor(cfg);
+  const ceilingDirs = ceilingDirsFor(cfg, canonicalRoots);
+  const repo = await resolveGitRepoRoot(cwd, canonicalRoots, ceilingDirs, 3000);
+  const gitRes = repo.ok
+    ? await execGit(cwd, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], 5000, ceilingDirs)
+    : { stdout: "", stderr: "", code: 1 };
   if (gitRes.code === 0) {
     const rawPaths = gitRes.stdout.split("\0").filter(Boolean);
     for (const p of rawPaths) {
@@ -144,7 +152,7 @@ export async function listHostFiles(
   const files: HostFileEntry[] = [];
   for (const rel of sliced) {
     const full = path.resolve(cwd, rel);
-    if (!isInside(cwd, full)) continue;
+    if (!isInside(cwd, full) || isBlockedSecretPath(full)) continue;
     let size: number | undefined;
     try {
       const lst = fs.lstatSync(full);

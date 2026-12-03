@@ -72,4 +72,42 @@ describe("host terminal snapshot and input", () => {
     expect(Buffer.byteLength(capped.content, "utf8")).toBeLessThanOrEqual(32 * 1024);
     expect(capped.content).toContain("TAIL-MARKER");
   });
+
+  it("supports HostManager-spawned Herdr and Rex panes while still rejecting unmanaged panes", async () => {
+    const herdrFake = makeFakePane({ name: "herdr", capturePane: async (id) => `herdr:${id}\n` });
+    const rexFake = makeFakePane({ name: "rex", capturePane: async (id) => `rex:${id}\n` });
+    const deps = {
+      redactContent: false,
+      manager: {
+        list: () => [
+          {
+            spawnId: "sp-1",
+            backend: "herdr" as const,
+            cwd: "/tmp/a",
+            createdAt: 1,
+            herdr: { workspaceId: "w1", paneId: "hp-9" },
+            tmuxSession: null,
+          },
+          {
+            spawnId: "sp-2",
+            backend: "rex" as const,
+            cwd: "/tmp/b",
+            createdAt: 2,
+            herdr: null,
+            tmuxSession: null,
+            rex: { sessionId: "rs-1", blockId: "rb-4" },
+          },
+        ],
+      },
+      resolveAdapter: (name: "herdr" | "rex") => (name === "herdr" ? herdrFake.pane.adapter : rexFake.pane.adapter),
+    };
+
+    const herdrSnap = await snapshotHostTerminal({ paneId: "hp-9" }, deps);
+    expect(herdrSnap).toEqual({ paneId: "hp-9", content: "herdr:hp-9\n", ok: true });
+
+    const rexSnap = await snapshotHostTerminal({ paneId: "rb-4" }, deps);
+    expect(rexSnap).toEqual({ paneId: "rb-4", content: "rex:rb-4\n", ok: true });
+
+    await expect(snapshotHostTerminal({ paneId: "random-pane" }, deps)).rejects.toThrow(/unmanaged/i);
+  });
 });
