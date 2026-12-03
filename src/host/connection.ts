@@ -8,7 +8,10 @@ import type { HostConfig } from "./config.ts";
 import type { HostManager } from "./manager.ts";
 import { HostError, listDirs, validateSessionId } from "./validate.ts";
 import { exportHostFile, type ExportHostFileOptions, type HostFileExportResult } from "./file-export.ts";
+import { listHostFiles, readHostFile } from "./files.ts";
 import { gitDiff, gitDiscard } from "./git.ts";
+import { sendHostTerminalInput, snapshotHostTerminal, type TerminalAdapterResolver, type TerminalPaneResolver } from "./terminal.ts";
+import { handleTunnelHttpRequest } from "./tunnel.ts";
 
 const MAX_CONCURRENT_RPCS = 4;
 const MAX_QUEUED_RPCS = 32;
@@ -52,6 +55,9 @@ export interface HostConnectionOptions {
   maxConcurrentRpcs?: number;
   maxQueuedRpcs?: number;
   fileExporter?: (opts: ExportHostFileOptions) => Promise<HostFileExportResult>;
+  resolveTerminalPane?: TerminalPaneResolver;
+  resolveTerminalAdapter?: TerminalAdapterResolver;
+  getActiveDevPorts?: () => Set<number>;
 }
 
 export class HostConnection {
@@ -361,9 +367,82 @@ export class HostConnection {
           });
           return reply("host.file_export.result", res);
         }
+        case "host.files.list": {
+          const res = await listHostFiles(this.o.cfg, String(d.cwd ?? ""), {
+            query: typeof d.query === "string" ? d.query : undefined,
+            limit: typeof d.limit === "number" ? d.limit : undefined,
+            redactContent: !!this.o.redactContent,
+          });
+          return reply("host.files.list.result", res);
+        }
+        case "host.file.read": {
+          const res = readHostFile(this.o.cfg, String(d.cwd ?? ""), String(d.path ?? ""), {
+            maxBytes: typeof d.maxBytes === "number" ? d.maxBytes : undefined,
+            redactContent: !!this.o.redactContent,
+          });
+          return reply("host.file.read.result", res);
+        }
+        case "host.term.snapshot": {
+          const res = await snapshotHostTerminal(
+            {
+              paneId: String(d.paneId ?? ""),
+              backend: typeof d.backend === "string" ? d.backend : undefined,
+              lines: typeof d.lines === "number" ? d.lines : undefined,
+            },
+            {
+              redactContent: !!this.o.redactContent,
+              manager: this.o.manager,
+              resolvePane: this.o.resolveTerminalPane,
+              resolveAdapter: this.o.resolveTerminalAdapter,
+            },
+          );
+          return reply("host.term.snapshot.result", res);
+        }
+        case "host.term.input": {
+          const res = await sendHostTerminalInput(
+            {
+              paneId: String(d.paneId ?? ""),
+              backend: typeof d.backend === "string" ? d.backend : undefined,
+              text: typeof d.text === "string" ? d.text : undefined,
+              keys: Array.isArray(d.keys) ? d.keys.map(String) : undefined,
+            },
+            {
+              redactContent: !!this.o.redactContent,
+              manager: this.o.manager,
+              resolvePane: this.o.resolveTerminalPane,
+              resolveAdapter: this.o.resolveTerminalAdapter,
+            },
+          );
+          return reply("host.term.input.result", res);
+        }
+        case "host.tunnel.http.req": {
+          const res = await handleTunnelHttpRequest(
+            {
+              port: Number(d.port),
+              method: String(d.method ?? "GET"),
+              path: String(d.path ?? "/"),
+              headers: d.headers && typeof d.headers === "object" ? (d.headers as Record<string, string>) : {},
+              bodyBase64: typeof d.bodyBase64 === "string" ? d.bodyBase64 : undefined,
+            },
+            {
+              redactContent: !!this.o.redactContent,
+              allowedPorts: () => this.o.getActiveDevPorts?.() ?? new Set<number>(),
+            },
+          );
+          return reply("host.tunnel.http.res", res);
+        }
         case "host.herdr_layout":
           return reply("host.herdr_layout.result", await this.o.manager.herdrLayout());
         case "host.spawn": {
+          const wt =
+            d.worktree && typeof d.worktree === "object" && typeof d.worktree.branch === "string"
+              ? {
+                  branch: d.worktree.branch,
+                  ...(typeof d.worktree.baseRef === "string" && d.worktree.baseRef.trim()
+                    ? { baseRef: d.worktree.baseRef.trim() }
+                    : {}),
+                }
+              : undefined;
           const rec = await this.o.manager.spawn({
             cwd: String(d.cwd ?? ""),
             name: typeof d.name === "string" ? d.name : undefined,
@@ -371,6 +450,7 @@ export class HostConnection {
             backend: ["herdr", "rex", "tmux", "wt", "console"].includes(d.backend) ? d.backend : undefined,
             herdrTarget: parseTarget(d.herdrTarget),
             sessionId: typeof d.sessionId === "string" && d.sessionId.trim() ? d.sessionId.trim() : undefined,
+            ...(wt ? { worktree: wt } : {}),
           });
           return reply("host.spawned", {
             spawnId: rec.spawnId,
@@ -378,6 +458,7 @@ export class HostConnection {
             herdr: rec.herdr?.paneId ? { workspaceId: rec.herdr.workspaceId ?? "", paneId: rec.herdr.paneId } : null,
             tmuxSession: rec.tmuxSession,
             ...(rec.rex ? { rex: rec.rex } : {}),
+            ...(rec.worktreePath ? { worktreePath: rec.worktreePath, worktreeBranch: rec.worktreeBranch ?? null } : {}),
           });
         }
         case "host.kill":

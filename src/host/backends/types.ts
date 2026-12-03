@@ -26,6 +26,8 @@ export interface SpawnRecord {
   rex?: RexSpawnLocation | null;
   createdAt: number;
   name?: string;
+  worktreePath?: string | null;
+  worktreeBranch?: string | null;
 }
 
 export interface Backend {

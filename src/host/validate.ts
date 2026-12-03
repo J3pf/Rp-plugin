@@ -308,3 +308,29 @@ export function validatePaneId(id: unknown): string {
   }
   return id;
 }
+
+const SAFE_GIT_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/;
+
+/** Validates a git branch name or baseRef strictly against option/path/ref injection. */
+export function validateGitRefName(ref: unknown, label = "branch"): string {
+  if (typeof ref !== "string") {
+    throw new HostError("bad_request", `invalid git ${label}`);
+  }
+  const trimmed = ref.trim();
+  if (
+    !SAFE_GIT_REF_RE.test(trimmed) ||
+    trimmed.startsWith("-") ||
+    trimmed.startsWith(".") ||
+    trimmed.endsWith("/") ||
+    trimmed.endsWith(".") ||
+    trimmed.endsWith(".lock") ||
+    trimmed.includes("..") ||
+    trimmed.includes("//") ||
+    trimmed.includes("/.") ||
+    trimmed.includes(".lock/") ||
+    trimmed.includes("@{")
+  ) {
+    throw new HostError("bad_request", `invalid git ${label}`);
+  }
+  return trimmed;
+}

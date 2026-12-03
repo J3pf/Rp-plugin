@@ -149,6 +149,12 @@ describe("RexAdapter pure helpers", () => {
     expect(mapRexKey("Escape")).toBe("escape");
     expect(mapRexKey("esc")).toBe("escape");
     expect(mapRexKey("C-c")).toBe("ctrl+c");
+    expect(mapRexKey("C-d")).toBe("ctrl+d");
+    expect(mapRexKey("ctrl+d")).toBe("ctrl+d");
+    expect(mapRexKey("C-z")).toBe("ctrl+z");
+    expect(mapRexKey("ctrl+z")).toBe("ctrl+z");
+    expect(mapRexKey("BSpace")).toBe("backspace");
+    expect(mapRexKey("backspace")).toBe("backspace");
     expect(mapRexKey("Tab")).toBe("tab");
     expect(mapRexKey("down")).toBe("down");
     expect(mapRexKey("space")).toBe("space");
