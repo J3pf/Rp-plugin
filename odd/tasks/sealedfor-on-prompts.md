@@ -119,3 +119,26 @@ L1 (owner intent, verbatim): "The relay now routes sealed content per device via
 L2 (ordering): "`sealedFor` is a separate, small, additive change on YOUR side. Put it in the same release but its own commit, and add a test that a sealed prompt carries `sealedFor` equal to the sealed target's deviceId — since the whole point is that omitting it degrades silently, a test is the only thing that will notice."
 
 L3 (release-note wording): the plugin's notes say the plugin declares `sealedFor`; the relay's notes say the machine must. No version references between the two releases, since neither is published yet.
+
+## The sealing decision, one property (header of that function's story)
+
+> seal only to a pinned, single, `enc1` peer; if sealing was selected and cannot happen, nothing is sent at all.
+
+R1-001, R1-002 and R1-003 are one property, not three findings. Implemented by `09dbb6b` on top of
+`6bce201`.
+
+### The v1 boundary (must be pinned by a test, not assumed)
+
+A paired **v1** phone has no `pubkey` and can therefore never be pinned. So "refuse whenever `issues` is
+non-empty" would refuse to send *anything* to a legacy device - a fix that closes a downgrade by
+breaking every older installation. Exact contract:
+
+- with **only** a keyless v1 peer present, the prompt is sent **in clear**, **no pin issue is raised**,
+  and the test says explicitly that this is the **documented degradation, not a downgrade**;
+- a pin issue must never be able to reach a device that could not have been pinned in the first place.
+
+### Implicit invariant made explicit
+
+Our current safety rests on this: **`issues` fills only for devices the relay advertises WITH keys**,
+so a keyless v1 peer produces no issue. That was an invariant nobody enforced; it must be asserted by
+a test, because an implicit invariant is a comment.
