@@ -9,6 +9,7 @@ import { exportHostFile } from "./file-export.js";
 import { listHostFiles, readHostFile } from "./files.js";
 import { gitDiff, gitDiscard } from "./git.js";
 import { sendHostTerminalInput, snapshotHostTerminal } from "./terminal.js";
+import { handleTunnelHttpRequest } from "./tunnel.js";
 const MAX_CONCURRENT_RPCS = 4;
 const MAX_QUEUED_RPCS = 32;
 const STABILITY_WINDOW_MS = 5_000;
@@ -382,6 +383,19 @@ export class HostConnection {
                         resolvePane: this.o.resolveTerminalPane,
                     });
                     return reply("host.term.input.result", res);
+                }
+                case "host.tunnel.http.req": {
+                    const res = await handleTunnelHttpRequest({
+                        port: Number(d.port),
+                        method: String(d.method ?? "GET"),
+                        path: String(d.path ?? "/"),
+                        headers: d.headers && typeof d.headers === "object" ? d.headers : {},
+                        bodyBase64: typeof d.bodyBase64 === "string" ? d.bodyBase64 : undefined,
+                    }, {
+                        redactContent: !!this.o.redactContent,
+                        allowedPorts: () => this.o.getActiveDevPorts?.() ?? new Set(),
+                    });
+                    return reply("host.tunnel.http.res", res);
                 }
                 case "host.herdr_layout":
                     return reply("host.herdr_layout.result", await this.o.manager.herdrLayout());

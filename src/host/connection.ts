@@ -11,6 +11,7 @@ import { exportHostFile, type ExportHostFileOptions, type HostFileExportResult }
 import { listHostFiles, readHostFile } from "./files.ts";
 import { gitDiff, gitDiscard } from "./git.ts";
 import { sendHostTerminalInput, snapshotHostTerminal, type TerminalPaneResolver } from "./terminal.ts";
+import { handleTunnelHttpRequest } from "./tunnel.ts";
 
 const MAX_CONCURRENT_RPCS = 4;
 const MAX_QUEUED_RPCS = 32;
@@ -55,6 +56,7 @@ export interface HostConnectionOptions {
   maxQueuedRpcs?: number;
   fileExporter?: (opts: ExportHostFileOptions) => Promise<HostFileExportResult>;
   resolveTerminalPane?: TerminalPaneResolver;
+  getActiveDevPorts?: () => Set<number>;
 }
 
 export class HostConnection {
@@ -409,6 +411,22 @@ export class HostConnection {
             },
           );
           return reply("host.term.input.result", res);
+        }
+        case "host.tunnel.http.req": {
+          const res = await handleTunnelHttpRequest(
+            {
+              port: Number(d.port),
+              method: String(d.method ?? "GET"),
+              path: String(d.path ?? "/"),
+              headers: d.headers && typeof d.headers === "object" ? (d.headers as Record<string, string>) : {},
+              bodyBase64: typeof d.bodyBase64 === "string" ? d.bodyBase64 : undefined,
+            },
+            {
+              redactContent: !!this.o.redactContent,
+              allowedPorts: () => this.o.getActiveDevPorts?.() ?? new Set<number>(),
+            },
+          );
+          return reply("host.tunnel.http.res", res);
         }
         case "host.herdr_layout":
           return reply("host.herdr_layout.result", await this.o.manager.herdrLayout());
