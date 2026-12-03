@@ -778,3 +778,23 @@ export async function createGitWorktree(
   }
   return { worktreePath: realTarget, branch };
 }
+
+/**
+ * Best-effort cleanup of a newly created git worktree and its branch (e.g. when backend spawn fails).
+ * Uses `execGit` (no shell) strictly within configured host roots.
+ */
+export async function removeGitWorktree(
+  cfg: HostConfig,
+  repoCwd: string,
+  worktreePath: string,
+  branch: string,
+): Promise<void> {
+  const safeBranch = validateGitRefName(branch, "branch");
+  const canonicalRoots = canonicalRootsFor(cfg);
+  const ceilingDirs = ceilingDirsFor(cfg, canonicalRoots);
+  if (!canonicalRoots.some((r) => isInside(r, worktreePath))) return;
+  const repo = await resolveGitRepoRoot(repoCwd, canonicalRoots, ceilingDirs, 5000);
+  if (!repo.ok) return;
+  await execGit(repo.repoRoot, ["worktree", "remove", "--force", worktreePath], 10_000, ceilingDirs);
+  await execGit(repo.repoRoot, ["branch", "-D", safeBranch], 5_000, ceilingDirs);
+}

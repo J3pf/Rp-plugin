@@ -91,4 +91,71 @@ describe("git worktree spawn", () => {
     expect(spawnedCwd).toBe(rec.worktreePath);
     expect(fs.existsSync(path.join(rec.worktreePath!, "README.md"))).toBe(true);
   });
+
+  it("validates sessionId before creating a worktree and rolls back worktree/branch on backend spawn failure", async () => {
+    const root = makeTmp("rp-wt-rollback-");
+    const repoDir = path.join(root, "my-app");
+    initGitRepo(repoDir);
+    const cfg = normalizeHostConfig({ roots: [root], backend: "tmux" });
+
+    // 1. Invalid sessionId must reject BEFORE any git worktree or branch is created
+    const mgrInvalid = new HostManager(cfg, {
+      storeFile: path.join(root, "spawns-1.json"),
+      run: async (cmd, args) => {
+        if (cmd === "tmux" && args[0] === "-V") return { code: 0, stdout: "tmux 3.4\n", stderr: "" };
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await expect(
+      mgrInvalid.spawn({
+        cwd: repoDir,
+        backend: "tmux",
+        sessionId: "../invalid/session!",
+        worktree: { branch: "feat/never-created" },
+      }),
+    ).rejects.toThrow(HostError);
+
+    const branchesAfterInvalid = execFileSync("git", ["branch", "--list", "feat/never-created"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    }).trim();
+    expect(branchesAfterInvalid).toBe("");
+    expect(fs.existsSync(path.join(root, ".rp-worktrees"))).toBe(false);
+
+    // 2. Backend spawn failure must remove the created worktree and delete the created branch before rethrowing
+    let attemptedCwd = "";
+    const mgrFail = new HostManager(cfg, {
+      storeFile: path.join(root, "spawns-2.json"),
+      run: async (cmd, args) => {
+        if (cmd === "tmux" && args[0] === "-V") return { code: 0, stdout: "tmux 3.4\n", stderr: "" };
+        if (cmd === "tmux" && args[0] === "new-session") {
+          const cIdx = args.indexOf("-c");
+          if (cIdx >= 0) attemptedCwd = args[cIdx + 1] ?? "";
+          return { code: 1, stdout: "", stderr: "tmux failed to start" };
+        }
+        return { code: 1, stdout: "", stderr: "unavailable" };
+      },
+    });
+
+    await expect(
+      mgrFail.spawn({
+        cwd: repoDir,
+        backend: "tmux",
+        worktree: { branch: "feat/rolled-back" },
+      }),
+    ).rejects.toThrow(/tmux/i);
+
+    expect(attemptedCwd).toBeTruthy();
+    expect(fs.existsSync(attemptedCwd)).toBe(false);
+    const branchesAfterFail = execFileSync("git", ["branch", "--list", "feat/rolled-back"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    }).trim();
+    expect(branchesAfterFail).toBe("");
+    const worktreesList = execFileSync("git", ["worktree", "list", "--porcelain"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    });
+    expect(worktreesList).not.toContain("feat/rolled-back");
+  });
 });

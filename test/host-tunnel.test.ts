@@ -13,16 +13,32 @@ beforeAll(async () => {
       res.end("x".repeat(700 * 1024));
       return;
     }
+    if (req.url === "/stream") {
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      res.write(": start\n\n");
+      const iv = setInterval(() => {
+        if (!res.destroyed && !res.writableEnded) {
+          res.write("data: tick\n\n");
+        }
+      }, 150);
+      res.on("close", () => clearInterval(iv));
+      return;
+    }
     const chunks: Buffer[] = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
-      res.writeHead(200, { "content-type": "application/json", "x-test": "ok" });
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "x-test": "ok",
+        "set-cookie": ["a=1; Path=/", "b=2; Path=/"],
+      });
       res.end(
         JSON.stringify({
           method: req.method,
           url: req.url,
           host: req.headers.host,
           auth: req.headers.authorization ?? null,
+          cookie: req.headers.cookie ?? null,
           body: Buffer.concat(chunks).toString("utf8"),
         }),
       );
@@ -43,7 +59,7 @@ describe("host localhost preview tunnel", () => {
         port,
         method: "POST",
         path: "/api/hello?q=1",
-        headers: { "content-type": "text/plain", authorization: "Bearer leak" },
+        headers: { "content-type": "text/plain", authorization: "Bearer leak", cookie: "session=secret" },
         bodyBase64: Buffer.from("ping", "utf8").toString("base64"),
       },
       { redactContent: false, allowedPorts: () => new Set([port]) },
@@ -51,12 +67,14 @@ describe("host localhost preview tunnel", () => {
 
     expect(res.status).toBe(200);
     expect(res.headers["x-test"]).toBe("ok");
+    expect(res.headers["set-cookie"]).toBeUndefined();
     const parsed = JSON.parse(Buffer.from(res.bodyBase64!, "base64").toString("utf8"));
     expect(parsed).toEqual({
       method: "POST",
       url: "/api/hello?q=1",
       host: `localhost:${port}`,
       auth: null,
+      cookie: null,
       body: "ping",
     });
   });
@@ -88,5 +106,17 @@ describe("host localhost preview tunnel", () => {
       { redactContent: false, allowedPorts: () => new Set([port]) },
     );
     expect(oversized.status).toBe(413);
+  });
+
+  it("enforces an overall wall-clock deadline on streaming/SSE responses with HTTP 504", async () => {
+    const started = Date.now();
+    const res = await handleTunnelHttpRequest(
+      { port, method: "GET", path: "/stream", headers: {} },
+      { redactContent: false, allowedPorts: () => new Set([port]), timeoutMs: 1_000 },
+    );
+    const elapsed = Date.now() - started;
+    expect(res.status).toBe(504);
+    expect(res.error).toMatch(/timed out/i);
+    expect(elapsed).toBeLessThan(3_000);
   });
 });

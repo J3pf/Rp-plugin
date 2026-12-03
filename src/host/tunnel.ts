@@ -18,6 +18,7 @@ const STRIP_REQ_HEADERS = new Set([
   "transfer-encoding",
   "upgrade",
   "authorization",
+  "cookie",
   "content-length",
 ]);
 
@@ -31,6 +32,7 @@ const STRIP_RES_HEADERS = new Set([
   "transfer-encoding",
   "upgrade",
   "content-length",
+  "set-cookie",
 ]);
 
 export interface HostTunnelHttpReq {
@@ -103,14 +105,24 @@ function sendLoopbackHttp(
 ): Promise<HostTunnelHttpRes> {
   return new Promise((resolve, reject) => {
     let settled = false;
+    let activeRes: http.IncomingMessage | null = null;
+    let deadlineTimer: NodeJS.Timeout | undefined;
+    const clearDeadline = () => {
+      if (deadlineTimer) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = undefined;
+      }
+    };
     const finish = (res: HostTunnelHttpRes) => {
       if (settled) return;
       settled = true;
+      clearDeadline();
       resolve(res);
     };
     const fail = (err: NodeJS.ErrnoException) => {
       if (settled) return;
       settled = true;
+      clearDeadline();
       reject(err);
     };
 
@@ -125,12 +137,13 @@ function sendLoopbackHttp(
         timeout: timeoutMs,
       },
       (res) => {
+        activeRes = res;
         const chunks: Buffer[] = [];
         let total = 0;
         let overflowed = false;
 
         res.on("data", (chunk: Buffer) => {
-          if (overflowed) return;
+          if (overflowed || settled) return;
           total += chunk.length;
           if (total > MAX_RES_BODY_BYTES) {
             overflowed = true;
@@ -162,14 +175,23 @@ function sendLoopbackHttp(
       },
     );
 
-    req.on("timeout", () => {
+    const triggerTimeout = () => {
+      if (settled) return;
+      settled = true;
+      clearDeadline();
       req.destroy();
-      finish({
+      activeRes?.destroy();
+      resolve({
         status: 504,
         headers: { "content-type": "text/plain; charset=utf-8" },
         error: "local dev server timed out",
       });
-    });
+    };
+
+    deadlineTimer = setTimeout(triggerTimeout, timeoutMs);
+    deadlineTimer.unref?.();
+
+    req.on("timeout", triggerTimeout);
 
     req.on("error", (err) => fail(err as NodeJS.ErrnoException));
     if (body.length > 0) req.write(body);

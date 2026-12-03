@@ -348,6 +348,9 @@ export function mapRexKey(key: string): string {
   if (lower === "enter" || lower === "return") return "enter";
   if (lower === "esc" || lower === "escape") return "escape";
   if (lower === "c-c" || lower === "ctrl+c") return "ctrl+c";
+  if (lower === "c-d" || lower === "ctrl+d") return "ctrl+d";
+  if (lower === "c-z" || lower === "ctrl+z") return "ctrl+z";
+  if (lower === "bspace" || lower === "backspace") return "backspace";
   if (lower === "tab") return "tab";
   if (lower === "space") return "space";
   if (lower === "down" || lower === "up" || lower === "left" || lower === "right") return lower;

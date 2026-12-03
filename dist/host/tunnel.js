@@ -16,6 +16,7 @@ const STRIP_REQ_HEADERS = new Set([
     "transfer-encoding",
     "upgrade",
     "authorization",
+    "cookie",
     "content-length",
 ]);
 const STRIP_RES_HEADERS = new Set([
@@ -28,6 +29,7 @@ const STRIP_RES_HEADERS = new Set([
     "transfer-encoding",
     "upgrade",
     "content-length",
+    "set-cookie",
 ]);
 function validatePath(raw) {
     const p = String(raw ?? "");
@@ -71,16 +73,26 @@ function sanitizeResHeaders(headers) {
 function sendLoopbackHttp(host, family, port, method, reqPath, headers, body, timeoutMs) {
     return new Promise((resolve, reject) => {
         let settled = false;
+        let activeRes = null;
+        let deadlineTimer;
+        const clearDeadline = () => {
+            if (deadlineTimer) {
+                clearTimeout(deadlineTimer);
+                deadlineTimer = undefined;
+            }
+        };
         const finish = (res) => {
             if (settled)
                 return;
             settled = true;
+            clearDeadline();
             resolve(res);
         };
         const fail = (err) => {
             if (settled)
                 return;
             settled = true;
+            clearDeadline();
             reject(err);
         };
         const req = http.request({
@@ -92,11 +104,12 @@ function sendLoopbackHttp(host, family, port, method, reqPath, headers, body, ti
             headers,
             timeout: timeoutMs,
         }, (res) => {
+            activeRes = res;
             const chunks = [];
             let total = 0;
             let overflowed = false;
             res.on("data", (chunk) => {
-                if (overflowed)
+                if (overflowed || settled)
                     return;
                 total += chunk.length;
                 if (total > MAX_RES_BODY_BYTES) {
@@ -127,14 +140,22 @@ function sendLoopbackHttp(host, family, port, method, reqPath, headers, body, ti
                     fail(err);
             });
         });
-        req.on("timeout", () => {
+        const triggerTimeout = () => {
+            if (settled)
+                return;
+            settled = true;
+            clearDeadline();
             req.destroy();
-            finish({
+            activeRes?.destroy();
+            resolve({
                 status: 504,
                 headers: { "content-type": "text/plain; charset=utf-8" },
                 error: "local dev server timed out",
             });
-        });
+        };
+        deadlineTimer = setTimeout(triggerTimeout, timeoutMs);
+        deadlineTimer.unref?.();
+        req.on("timeout", triggerTimeout);
         req.on("error", (err) => fail(err));
         if (body.length > 0)
             req.write(body);
