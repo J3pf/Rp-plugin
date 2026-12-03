@@ -86,3 +86,28 @@ primitive in the seal-failure tests.
 **S33 (R3-003).** A SECOND send after the first failure MUST also carry no plaintext. Test: one
 refused send, then a second send, asserting absence of plaintext on the wire for both — the proof that
 the latch is a latch and not a one-shot.
+
+## Release-note requirements (owner decisions, local until the release commit)
+
+**Windows statements — both must appear in the 0.7.0 notes, in plain words.**
+- The Windows unit job is broadly red across **13 files** (`agy-ask-question`, `bridge-hardening`,
+  `contract`, `direct`, `e2e-identity`, `herdr-bridge`, `host-cli`, `host-hardening`, `host`,
+  `media-upload`, `perf-bridge`, `perf-wire-runtime`, `serve-cli`), identical in run `47046230157`
+  before this work and `47060944561` after it. It is **not** a regression from 0.7.0 and it does
+  **not** gate this release. Never characterise it as "one known flaky file".
+- **TOFU is verified on Linux and macOS only, not on Windows**: `e2e-identity` is in that failing
+  set, and that is where the pin store lives. Partial platform coverage of a security feature is
+  stated where the reader meets the pin behaviour, not in a follow-up list.
+- Follow-up with its own task: whether this is Windows-specific path/environment handling or a
+  runner that cannot execute the suite at all. The red job is not a reason to skip that work.
+
+**Waiter comment for the test** (`test/e2e-wire.test.ts`, in the `sealedFor` commit):
+
+> Poll on a condition with `setTimeout(tick, 5)`, never `setImmediate`. `setImmediate` reads as
+> "faster wait" and is the opposite: it re-enters the check phase continuously and starves the poll
+> phase, so the socket cannot deliver the very event the waiter is waiting for. This was misdiagnosed
+> once as a production defect in the re-arm; the re-arm was correct and the poller was blocking its
+> own I/O.
+
+**S32 boundary, named not omitted:** new coverage waits on conditions; the pre-existing 50/200 ms
+sleeps stay, because they pass consistently and rewriting them widens a security diff past its value.

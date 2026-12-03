@@ -168,6 +168,10 @@ describe("sealed content on the wire", () => {
       const tick = (): void => {
         if (predicate()) return resolve();
         if (Date.now() - started > ms) return reject(new Error("waitFor timed out"));
+        // Poll on a condition with setTimeout(tick, 5), never setImmediate. setImmediate reads as
+        // "faster wait" and is the opposite: it re-enters the check phase continuously and starves the
+        // poll phase, so the socket cannot deliver the very event the waiter waits for. This was once
+        // misdiagnosed as a production defect in the re-arm; the re-arm was correct and the poller blocked it.
         setTimeout(tick, 5);
       };
       tick();

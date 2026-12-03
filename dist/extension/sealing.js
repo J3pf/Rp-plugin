@@ -97,6 +97,10 @@ export function createSealer(o) {
         out.push = pushBodies(d, promptId);
         if (!target)
             return out;
+        // The content key is derived per (machine, device), so the relay can only route the sealed
+        // websocket payload when it knows the intended device. Omitting this is silent: push keeps
+        // working while the app channel quietly degrades to the redacted shape (sealedFor S2).
+        out.sealedFor = target.deviceId;
         out.title = sealString(d.title, target, "prompt.open", promptId);
         if (d.message !== undefined && d.message !== null)
             out.message = sealString(d.message, target, "prompt.open", promptId);
