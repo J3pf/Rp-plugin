@@ -117,11 +117,17 @@ describe("R4-002: a keyless welcome must not restore clear sending", () => {
     expect(sealer.issues().join(" ")).toContain("device key changed");
 
     // Hostile move: a welcome that advertises no keyed device, after a pin mismatch.
-    relay.deliver(envelope("agent.welcome", { serverTime: Date.now(), lastSeq: null, pendingAnswers: [], devices: [] }));
-    // Wait for a POSITIVE signal that the welcome was processed: the keyed peer is gone, so the sealer's
-    // reported issues are empty again. `!sealer.target()` would be satisfied vacuously, since the mismatch
-    // already made the target null.
-    await waitFor(() => sealer.issues().length === 0);
+    // Deliver until the sealer actually reports the new directory. A single shot is a race on CI: the
+    // connection may still be settling, and re-delivering the same welcome is idempotent.
+    const keyless = envelope("agent.welcome", { serverTime: Date.now(), lastSeq: null, pendingAnswers: [], devices: [] });
+    const deadline = Date.now() + 5000;
+    while (sealer.issues().length > 0 && Date.now() < deadline) {
+      relay.deliver(keyless);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    // Positive signal that the dangerous state was reached: the keyed peer is gone and the issue list is
+    // empty again. `!sealer.target()` would be satisfied vacuously, since the mismatch already nulled it.
+    expect(sealer.issues()).toEqual([]);
 
     // The property: the refusal survives a keyless welcome, so nothing leaves in clear.
     conn.send("prompt.open", prompt("P2"));
