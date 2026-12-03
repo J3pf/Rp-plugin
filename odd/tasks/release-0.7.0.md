@@ -62,3 +62,27 @@ pi update --extensions
 ```
 
 Una entrada de ruta local en `settings.json` es, para Pi, **otro paquete**: si queda ahí, la release no llega.
+
+## R3 — the seal-failure latch (T30–T33)
+
+Source: advisory findings R3-001, R3-002, R3-003 from native review of `d550d50`. All three are about
+the latch we ship in 0.7.0.
+
+**S30 (R3-001, the one that decides whether this release is usable).** The seal-failure latch MUST
+re-arm when the device directory changes (a welcome that adds, removes or re-keys a device). A drop
+that never clears means one hostile or malformed relay frame turns the plugin permanently mute for the
+rest of the session. Test: latch a failure, deliver a welcome that changes the device set, then assert
+a subsequent send is attempted again (sealed, or refused for the new pin reason) instead of silently
+dropped.
+
+**S31 (R3-002).** EVERY latched drop MUST surface visibly to the user, not only the first one and not
+only through `onLog`. Test: two sends after one failure; assert two user-visible notifications, and
+that neither is a silent no-op.
+
+**S32 (R3-002).** The wire tests MUST wait on events, not on fixed 50/200 ms sleeps, so they cannot
+pass on a fast machine and prove nothing on CI hardware. No `setTimeout` used as a synchronisation
+primitive in the seal-failure tests.
+
+**S33 (R3-003).** A SECOND send after the first failure MUST also carry no plaintext. Test: one
+refused send, then a second send, asserting absence of plaintext on the wire for both — the proof that
+the latch is a latch and not a one-shot.
