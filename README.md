@@ -136,6 +136,8 @@ Si no tienes dónde montar el relay, `/rp serve` levanta uno embebido detrás de
 /rp serve --funnel        # Tailscale Funnel
 /rp serve --tunnel none   # sin túnel, sólo para probar en local
 /rp serve --data-dir ~/.rp-direct --name "Mi PC"
+/rp serve --relay-path ~/Projects/J3pf/Rp-relay/dist/cli/index.js   # relay desde un clon concreto
+/rp serve help            # uso y opciones, dentro de la terminal
 ```
 
 Qué hace, en orden: crea (o reutiliza) el par de claves P-256 de esta máquina en `<data-dir>/machine.key` con permisos `600`; levanta el túnel y el relay embebido; empareja **esta PC** contra su propio relay por loopback y guarda `machineId`/`machineToken` en `<data-dir>/machine.json` (por eso un reinicio no vuelve a emparejar, y la URL puede cambiar sin perder la PC); pide un código de dispositivo de 10 minutos y pinta el QR v2 en la conversación:

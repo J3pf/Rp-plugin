@@ -311,3 +311,66 @@ describe("serve (modo directo)", () => {
     expect(ui.mocks.notify.mock.calls.some((c: any[]) => String(c[0]).includes("unknown serve.tunnel"))).toBe(true);
   });
 });
+
+describe("serve usage and relay overrides", () => {
+  function wire(startDirect: any) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpserveusage-"));
+    const cfgPath = path.join(dir, "config.json");
+    fs.writeFileSync(cfgPath, JSON.stringify(baseConfig("https://relay.example")));
+    const ui = makeUi();
+    const { pi, commands } = makePi();
+    registerCommands(pi as never, {
+      cfg: baseConfig("https://relay.example") as never,
+      cfgPath,
+      getRuntime: () => undefined,
+      startRuntime: vi.fn(),
+      stopRuntime: vi.fn(async () => {}),
+      startDirect,
+    });
+    return { run: (args: string) => commands.get("rp")!.handler(args, makeCtx({ ui }) as never), ui, dir };
+  }
+
+  const okRun = {
+    publicUrl: "https://direct.example",
+    localUrl: "http://127.0.0.1:4333",
+    port: 4333,
+    tunnel: "none" as const,
+    pubkey: "PUBKEY",
+    keyId: "fingerprint0123456789",
+    machineId: "mach-9",
+    machineToken: "tok-9",
+    machinePaired: true,
+    qr: "QR",
+    uri: "rp://pair?u=x",
+    deviceCode: "DEVI2345",
+    stop: vi.fn(async () => {}),
+  };
+
+  it("prints the serve usage instead of booting when asked for help", async () => {
+    const startDirect = vi.fn();
+    const { run, ui } = wire(startDirect as never);
+
+    await run("serve help");
+
+    expect(startDirect).not.toHaveBeenCalled();
+    const usage = ui.mocks.notify.mock.calls.map((c: any[]) => String(c[0])).join("\n");
+    expect(usage).toContain("--funnel");
+    expect(usage).toContain("--tunnel");
+    expect(usage).toContain("cloudflared");
+    expect(usage).toContain("tailscale");
+    expect(usage).toContain("--relay-path");
+  });
+
+  it("forwards --relay-path and --relay-command to the direct stack", async () => {
+    const startDirect = vi.fn(async () => ({ ...okRun, dataDir: os.tmpdir() }));
+    const { run } = wire(startDirect as never);
+
+    await run("serve --tunnel none --relay-path /opt/rp-relay/dist/cli/index.js --relay-command custom-relay");
+
+    expect(startDirect).toHaveBeenCalledOnce();
+    expect((startDirect.mock.calls[0] as unknown[])[0]).toMatchObject({
+      relayPath: "/opt/rp-relay/dist/cli/index.js",
+      relayCommand: "custom-relay",
+    });
+  });
+});

@@ -129,7 +129,23 @@ async function cmdPair(h, tokens, ctx) {
  * el que el móvil se conecta sin relay propio. El QR lo dibuja el CLI del relay (qrcode-terminal
  * vive allí, no aquí).
  */
+/** `/rp serve help` — the command had no in-terminal surface at all, only README lines. */
+const SERVE_USAGE = [
+    "RP serve — modo directo: relay embebido detrás de un túnel, sin servidor propio.",
+    "  /rp serve                              cloudflared (por defecto)",
+    "  /rp serve --funnel                     Tailscale Funnel",
+    "  /rp serve --tunnel <cloudflared|tailscale|none>",
+    "  /rp serve --data-dir <ruta>            dónde viven las claves y los datos del relay",
+    "  /rp serve --name <nombre> --context <personal|work>",
+    "  /rp serve --relay-path <ruta>          relay desde un clon concreto (dist/cli/index.js)",
+    "  /rp serve --relay-command <cmd>        cómo lanzar el relay (por defecto: rp-relay)",
+    "  --tunnel none deja el relay sólo en loopback: sirve para probar en local, no para el móvil fuera de casa.",
+].join("\n");
 async function cmdServe(pi, h, tokens, ctx) {
+    if (tokens.some((t) => t === "help" || t === "--help" || t === "-h")) {
+        ctx.ui.notify(SERVE_USAGE, "info");
+        return;
+    }
     const { flags } = parseFlags(tokens);
     const flagTunnel = typeof flags.tunnel === "string" ? flags.tunnel : flags.funnel ? "tailscale" : undefined;
     const hostServe = loadHostConfig().cfg.serve;
@@ -138,8 +154,8 @@ async function cmdServe(pi, h, tokens, ctx) {
         settings = resolveServeSettings({
             serve: {
                 tunnel: (flagTunnel ?? hostServe.tunnel),
-                relayCommand: hostServe.relayCommand,
-                relayPath: hostServe.relayPath,
+                relayCommand: typeof flags["relay-command"] === "string" ? flags["relay-command"] : hostServe.relayCommand,
+                relayPath: typeof flags["relay-path"] === "string" ? flags["relay-path"] : hostServe.relayPath,
                 dataDir: typeof flags["data-dir"] === "string" ? flags["data-dir"] : (h.cfg.direct?.dataDir || hostServe.dataDir),
             },
         }, process.env, process.platform);
