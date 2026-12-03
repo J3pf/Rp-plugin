@@ -387,6 +387,7 @@ export class HostConnection {
                     return reply("host.term.input.result", res);
                 }
                 case "host.tunnel.http.req": {
+                    let queuedChunks = [];
                     const res = await handleTunnelHttpRequest({
                         port: Number(d.port),
                         method: String(d.method ?? "GET"),
@@ -396,8 +397,15 @@ export class HostConnection {
                     }, {
                         redactContent: !!this.o.redactContent,
                         allowedPorts: () => this.o.getActiveDevPorts?.() ?? new Set(),
+                        onChunks: (chunks) => {
+                            queuedChunks = chunks;
+                        },
                     });
-                    return reply("host.tunnel.http.res", res);
+                    reply("host.tunnel.http.res", res);
+                    for (const chunk of queuedChunks) {
+                        this.sendEnv(envelope("host.tunnel.http.chunk", chunk));
+                    }
+                    return;
                 }
                 case "host.herdr_layout":
                     return reply("host.herdr_layout.result", await this.o.manager.herdrLayout());

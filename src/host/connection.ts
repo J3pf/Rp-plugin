@@ -11,7 +11,7 @@ import { exportHostFile, type ExportHostFileOptions, type HostFileExportResult }
 import { listHostFiles, readHostFile } from "./files.ts";
 import { gitDiff, gitDiscard } from "./git.ts";
 import { sendHostTerminalInput, snapshotHostTerminal, type TerminalAdapterResolver, type TerminalPaneResolver } from "./terminal.ts";
-import { handleTunnelHttpRequest } from "./tunnel.ts";
+import { handleTunnelHttpRequest, type HostTunnelHttpChunk } from "./tunnel.ts";
 
 const MAX_CONCURRENT_RPCS = 4;
 const MAX_QUEUED_RPCS = 32;
@@ -416,6 +416,7 @@ export class HostConnection {
           return reply("host.term.input.result", res);
         }
         case "host.tunnel.http.req": {
+          let queuedChunks: HostTunnelHttpChunk[] = [];
           const res = await handleTunnelHttpRequest(
             {
               port: Number(d.port),
@@ -427,9 +428,16 @@ export class HostConnection {
             {
               redactContent: !!this.o.redactContent,
               allowedPorts: () => this.o.getActiveDevPorts?.() ?? new Set<number>(),
+              onChunks: (chunks) => {
+                queuedChunks = chunks;
+              },
             },
           );
-          return reply("host.tunnel.http.res", res);
+          reply("host.tunnel.http.res", res);
+          for (const chunk of queuedChunks) {
+            this.sendEnv(envelope("host.tunnel.http.chunk", chunk));
+          }
+          return;
         }
         case "host.herdr_layout":
           return reply("host.herdr_layout.result", await this.o.manager.herdrLayout());

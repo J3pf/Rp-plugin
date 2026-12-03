@@ -13,6 +13,11 @@ beforeAll(async () => {
       res.end("x".repeat(700 * 1024));
       return;
     }
+    if (req.url === "/huge") {
+      res.writeHead(200, { "content-type": "application/octet-stream" });
+      res.end(Buffer.alloc(11 * 1024 * 1024, 0x42));
+      return;
+    }
     if (req.url === "/stream") {
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
       res.write(": start\n\n");
@@ -118,5 +123,41 @@ describe("host localhost preview tunnel", () => {
     expect(res.status).toBe(504);
     expect(res.error).toMatch(/timed out/i);
     expect(elapsed).toBeLessThan(3_000);
+  });
+
+  it("splits >512 KiB responses into 512 KiB chunks up to 10 MiB and rejects >10 MiB with HTTP 413", async () => {
+    let emitted: Array<{ streamId: string; seq: number; dataBase64: string; done: boolean }> = [];
+    const res = await handleTunnelHttpRequest(
+      { port, method: "GET", path: "/oversized", headers: {} },
+      {
+        redactContent: false,
+        allowedPorts: () => new Set([port]),
+        onChunks: (chunks) => {
+          emitted = chunks;
+        },
+      },
+    );
+    expect(res.status).toBe(200);
+    expect(res.streamId).toBeTruthy();
+    expect(res.bodyBase64).toBeUndefined();
+    expect(emitted.length).toBe(2);
+    expect(emitted[0]!.done).toBe(false);
+    expect(emitted[1]!.done).toBe(true);
+    const reassembled = Buffer.concat(emitted.map((c) => Buffer.from(c.dataBase64, "base64")));
+    expect(reassembled.length).toBe(700 * 1024);
+
+    let hugeEmitted = 0;
+    const hugeRes = await handleTunnelHttpRequest(
+      { port, method: "GET", path: "/huge", headers: {} },
+      {
+        redactContent: false,
+        allowedPorts: () => new Set([port]),
+        onChunks: (chunks) => {
+          hugeEmitted = chunks.length;
+        },
+      },
+    );
+    expect(hugeRes.status).toBe(413);
+    expect(hugeEmitted).toBe(0);
   });
 });
