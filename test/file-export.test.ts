@@ -274,4 +274,35 @@ describe("exportHostFile & HostConnection host.file_export", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("accepts an absolute path reached through a symlinked ancestor of the cwd", () => {
+    // The phone echoes back absolute paths. When the cwd or a root is reached through a symlink
+    // (/var -> /private/var on macOS, /home -> /mnt/home elsewhere), the lexical form and the
+    // realpath differ; the file is still inside the workspace and must be exported.
+    const real = makeTmp("rp-export-real-");
+    const repo = path.join(real, "repo");
+    fs.mkdirSync(path.join(repo, "dist"), { recursive: true });
+    const file = path.join(repo, "dist", "report.pdf");
+    fs.writeFileSync(file, "PDF-DATA");
+    const aliasParent = makeTmp("rp-export-alias-");
+    const alias = path.join(aliasParent, "link");
+    fs.symlinkSync(real, alias);
+    const cfg = normalizeHostConfig({ roots: [real] });
+    const aliasRepo = path.join(alias, "repo");
+    const aliasFile = path.join(aliasRepo, "dist", "report.pdf");
+
+    // cwd through the symlink, absolute path through the same symlink
+    expect(resolveFileWithinRoots(cfg, aliasRepo, aliasFile).realPath).toBe(fs.realpathSync(file));
+    // cwd through the symlink, absolute path in canonical form
+    expect(resolveFileWithinRoots(cfg, aliasRepo, file).realPath).toBe(fs.realpathSync(file));
+    // cwd canonical, absolute path through the symlink
+    expect(resolveFileWithinRoots(cfg, repo, aliasFile).realPath).toBe(fs.realpathSync(file));
+
+    // The escape hatch must stay closed: a path through the alias that lands outside the cwd
+    const outside = makeTmp("rp-export-outside2-");
+    fs.writeFileSync(path.join(outside, "passwd"), "root:x:0:0");
+    const outsideAlias = path.join(aliasParent, "escape");
+    fs.symlinkSync(outside, outsideAlias);
+    expect(() => resolveFileWithinRoots(cfg, aliasRepo, path.join(outsideAlias, "passwd"))).toThrow(HostError);
+  });
 });

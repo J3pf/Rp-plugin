@@ -41,16 +41,20 @@ export function resolveWithinRoots(cfg: HostConfig, requested: string, platform:
   }
 
   const resolvedRequested = resolvePath(requested);
-  if (!lexicalRoots.some((r) => isInside(r, resolvedRequested, platform))) {
-    throw new HostError("bad_request", "path is outside the allowed roots");
-  }
+  const lexicallyInside = lexicalRoots.some((r) => isInside(r, resolvedRequested, platform));
 
   let real: string;
   try {
     real = fs.realpathSync(resolvedRequested);
   } catch {
+    // Existence must not leak from outside the workspace: only a lexically-inside path earns the
+    // distinct not_found answer.
+    if (!lexicallyInside) throw new HostError("bad_request", "path is outside the allowed roots");
     throw new HostError("not_found", "directory does not exist");
   }
+  // Decide on the realpath, not only on the lexical form: a cwd or root reached through a symlinked
+  // ancestor (/var -> /private/var on macOS, /home -> /mnt/home elsewhere) is still inside the roots,
+  // and a path whose realpath escapes them is still an escape.
   if (!canonicalRoots.some((r) => isInside(r, real, platform))) {
     throw new HostError("bad_request", "path is outside the allowed roots");
   }
@@ -230,10 +234,23 @@ export function resolveFileWithinRoots(
   const realCwd = resolveWithinRoots(cfg, cwd, platform);
   const p = platform === "win32" ? path.win32 : path.posix;
   const resolvePath = platform === process.platform ? path.resolve : p.resolve;
+  const lexicalCwd = resolvePath(cwd);
 
-  const candidate = p.isAbsolute(requestedPath) ? resolvePath(requestedPath) : resolvePath(realCwd, requestedPath);
-  if (!isInside(realCwd, candidate, platform)) {
-    throw new HostError("bad_request", "file path is outside the agent workspace");
+  let candidate = p.isAbsolute(requestedPath) ? resolvePath(requestedPath) : resolvePath(realCwd, requestedPath);
+  if (!isInside(realCwd, candidate, platform) && !isInside(lexicalCwd, candidate, platform)) {
+    // The absolute path may be expressed through a symlinked ancestor of the cwd. Decide on its
+    // realpath: the containment checks below re-verify it against the canonical cwd, the canonical
+    // roots, and re-run the secret denylist on the resolved file.
+    let earlyReal: string;
+    try {
+      earlyReal = fs.realpathSync(candidate);
+    } catch {
+      throw new HostError("bad_request", "file path is outside the agent workspace");
+    }
+    if (!isInside(realCwd, earlyReal, platform)) {
+      throw new HostError("bad_request", "file path is outside the agent workspace");
+    }
+    candidate = earlyReal;
   }
   if (isBlockedSecretPath(candidate, platform)) {
     throw new HostError("bad_request", "exporting secret or credential files is forbidden");
