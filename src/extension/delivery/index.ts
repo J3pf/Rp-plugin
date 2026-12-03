@@ -4,7 +4,7 @@ import type { DeliveryError, DeliveryMethod, Disposition, UserMessageBody } from
 import { LruSet } from "../../shared/util.ts";
 import type { RpConfig } from "../config.ts";
 import type { HerdrLocation } from "../environment.ts";
-import { resolveAttachments, type FetchBlob } from "../attachments.ts";
+import { resolveAttachments, type FetchBlob, type InboxBlobMeta } from "../attachments.ts";
 import { deliverApi } from "./api.ts";
 import { deliverHerdr } from "./herdr.ts";
 import { deliverInteractive, type InteractiveDeps } from "./interactive.ts";
@@ -33,6 +33,7 @@ export interface DelivererDeps {
   notify: (msg: string, level: "info" | "warning") => void;
   askSelect?: (title: string, options: string[]) => Promise<string | undefined>;
   onThinkingSelected?: (level: ValidThinkingLevel) => void;
+  onInlineAttachments?: (meta: InboxBlobMeta[]) => void;
 }
 
 /** Order of methods to try for a message. */
@@ -112,6 +113,7 @@ function createAttachmentCache(msg: UserMessageBody, deps: DelivererDeps): Attac
             inlineImages: true,
             writtenFiles,
           });
+          if (r.inlineMeta?.length) deps.onInlineAttachments?.(r.inlineMeta);
           resolvedApi = {
             text: appendAttachmentLines(msg.text, r.lines),
             images: r.images,

@@ -3,7 +3,8 @@ import os from "node:os";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CLOSE, newId, type AgentEventPayload, type AgentHelloBody, type AgentStatus, type Envelope, type GentleMode, type TodoTask, type WelcomeBody } from "../shared/protocol.ts";
 import { parseTodoTasks, redactTodoTasks, replayTodoBranch } from "./todos.ts";
-import { LruSet, errMsg, preview, safeUser } from "../shared/util.ts";
+import { LruSet, errMsg, preview, safeUser, sha256 } from "../shared/util.ts";
+import { AgentMediaUploader, MAX_RAW_IMAGE_BYTES, type ImageRef } from "../shared/media-upload.ts";
 import { readGitHeadAndDirty } from "../host/git.ts";
 import type { RpConfig } from "./config.ts";
 import { resolveInboxDir } from "./config.ts";
@@ -101,6 +102,8 @@ export class Runtime {
   private cachedToolMap: Map<string, any> | null = null;
   private cachedHasGentleAskTools = false;
   private cachedGentleVersion: string | null | undefined = undefined;
+  private readonly mediaUploader: AgentMediaUploader | null = null;
+  private mediaRefreshTimer: NodeJS.Timeout | null = null;
   /** Static facts copied from ctx: reading a stale ctx (after reload/dispose) throws in Pi. */
   private info: { mode: string; cwd: string; hasUI: boolean; sessionFile: string | null; sessionName: string | null };
 
@@ -160,9 +163,22 @@ export class Runtime {
       isRedacted: () => this.cfg.redactContent,
     });
 
+    if (cfg.relayUrl && cfg.machineToken) {
+      this.mediaUploader = new AgentMediaUploader({
+        relayUrl: cfg.relayUrl,
+        token: cfg.machineToken,
+        agentId: this.agentId,
+        redact: () => this.cfg.redactContent,
+        allowedRoots: () => [this.info.cwd, resolveInboxDir(this.cfg)],
+        onError: (m) => this.log(`media upload: ${m}`),
+      });
+    }
+
     this.forwarder = new Forwarder({
       redact: cfg.redactContent,
       send: (e) => this.emitEvent(e),
+      resolveImageBlock: (b) => this.resolvePiImageBlock(b),
+      inboxDir: resolveInboxDir(cfg),
       onAgentStart: () => this.statuses.working(),
       onAgentSettled: (aborted) => {
         this.comm.onAgentSettled(aborted);
@@ -231,6 +247,22 @@ export class Runtime {
           this.forwarder.handle("thinking_level_select", { level, previousLevel });
         }
       },
+      onInlineAttachments: (metas) => {
+        if (!this.mediaUploader) return;
+        for (const m of metas) {
+          if (!m.sha256 || !m.blobId) continue;
+          this.mediaUploader.remember(m.sha256, {
+            type: "image_ref",
+            blobId: m.blobId,
+            mimeType: m.mime,
+            bytes: m.size,
+            filename: m.name,
+            ...(m.width ? { width: m.width } : {}),
+            ...(m.height ? { height: m.height } : {}),
+            sha256: m.sha256,
+          });
+        }
+      },
     });
 
     const connOpts: ConstructorParameters<typeof Connection>[0] = {
@@ -281,6 +313,10 @@ export class Runtime {
       this.broker.shutdown({ keepLocal: keepLocalPrompts });
       this.herdrBlocker.releaseAll();
       this.forwarder.dispose();
+      if (this.mediaRefreshTimer) {
+        clearTimeout(this.mediaRefreshTimer);
+        this.mediaRefreshTimer = null;
+      }
       this.subagents.dispose();
       this.statuses.dispose();
       this.mirror.uninstall();
@@ -452,8 +488,40 @@ export class Runtime {
     for (const p of pendingAnswers(w)) this.broker.handleAnswer(p.promptId, p.answer);
   }
 
+  private resolvePiImageBlock(block: { type: "image"; data?: string; mimeType?: string }): ImageRef | null {
+    if (this.disposed || this.cfg.redactContent || !this.mediaUploader || typeof block.data !== "string" || !block.data) {
+      return null;
+    }
+    const estimated = Math.floor((block.data.length * 3) / 4);
+    if (estimated <= 0 || estimated > MAX_RAW_IMAGE_BYTES) return null;
+    const rawBuf = Buffer.from(block.data, "base64");
+    const hash = sha256(rawBuf);
+    const cached = this.mediaUploader.getCachedBySha256(hash);
+    if (cached) return cached;
+    void this.mediaUploader.uploadBase64(block.data, block.mimeType).then((uploaded) => {
+      if (uploaded && !this.disposed && !this.cfg.redactContent && this.conn.connected) {
+        this.scheduleMediaSnapshotRefresh();
+      }
+    });
+    return null;
+  }
+
+  private scheduleMediaSnapshotRefresh(): void {
+    if (this.mediaRefreshTimer || this.disposed) return;
+    this.mediaRefreshTimer = setTimeout(() => {
+      this.mediaRefreshTimer = null;
+      if (!this.disposed && !this.cfg.redactContent && this.conn.connected) {
+        this.sendSnapshot(false);
+      }
+    }, 400);
+    this.mediaRefreshTimer.unref?.();
+  }
+
   private sendSnapshot(direct: boolean, lastAckSeq?: number | null): void {
-    const { entries, truncated } = buildSnapshotEntries(this.safeBranch(), this.cfg.redactContent);
+    const { entries, truncated } = buildSnapshotEntries(this.safeBranch(), this.cfg.redactContent, undefined, {
+      resolveImageBlock: (b) => this.resolvePiImageBlock(b),
+      inboxDir: resolveInboxDir(this.cfg),
+    });
     if (direct) {
       if (this.conn.needsSnapshot) {
         this.conn.dropQueuedEventsUpTo(this.seq);

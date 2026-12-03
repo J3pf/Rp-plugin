@@ -72,6 +72,8 @@ function createAttachmentCache(msg, deps) {
                         inlineImages: true,
                         writtenFiles,
                     });
+                    if (r.inlineMeta?.length)
+                        deps.onInlineAttachments?.(r.inlineMeta);
                     resolvedApi = {
                         text: appendAttachmentLines(msg.text, r.lines),
                         images: r.images,

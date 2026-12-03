@@ -31,7 +31,7 @@ function normalizeCustomContent(content) {
     return content;
 }
 /** Map one Pi session entry to the wire Entry, or null when it should not be shown. */
-export function toSnapshotEntry(entry, redact) {
+export function toSnapshotEntry(entry, redact, opts) {
     if (!entry || typeof entry !== "object")
         return null;
     const eid = String(entry.id ?? "");
@@ -58,7 +58,7 @@ export function toSnapshotEntry(entry, redact) {
                 return null;
             if (redact)
                 return { eid, kind, at: at(entry), msg: { role } };
-            return { eid, kind, at: at(entry), msg: normalizeMessage(m) };
+            return { eid, kind, at: at(entry), msg: normalizeMessage(m, LIMITS.resultMaxBytes, opts) };
         }
         case "compaction":
             return { eid, kind: "compaction", at: at(entry), msg: redact ? {} : normalizeSummary(entry.summary) };
@@ -77,12 +77,12 @@ export function toSnapshotEntry(entry, redact) {
             return null;
     }
 }
-export function buildSnapshotEntries(branch, redact, maxBytes = MAX_SNAPSHOT_BYTES) {
+export function buildSnapshotEntries(branch, redact, maxBytes = MAX_SNAPSHOT_BYTES, opts) {
     const picked = [];
     let truncated = false;
     let totalBytes = 2; // []
     for (let i = branch.length - 1; i >= 0; i--) {
-        const s = toSnapshotEntry(branch[i], redact);
+        const s = toSnapshotEntry(branch[i], redact, opts);
         if (!s)
             continue;
         if (picked.length >= SNAPSHOT_LIMIT) {

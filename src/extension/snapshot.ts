@@ -1,5 +1,5 @@
 // getBranch() → agent.snapshot (last 200 entries, bounded by byte budget, normalized).
-import { LIMITS, normalizeContentBlock, normalizeMessage, truncateJsonValue } from "./forwarder.ts";
+import { LIMITS, type NormalizeOptions, normalizeContentBlock, normalizeMessage, truncateJsonValue } from "./forwarder.ts";
 import { toEpochMs, truncateBytes } from "../shared/util.ts";
 
 export type EntryKind = "user" | "assistant" | "tool_result" | "bash" | "custom" | "compaction" | "branch_summary" | "model_change";
@@ -40,7 +40,7 @@ function normalizeCustomContent(content: unknown): unknown {
 }
 
 /** Map one Pi session entry to the wire Entry, or null when it should not be shown. */
-export function toSnapshotEntry(entry: any, redact: boolean): SnapshotEntry | null {
+export function toSnapshotEntry(entry: any, redact: boolean, opts?: NormalizeOptions): SnapshotEntry | null {
   if (!entry || typeof entry !== "object") return null;
   const eid = String(entry.id ?? "");
   switch (entry.type) {
@@ -57,7 +57,7 @@ export function toSnapshotEntry(entry: any, redact: boolean): SnapshotEntry | nu
       else if (role === "branchSummary") kind = "branch_summary";
       if (!kind) return null;
       if (redact) return { eid, kind, at: at(entry), msg: { role } };
-      return { eid, kind, at: at(entry), msg: normalizeMessage(m) };
+      return { eid, kind, at: at(entry), msg: normalizeMessage(m, LIMITS.resultMaxBytes, opts) };
     }
     case "compaction":
       return { eid, kind: "compaction", at: at(entry), msg: redact ? {} : normalizeSummary(entry.summary) };
@@ -81,12 +81,13 @@ export function buildSnapshotEntries(
   branch: any[],
   redact: boolean,
   maxBytes = MAX_SNAPSHOT_BYTES,
+  opts?: NormalizeOptions,
 ): { entries: SnapshotEntry[]; truncated: boolean } {
   const picked: SnapshotEntry[] = [];
   let truncated = false;
   let totalBytes = 2; // []
   for (let i = branch.length - 1; i >= 0; i--) {
-    const s = toSnapshotEntry(branch[i], redact);
+    const s = toSnapshotEntry(branch[i], redact, opts);
     if (!s) continue;
     if (picked.length >= SNAPSHOT_LIMIT) {
       truncated = true;

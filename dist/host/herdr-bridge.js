@@ -22,6 +22,7 @@ import { MAX_AGY_QUESTIONNAIRE_BATCH, buildAskQuestionKeystrokePlan, buildAskQue
 import { HerdrAdapter } from "./bridge/multiplexer.js";
 import { extractRecentCommandOutput, herdrPriorityStatusRank, mapHerdrAgentStatus, parseHerdrAgentList, readHerdrPanelSortMode, serializeDevPortsSpec, sortHerdrAgentsForDisplay, } from "./bridge/herdr-discovery.js";
 import { configDir } from "../shared/platform.js";
+import { AgentMediaUploader } from "../shared/media-upload.js";
 import { encodeHerdrTabId, newId, } from "../shared/protocol.js";
 import { LruSet, atomicWriteFileSync, errMsg, safeUser, stripAnsi, truncateBytes } from "../shared/util.js";
 export { extractRecentCommandOutput, gateSocketPath, herdrPriorityStatusRank, installAgyHooks, mapHerdrAgentStatus, parseHerdrAgentList, parseTerminalContextUsage, readExternalAgentContextUsage, readExternalAgentMetadata, readExternalAgentModel, readHerdrPanelSortMode, runAgyHook, sortHerdrAgentsForDisplay, };
@@ -81,6 +82,11 @@ export class BridgedAgentSession {
     deliveringAskQuestionKey = null;
     handledAskQuestionKeys = new LruSet(100);
     askQuestionPollTimer = null;
+    mediaUploader;
+    mediaPendingQueue = [];
+    mediaQueuedKeys = new Set();
+    mediaActiveCount = 0;
+    mediaSnapshotTimer = null;
     constructor(info, d) {
         this.info = info;
         this.d = d;
@@ -91,10 +97,29 @@ export class BridgedAgentSession {
         this.agentId = `${d.machineId}:${this.adapterName}:${this.sessionKey}`;
         this.currentStatus = info.status;
         this.lastEmittedStatus = info.status;
+        this.mediaUploader = new AgentMediaUploader({
+            relayUrl: d.relayUrl,
+            token: d.token,
+            agentId: this.agentId,
+            redact: () => this.d.cfg.redactContent,
+            allowedRoots: () => {
+                const roots = [];
+                if (this.info.cwd)
+                    roots.push(this.info.cwd);
+                const inbox = resolveInboxDir(this.d.cfg);
+                if (inbox)
+                    roots.push(inbox);
+                const brain = this.transcriptReader?.getConversationBrainDir();
+                if (brain)
+                    roots.push(brain);
+                return roots;
+            },
+            onError: (m) => this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] media upload: ${m}`),
+        });
         if (!d.retireOnly && info.agent === "agy" && info.sessionId) {
             try {
                 const canonical = resolveAgyTranscriptPath(info.sessionId);
-                this.transcriptReader = new AgyTranscriptReader(canonical, () => this.d.cfg.redactContent, () => this.activeAgyModelId());
+                this.transcriptReader = this.createAgyTranscriptReader(canonical);
             }
             catch {
                 this.transcriptReader = null;
@@ -138,6 +163,58 @@ export class BridgedAgentSession {
     }
     get conversationId() {
         return this.info.sessionId;
+    }
+    createAgyTranscriptReader(transcriptPath) {
+        return new AgyTranscriptReader(transcriptPath, () => this.d.cfg.redactContent, () => this.activeAgyModelId(), {
+            inboxDir: resolveInboxDir(this.d.cfg),
+            cwd: () => this.info.cwd || null,
+            resolveCachedMedia: (filePath) => this.mediaUploader.getCachedByPath(filePath),
+            onMediaCandidate: (eid, filePath) => this.enqueueMediaUpload(eid, filePath),
+        });
+    }
+    enqueueMediaUpload(eid, filePath) {
+        if (this.disposed || this.d.cfg.redactContent || this.d.retireOnly)
+            return;
+        const key = `${eid}\0${filePath}`;
+        if (this.mediaQueuedKeys.has(key) || this.mediaPendingQueue.length >= 32)
+            return;
+        this.mediaQueuedKeys.add(key);
+        this.mediaPendingQueue.push({ eid, filePath });
+        this.drainMediaQueue();
+    }
+    drainMediaQueue() {
+        while (!this.disposed && this.mediaActiveCount < 2 && this.mediaPendingQueue.length > 0) {
+            const item = this.mediaPendingQueue.shift();
+            const key = `${item.eid}\0${item.filePath}`;
+            this.mediaActiveCount++;
+            void this.mediaUploader
+                .uploadFile(item.filePath)
+                .then((ref) => {
+                if (!ref || this.disposed || this.d.cfg.redactContent || !this.transcriptReader)
+                    return;
+                const ev = this.transcriptReader.attachUploadedMedia(item.eid, item.filePath, ref);
+                if (ev && this.conn.connected && this.initialSnapshotSent) {
+                    this.scheduleMediaSnapshotRefresh();
+                }
+            })
+                .catch(() => { })
+                .finally(() => {
+                this.mediaActiveCount--;
+                this.mediaQueuedKeys.delete(key);
+                this.drainMediaQueue();
+            });
+        }
+    }
+    scheduleMediaSnapshotRefresh() {
+        if (this.mediaSnapshotTimer || this.disposed)
+            return;
+        this.mediaSnapshotTimer = setTimeout(() => {
+            this.mediaSnapshotTimer = null;
+            if (!this.disposed && !this.d.cfg.redactContent && this.conn.connected && this.initialSnapshotSent) {
+                this.sendSnapshot(false);
+            }
+        }, 400);
+        this.mediaSnapshotTimer.unref?.();
     }
     get paneId() {
         return this.info.paneId;
@@ -316,7 +393,7 @@ export class BridgedAgentSession {
             try {
                 const tPath = resolveAgyTranscriptPath(next.sessionId);
                 this.info.sessionId = next.sessionId;
-                this.transcriptReader = new AgyTranscriptReader(tPath, () => this.d.cfg.redactContent, () => this.activeAgyModelId());
+                this.transcriptReader = this.createAgyTranscriptReader(tPath);
                 this.setupFileWatcher();
             }
             catch {
@@ -1230,6 +1307,11 @@ export class BridgedAgentSession {
         if (this.closeTimer)
             clearTimeout(this.closeTimer);
         this.closeTimer = null;
+        if (this.mediaSnapshotTimer)
+            clearTimeout(this.mediaSnapshotTimer);
+        this.mediaSnapshotTimer = null;
+        this.mediaPendingQueue = [];
+        this.mediaQueuedKeys.clear();
         if (this.reconnectDebounce)
             clearTimeout(this.reconnectDebounce);
         this.reconnectDebounce = null;

@@ -1,5 +1,14 @@
 // Pi events → agent.event (coalesced, truncated, redacted). Handlers only enqueue: they never await the network.
+import type { ImageRef } from "../shared/media-upload.ts";
 import { truncateBytes } from "../shared/util.ts";
+import { IMAGE_MIMES, lookupInboxBlobMeta, parseMobileAttachmentPaths } from "./attachments.ts";
+
+export type ImageBlockResolver = (block: { type: "image"; data?: string; mimeType?: string }) => ImageRef | null;
+
+export interface NormalizeOptions {
+  resolveImageBlock?: ImageBlockResolver;
+  inboxDir?: string;
+}
 
 export const FORWARDED_EVENTS = [
   "agent_start",
@@ -76,9 +85,15 @@ export function truncateJsonValue(value: unknown, maxBytes: number): { value: un
 }
 
 /** Replace inline image data with a reference; bound text, thinking, and tool call payloads. */
-export function normalizeContentBlock(block: any, maxTextBytes: number): any {
+export function normalizeContentBlock(
+  block: any,
+  maxTextBytes: number,
+  resolveImageBlock?: ImageBlockResolver,
+): any {
   if (!block || typeof block !== "object") return block;
   if (block.type === "image") {
+    const resolved = resolveImageBlock?.(block);
+    if (resolved) return resolved;
     const bytes = typeof block.data === "string" ? Math.floor((block.data.length * 3) / 4) : 0;
     return { type: "image_ref", mimeType: block.mimeType, bytes };
   }
@@ -124,7 +139,33 @@ export function normalizeContentBlock(block: any, maxTextBytes: number): any {
   return block;
 }
 
-export function normalizeMessage(msg: any, maxTextBytes = LIMITS.resultMaxBytes): any {
+function inboxImageRefsFromText(text: string, inboxDir: string | undefined): ImageRef[] {
+  if (!inboxDir || !text) return [];
+  const paths = parseMobileAttachmentPaths(text);
+  if (paths.length === 0) return [];
+  const refs: ImageRef[] = [];
+  for (const p of paths) {
+    const meta = lookupInboxBlobMeta(p, inboxDir);
+    if (!meta || !IMAGE_MIMES.has(meta.mime)) continue;
+    refs.push({
+      type: "image_ref",
+      blobId: meta.blobId,
+      mimeType: meta.mime,
+      bytes: meta.size,
+      filename: meta.name,
+      ...(meta.width ? { width: meta.width } : {}),
+      ...(meta.height ? { height: meta.height } : {}),
+      ...(meta.sha256 ? { sha256: meta.sha256 } : {}),
+    });
+  }
+  return refs;
+}
+
+export function normalizeMessage(
+  msg: any,
+  maxTextBytes = LIMITS.resultMaxBytes,
+  opts?: NormalizeOptions,
+): any {
   if (!msg || typeof msg !== "object") return msg;
   let out = msg;
   let changed = false;
@@ -136,11 +177,33 @@ export function normalizeMessage(msg: any, maxTextBytes = LIMITS.resultMaxBytes)
     return out;
   };
   if (Array.isArray(msg.content)) {
-    const next = msg.content.map((b: any) => normalizeContentBlock(b, maxTextBytes));
+    const next = msg.content.map((b: any) => normalizeContentBlock(b, maxTextBytes, opts?.resolveImageBlock));
+    if (msg.role === "user" && opts?.inboxDir) {
+      const existingIds = new Set(
+        next
+          .filter((b: any) => b?.type === "image_ref" && typeof b.blobId === "string")
+          .map((b: any) => b.blobId as string),
+      );
+      for (const b of next) {
+        if (b?.type === "text" && typeof b.text === "string") {
+          for (const ref of inboxImageRefsFromText(b.text, opts.inboxDir)) {
+            if (ref.blobId && !existingIds.has(ref.blobId)) {
+              existingIds.add(ref.blobId);
+              next.push(ref);
+            }
+          }
+        }
+      }
+    }
     clone().content = next;
   } else if (typeof msg.content === "string") {
     const { text, truncated } = truncateBytes(msg.content, maxTextBytes);
-    if (truncated) {
+    const inboxRefs = msg.role === "user" ? inboxImageRefsFromText(msg.content, opts?.inboxDir) : [];
+    if (inboxRefs.length > 0) {
+      const c = clone();
+      c.content = [{ type: "text", text }, ...inboxRefs];
+      if (truncated) c.truncated = true;
+    } else if (truncated) {
       const c = clone();
       c.content = text;
       c.truncated = true;
@@ -167,7 +230,11 @@ export function normalizeMessage(msg: any, maxTextBytes = LIMITS.resultMaxBytes)
   return out;
 }
 
-export function normalizeToolResult(result: any, maxBytes: number): { result: any; truncated: boolean } {
+export function normalizeToolResult(
+  result: any,
+  maxBytes: number,
+  resolveImageBlock?: ImageBlockResolver,
+): { result: any; truncated: boolean } {
   if (!result || typeof result !== "object") {
     if (typeof result === "string") {
       const t = truncateBytes(result, maxBytes);
@@ -179,7 +246,7 @@ export function normalizeToolResult(result: any, maxBytes: number): { result: an
   const out = { ...result };
   if (Array.isArray(out.content)) {
     out.content = out.content.map((b: any) => {
-      const n = normalizeContentBlock(b, maxBytes);
+      const n = normalizeContentBlock(b, maxBytes, resolveImageBlock);
       if (n?.truncated) truncated = true;
       return n;
     });
@@ -198,6 +265,10 @@ export function normalizeToolResult(result: any, maxBytes: number): { result: an
 export interface ForwarderDeps {
   send: (e: Record<string, unknown>) => void;
   redact: boolean;
+  /** Optional synchronous resolver for inline image blocks (returns cached image_ref or triggers async upload). */
+  resolveImageBlock?: ImageBlockResolver;
+  /** Optional inbox directory for resolving persistent mobile attachment blobIds. */
+  inboxDir?: string;
   /** Notified for status derivation (not part of the wire). */
   onToolStart?: (toolName: string, args: any, toolCallId?: string, parentToolCallId?: string) => void;
   onToolEnd?: (toolName: string, result: any, isError: boolean, toolCallId?: string, durationMs?: number, parentToolCallId?: string) => void;
@@ -247,14 +318,26 @@ export class Forwarder {
       case "message_start":
         if (this.d.redact) return;
         this.flushDeltas();
-        return this.d.send({ type: "message_start", message: normalizeMessage(ev?.message) });
+        return this.d.send({
+          type: "message_start",
+          message: normalizeMessage(ev?.message, LIMITS.resultMaxBytes, {
+            resolveImageBlock: this.d.resolveImageBlock,
+            inboxDir: this.d.inboxDir,
+          }),
+        });
       case "message_update":
         if (this.d.redact) return;
         return this.onMessageUpdate(ev);
       case "message_end":
         if (this.d.redact) return;
         this.flushDeltas();
-        return this.d.send({ type: "message_end", message: normalizeMessage(ev?.message) });
+        return this.d.send({
+          type: "message_end",
+          message: normalizeMessage(ev?.message, LIMITS.resultMaxBytes, {
+            resolveImageBlock: this.d.resolveImageBlock,
+            inboxDir: this.d.inboxDir,
+          }),
+        });
       case "tool_execution_start": {
         this.d.onToolStart?.(ev?.toolName, ev?.args, ev?.toolCallId, ev?.parentToolCallId);
         const boundedArgs = this.d.redact ? undefined : truncateJsonValue(ev?.args, LIMITS.toolArgsMaxBytes).value;
@@ -332,7 +415,7 @@ export class Forwarder {
   }
 
   private emitUpdate(ev: any): void {
-    const { result, truncated } = normalizeToolResult(ev.partialResult, LIMITS.updateMaxBytes);
+    const { result, truncated } = normalizeToolResult(ev.partialResult, LIMITS.updateMaxBytes, this.d.resolveImageBlock);
     this.lastUpdateAt.set(ev.toolCallId, this.now());
     this.d.send({
       type: "tool_execution_update",
@@ -382,7 +465,7 @@ export class Forwarder {
       ...(ev?.parentToolCallId ? { parentToolCallId: ev.parentToolCallId } : {}),
     };
     if (this.d.redact) return this.d.send(base);
-    const { result, truncated } = normalizeToolResult(ev?.result, LIMITS.resultMaxBytes);
+    const { result, truncated } = normalizeToolResult(ev?.result, LIMITS.resultMaxBytes, this.d.resolveImageBlock);
     this.d.send({ ...base, result, ...(truncated ? { truncated: true } : {}) });
   }
 

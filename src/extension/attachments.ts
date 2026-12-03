@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { httpRequest, toHttpUrl } from "../shared/http.ts";
+import { sniffRasterImage } from "../shared/media-upload.ts";
 import { sanitizeFileName, sha256, timestampName } from "../shared/util.ts";
 
 export interface AttachmentRef {
@@ -12,17 +13,119 @@ export interface AttachmentRef {
   sha256?: string;
 }
 
+export interface InboxBlobMeta {
+  blobId: string;
+  mime: string;
+  name: string;
+  size: number;
+  sha256: string;
+  width?: number;
+  height?: number;
+}
+
 export const IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 export const MAX_INLINE_IMAGE = 10 * 1024 * 1024;
 export const MAX_BLOB = 25 * 1024 * 1024;
 export const MAX_ATTACHMENTS = 10;
 export const MAX_FETCH_CONCURRENCY = 3;
+const INBOX_META_FILE = ".rp-blobs.json";
+const MAX_INBOX_META_ENTRIES = 500;
+const MOBILE_ATT_LINE_RE = /\[Archivo adjunto desde el móvil:\s*(.+?)\s+\(([^,()]+),\s*[^()]+\)\]/g;
 
 export interface ResolvedAttachments {
   images: Array<{ type: "image"; data: string; mimeType: string }>;
+  /** Metadata for inline images already uploaded by the mobile app (for sha256 → blobId dedupe). */
+  inlineMeta?: InboxBlobMeta[];
   /** Lines to append to the message text. */
   lines: string[];
   failures: string[];
+}
+
+export function parseMobileAttachmentPaths(text: string): string[] {
+  if (!text || !text.includes("[Archivo adjunto desde el móvil:")) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  MOBILE_ATT_LINE_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = MOBILE_ATT_LINE_RE.exec(text)) !== null) {
+    const p = (m[1] ?? "").trim();
+    if (!p || seen.has(p)) continue;
+    seen.add(p);
+    out.push(p);
+  }
+  return out;
+}
+
+async function recordInboxBlobMeta(inboxDir: string, targetPath: string, meta: InboxBlobMeta): Promise<void> {
+  const realInbox = fs.realpathSync(inboxDir);
+  const relKey = path.relative(realInbox, fs.realpathSync(targetPath)).split(path.sep).join("/");
+  if (!relKey || relKey.startsWith("..") || path.isAbsolute(relKey)) return;
+  const indexPath = path.join(realInbox, INBOX_META_FILE);
+  let data: Record<string, InboxBlobMeta> = {};
+  try {
+    const raw = await fs.promises.readFile(indexPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      data = parsed as Record<string, InboxBlobMeta>;
+    }
+  } catch {
+    data = {};
+  }
+  delete data[relKey];
+  data[relKey] = meta;
+  const keys = Object.keys(data);
+  if (keys.length > MAX_INBOX_META_ENTRIES) {
+    for (const k of keys.slice(0, keys.length - MAX_INBOX_META_ENTRIES)) {
+      delete data[k];
+    }
+  }
+  const tmp = path.join(realInbox, `${INBOX_META_FILE}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    await fs.promises.writeFile(tmp, JSON.stringify(data), { mode: 0o600 });
+    await fs.promises.rename(tmp, indexPath);
+  } catch {
+    await fs.promises.rm(tmp, { force: true }).catch(() => {});
+  }
+}
+
+export function lookupInboxBlobMeta(filePath: string, inboxDir: string): InboxBlobMeta | null {
+  if (!filePath || !inboxDir || filePath.includes("\0")) return null;
+  let realInbox: string;
+  try {
+    realInbox = fs.realpathSync(inboxDir);
+  } catch {
+    return null;
+  }
+  let realDir: string;
+  try {
+    realDir = fs.realpathSync(path.dirname(filePath));
+  } catch {
+    return null;
+  }
+  const relDir = path.relative(realInbox, realDir);
+  if (relDir.startsWith("..") || path.isAbsolute(relDir)) return null;
+  const relKey = (relDir ? `${relDir.split(path.sep).join("/")}/` : "") + path.basename(filePath);
+  const indexPath = path.join(realInbox, INBOX_META_FILE);
+  try {
+    const raw = fs.readFileSync(indexPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const entry = (parsed as Record<string, unknown>)[relKey];
+    if (!entry || typeof entry !== "object") return null;
+    const rec = entry as Partial<InboxBlobMeta>;
+    if (typeof rec.blobId !== "string" || !rec.blobId || typeof rec.mime !== "string") return null;
+    return {
+      blobId: rec.blobId,
+      mime: rec.mime,
+      name: typeof rec.name === "string" ? rec.name : path.basename(filePath),
+      size: typeof rec.size === "number" ? rec.size : 0,
+      sha256: typeof rec.sha256 === "string" ? rec.sha256 : "",
+      ...(typeof rec.width === "number" && rec.width > 0 ? { width: rec.width } : {}),
+      ...(typeof rec.height === "number" && rec.height > 0 ? { height: rec.height } : {}),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function formatSize(n: number): string {
@@ -94,9 +197,21 @@ export async function resolveAttachments(
       if (buf.length > MAX_BLOB) throw new Error("too large");
       if (typeof ref.size === "number" && ref.size > 0 && buf.length !== ref.size) throw new Error(`size mismatch (${buf.length} ≠ ${ref.size})`);
       const expected = ref.sha256 ?? (res.headers["x-rp-sha256"] as string | undefined) ?? (res.headers["x-content-sha256"] as string | undefined);
-      if (expected && sha256(buf).toLowerCase() !== expected.toLowerCase()) throw new Error("sha256 mismatch");
+      const actualSha = sha256(buf);
+      if (expected && actualSha.toLowerCase() !== expected.toLowerCase()) throw new Error("sha256 mismatch");
+      const sniffed = IMAGE_MIMES.has(ref.mime) ? sniffRasterImage(buf) : null;
+      const meta: InboxBlobMeta = {
+        blobId: ref.blobId,
+        mime: sniffed?.mime ?? String(ref.mime || "application/octet-stream"),
+        name: safeName,
+        size: buf.length,
+        sha256: actualSha,
+        ...(sniffed?.width ? { width: sniffed.width } : {}),
+        ...(sniffed?.height ? { height: sniffed.height } : {}),
+      };
       if (opts.inlineImages && IMAGE_MIMES.has(ref.mime) && buf.length <= MAX_INLINE_IMAGE) {
         out.images.push({ type: "image", data: buf.toString("base64"), mimeType: ref.mime });
+        (out.inlineMeta ??= []).push(meta);
         continue;
       }
       let target = opts.writtenFiles?.get(cacheKey);
@@ -124,6 +239,7 @@ export async function resolveAttachments(
         if (!written) throw new Error("too many filename collisions");
         opts.writtenFiles?.set(cacheKey, target);
       }
+      await recordInboxBlobMeta(opts.inboxDir, target, meta).catch(() => {});
       const safeMime = String(ref.mime || "application/octet-stream").replace(/[\r\n\[\]]/g, "");
       out.lines.push(`[Archivo adjunto desde el móvil: ${target} (${safeMime}, ${formatSize(buf.length)})]`);
     } catch (e) {

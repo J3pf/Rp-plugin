@@ -1,8 +1,11 @@
 // Antigravity CLI (agy) stateful transcript.jsonl reader for RemotePi.
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { IMAGE_MIMES, lookupInboxBlobMeta, parseMobileAttachmentPaths } from "../extension/attachments.js";
 import { SNAPSHOT_LIMIT } from "../extension/snapshot.js";
 import { LIMITS } from "../extension/forwarder.js";
+import { extractLocalImagePathsFromMarkdown } from "../shared/media-upload.js";
 import { SAFE_CONV_ID_RE, truncateBytes } from "../shared/util.js";
 import { AGY_CLAUDE_CONTEXT_WINDOW, AGY_CONTEXT_WINDOW, AGY_GEMINI_CONTEXT_WINDOW, AGY_GPT_OSS_CONTEXT_WINDOW, computeContextUsage, extractAgyUserText, extractSessionTopic, isBackgroundTaskError, isFinalBackgroundWakeup, isSafeSystemSender, normalizeAgyToolCall, normalizeAgyToolCalls, parseAgyArgs, parseBackgroundTaskAck, parseSpawnedSubagentRefs, parseSystemWakeup, readFullStepsMap, readLogTail, readTranscriptChunk, realpathOrNull, resolveAgyContextWindow, resolveAllowedFileUri, resolveSafeFileCandidate, stepTimestampMs, subagentChanged, summarizeAgyToolTask, toNonNegInt, } from "./bridge/agy-normalize.js";
 import { AGY_TAIL_WINDOW_BYTES, MODEL_CHANGE_RE, inferAgyHomeFromTranscriptPath, readTailBuffer, resolveAgyTranscriptPath, } from "./bridge/agy-paths.js";
@@ -28,13 +31,28 @@ function compactSnapshotEntry(entry, isRecent) {
     const first = content[0];
     if (!first || first.type !== "text" || typeof first.text !== "string" || first.text.length <= 1024)
         return entry;
+    const mediaBlocks = content.slice(1).filter((b) => b?.type === "image_ref");
     return {
         ...entry,
         msg: {
             ...msg,
-            content: [{ type: "text", text: truncateBytes(first.text, 1024).text }],
+            content: [{ type: "text", text: truncateBytes(first.text, 1024).text }, ...mediaBlocks],
         },
     };
+}
+function mediaUriToPath(uri) {
+    if (typeof uri !== "string" || !uri.trim())
+        return null;
+    const trimmed = uri.trim();
+    if (trimmed.startsWith("file://")) {
+        try {
+            return fileURLToPath(trimmed);
+        }
+        catch {
+            return null;
+        }
+    }
+    return path.isAbsolute(trimmed) ? path.normalize(trimmed) : null;
 }
 /**
  * Stateful incremental reader for an agy `transcript.jsonl` file.
@@ -59,18 +77,62 @@ export class AgyTranscriptReader {
     fullStepsCache = null;
     homeDir;
     siblingRoot;
+    convBrainDir;
     brainRoot;
     cachedRealSiblingRoot;
     cachedRealBrainRoot;
-    constructor(transcriptPath, redact = () => false, resolveModel = () => null) {
+    mediaOpts;
+    constructor(transcriptPath, redact = () => false, resolveModel = () => null, mediaOpts = {}) {
         this.transcriptPath = transcriptPath;
         this.redact = redact;
         this.resolveModel = resolveModel;
         this.homeDir = inferAgyHomeFromTranscriptPath(this.transcriptPath);
         this.siblingRoot = path.dirname(path.dirname(path.resolve(this.transcriptPath)));
+        this.convBrainDir = path.dirname(this.siblingRoot);
         this.brainRoot = path.resolve(this.homeDir, ".gemini", "antigravity-cli", "brain");
         this.cachedRealSiblingRoot = realpathOrNull(this.siblingRoot);
         this.cachedRealBrainRoot = realpathOrNull(this.brainRoot);
+        this.mediaOpts = mediaOpts;
+    }
+    getConversationBrainDir() {
+        return this.convBrainDir;
+    }
+    attachUploadedMedia(eid, filePath, ref) {
+        if (this.redact() || !ref.blobId)
+            return null;
+        const entry = this.entries.find((e) => e.eid === eid);
+        if (!entry || !entry.msg || typeof entry.msg !== "object")
+            return null;
+        const msg = entry.msg;
+        if (!Array.isArray(msg.content))
+            return null;
+        const content = msg.content;
+        if (content.some((b) => b?.type === "image_ref" && b.blobId === ref.blobId)) {
+            return null;
+        }
+        const base = path.basename(filePath);
+        const placeholderIdx = content.findIndex((b) => b?.type === "image_ref" &&
+            !b.blobId &&
+            (b.filename === base || (!b.filename && typeof b.mimeType === "string" && b.mimeType.startsWith("image/"))));
+        if (placeholderIdx >= 0) {
+            content[placeholderIdx] = ref;
+        }
+        else {
+            content.push(ref);
+        }
+        if (entry.kind === "user" || entry.kind === "assistant") {
+            return { type: "message_end", message: msg };
+        }
+        if (entry.kind === "tool_result") {
+            return {
+                type: "tool_execution_end",
+                toolCallId: msg.toolCallId,
+                toolName: msg.toolName,
+                isError: Boolean(msg.isError),
+                result: { content },
+            };
+        }
+        return null;
     }
     hasRunningSubagents() {
         if (this.childCursors.size > 0)
@@ -691,10 +753,56 @@ export class AgyTranscriptReader {
             this.lastTopic = extractSessionTopic(extracted.text);
         }
         const contentBlocks = [{ type: "text", text: truncateBytes(extracted.text, LIMITS.resultMaxBytes).text }];
-        if (Array.isArray(step.media)) {
-            for (const m of step.media) {
-                if (m?.mime_type?.startsWith("image/")) {
-                    contentBlocks.push({ type: "image_ref", mimeType: m.mime_type, bytes: 0 });
+        if (!isRedacted) {
+            const seenBlobIds = new Set();
+            const seenPaths = new Set();
+            if (this.mediaOpts.inboxDir) {
+                for (const attPath of parseMobileAttachmentPaths(extracted.text)) {
+                    const meta = lookupInboxBlobMeta(attPath, this.mediaOpts.inboxDir);
+                    if (meta && IMAGE_MIMES.has(meta.mime) && !seenBlobIds.has(meta.blobId)) {
+                        seenBlobIds.add(meta.blobId);
+                        seenPaths.add(attPath);
+                        contentBlocks.push({
+                            type: "image_ref",
+                            blobId: meta.blobId,
+                            mimeType: meta.mime,
+                            bytes: meta.size,
+                            filename: meta.name,
+                            ...(meta.width ? { width: meta.width } : {}),
+                            ...(meta.height ? { height: meta.height } : {}),
+                            ...(meta.sha256 ? { sha256: meta.sha256 } : {}),
+                        });
+                    }
+                }
+            }
+            if (Array.isArray(step.media)) {
+                for (const m of step.media) {
+                    if (!m?.mime_type?.startsWith("image/"))
+                        continue;
+                    const mediaPath = mediaUriToPath(m.uri);
+                    if (mediaPath && !seenPaths.has(mediaPath)) {
+                        seenPaths.add(mediaPath);
+                        const cached = this.mediaOpts.resolveCachedMedia?.(mediaPath);
+                        if (cached) {
+                            if (!cached.blobId || !seenBlobIds.has(cached.blobId)) {
+                                if (cached.blobId)
+                                    seenBlobIds.add(cached.blobId);
+                                contentBlocks.push(cached);
+                            }
+                        }
+                        else {
+                            contentBlocks.push({
+                                type: "image_ref",
+                                mimeType: m.mime_type,
+                                bytes: 0,
+                                filename: path.basename(mediaPath),
+                            });
+                            this.mediaOpts.onMediaCandidate?.(eid, mediaPath);
+                        }
+                    }
+                    else if (!mediaPath) {
+                        contentBlocks.push({ type: "image_ref", mimeType: m.mime_type, bytes: 0 });
+                    }
                 }
             }
         }
@@ -784,6 +892,36 @@ export class AgyTranscriptReader {
         }
         if (!isRedacted && typeof step.content === "string" && step.content.trim()) {
             blocks.push({ type: "text", text: truncateBytes(step.content.trim(), LIMITS.resultMaxBytes).text });
+        }
+        if (!isRedacted) {
+            const candidatePaths = [];
+            const seenCandidate = new Set();
+            const addCandidate = (p) => {
+                if (!p || seenCandidate.has(p))
+                    return;
+                seenCandidate.add(p);
+                candidatePaths.push(p);
+            };
+            if (Array.isArray(step.media)) {
+                for (const m of step.media) {
+                    if (m?.mime_type?.startsWith("image/"))
+                        addCandidate(mediaUriToPath(m.uri));
+                }
+            }
+            if (typeof step.content === "string") {
+                for (const p of extractLocalImagePathsFromMarkdown(step.content, this.mediaOpts.cwd?.() ?? undefined)) {
+                    addCandidate(p);
+                }
+            }
+            for (const mediaPath of candidatePaths) {
+                const cached = this.mediaOpts.resolveCachedMedia?.(mediaPath);
+                if (cached) {
+                    blocks.push(cached);
+                }
+                else {
+                    this.mediaOpts.onMediaCandidate?.(eid, mediaPath);
+                }
+            }
         }
         const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
         const expandedPerCall = [];
@@ -898,7 +1036,24 @@ export class AgyTranscriptReader {
         }
         const targetIds = pending.subagentIds && pending.subagentIds.length > 0 ? pending.subagentIds : [pending.toolCallId];
         for (let si = 0; si < targetIds.length; si++) {
-            this.finalizeToolResult(si === 0 ? eid : `${eid}:${si}`, targetIds[si], pending.name, pending.at, at, isError, rawOut, isRedacted, outEvents);
+            const targetEid = si === 0 ? eid : `${eid}:${si}`;
+            this.finalizeToolResult(targetEid, targetIds[si], pending.name, pending.at, at, isError, rawOut, isRedacted, outEvents);
+            if (si === 0 && !isRedacted && Array.isArray(step.media)) {
+                for (const m of step.media) {
+                    if (!m?.mime_type?.startsWith("image/"))
+                        continue;
+                    const mediaPath = mediaUriToPath(m.uri);
+                    if (!mediaPath)
+                        continue;
+                    const cached = this.mediaOpts.resolveCachedMedia?.(mediaPath);
+                    if (cached) {
+                        this.attachUploadedMedia(targetEid, mediaPath, cached);
+                    }
+                    else {
+                        this.mediaOpts.onMediaCandidate?.(targetEid, mediaPath);
+                    }
+                }
+            }
         }
         if (pending.subagentIds && pending.subagentIds.length > 0) {
             const refs = isError ? [] : parseSpawnedSubagentRefs(rawOut);

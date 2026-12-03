@@ -2,12 +2,113 @@
 import fs from "node:fs";
 import path from "node:path";
 import { httpRequest, toHttpUrl } from "../shared/http.js";
+import { sniffRasterImage } from "../shared/media-upload.js";
 import { sanitizeFileName, sha256, timestampName } from "../shared/util.js";
 export const IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 export const MAX_INLINE_IMAGE = 10 * 1024 * 1024;
 export const MAX_BLOB = 25 * 1024 * 1024;
 export const MAX_ATTACHMENTS = 10;
 export const MAX_FETCH_CONCURRENCY = 3;
+const INBOX_META_FILE = ".rp-blobs.json";
+const MAX_INBOX_META_ENTRIES = 500;
+const MOBILE_ATT_LINE_RE = /\[Archivo adjunto desde el móvil:\s*(.+?)\s+\(([^,()]+),\s*[^()]+\)\]/g;
+export function parseMobileAttachmentPaths(text) {
+    if (!text || !text.includes("[Archivo adjunto desde el móvil:"))
+        return [];
+    const out = [];
+    const seen = new Set();
+    MOBILE_ATT_LINE_RE.lastIndex = 0;
+    let m;
+    while ((m = MOBILE_ATT_LINE_RE.exec(text)) !== null) {
+        const p = (m[1] ?? "").trim();
+        if (!p || seen.has(p))
+            continue;
+        seen.add(p);
+        out.push(p);
+    }
+    return out;
+}
+async function recordInboxBlobMeta(inboxDir, targetPath, meta) {
+    const realInbox = fs.realpathSync(inboxDir);
+    const relKey = path.relative(realInbox, fs.realpathSync(targetPath)).split(path.sep).join("/");
+    if (!relKey || relKey.startsWith("..") || path.isAbsolute(relKey))
+        return;
+    const indexPath = path.join(realInbox, INBOX_META_FILE);
+    let data = {};
+    try {
+        const raw = await fs.promises.readFile(indexPath, "utf8");
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            data = parsed;
+        }
+    }
+    catch {
+        data = {};
+    }
+    delete data[relKey];
+    data[relKey] = meta;
+    const keys = Object.keys(data);
+    if (keys.length > MAX_INBOX_META_ENTRIES) {
+        for (const k of keys.slice(0, keys.length - MAX_INBOX_META_ENTRIES)) {
+            delete data[k];
+        }
+    }
+    const tmp = path.join(realInbox, `${INBOX_META_FILE}.${process.pid}.${Date.now()}.tmp`);
+    try {
+        await fs.promises.writeFile(tmp, JSON.stringify(data), { mode: 0o600 });
+        await fs.promises.rename(tmp, indexPath);
+    }
+    catch {
+        await fs.promises.rm(tmp, { force: true }).catch(() => { });
+    }
+}
+export function lookupInboxBlobMeta(filePath, inboxDir) {
+    if (!filePath || !inboxDir || filePath.includes("\0"))
+        return null;
+    let realInbox;
+    try {
+        realInbox = fs.realpathSync(inboxDir);
+    }
+    catch {
+        return null;
+    }
+    let realDir;
+    try {
+        realDir = fs.realpathSync(path.dirname(filePath));
+    }
+    catch {
+        return null;
+    }
+    const relDir = path.relative(realInbox, realDir);
+    if (relDir.startsWith("..") || path.isAbsolute(relDir))
+        return null;
+    const relKey = (relDir ? `${relDir.split(path.sep).join("/")}/` : "") + path.basename(filePath);
+    const indexPath = path.join(realInbox, INBOX_META_FILE);
+    try {
+        const raw = fs.readFileSync(indexPath, "utf8");
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+            return null;
+        const entry = parsed[relKey];
+        if (!entry || typeof entry !== "object")
+            return null;
+        const rec = entry;
+        if (typeof rec.blobId !== "string" || !rec.blobId || typeof rec.mime !== "string")
+            return null;
+        return {
+            blobId: rec.blobId,
+            mime: rec.mime,
+            name: typeof rec.name === "string" ? rec.name : path.basename(filePath),
+            size: typeof rec.size === "number" ? rec.size : 0,
+            sha256: typeof rec.sha256 === "string" ? rec.sha256 : "",
+            ...(typeof rec.width === "number" && rec.width > 0 ? { width: rec.width } : {}),
+            ...(typeof rec.height === "number" && rec.height > 0 ? { height: rec.height } : {}),
+        };
+    }
+    catch {
+        return null;
+    }
+}
 export function formatSize(n) {
     if (n < 1024)
         return `${n} B`;
@@ -71,10 +172,22 @@ export async function resolveAttachments(refs, opts) {
             if (typeof ref.size === "number" && ref.size > 0 && buf.length !== ref.size)
                 throw new Error(`size mismatch (${buf.length} ≠ ${ref.size})`);
             const expected = ref.sha256 ?? res.headers["x-rp-sha256"] ?? res.headers["x-content-sha256"];
-            if (expected && sha256(buf).toLowerCase() !== expected.toLowerCase())
+            const actualSha = sha256(buf);
+            if (expected && actualSha.toLowerCase() !== expected.toLowerCase())
                 throw new Error("sha256 mismatch");
+            const sniffed = IMAGE_MIMES.has(ref.mime) ? sniffRasterImage(buf) : null;
+            const meta = {
+                blobId: ref.blobId,
+                mime: sniffed?.mime ?? String(ref.mime || "application/octet-stream"),
+                name: safeName,
+                size: buf.length,
+                sha256: actualSha,
+                ...(sniffed?.width ? { width: sniffed.width } : {}),
+                ...(sniffed?.height ? { height: sniffed.height } : {}),
+            };
             if (opts.inlineImages && IMAGE_MIMES.has(ref.mime) && buf.length <= MAX_INLINE_IMAGE) {
                 out.images.push({ type: "image", data: buf.toString("base64"), mimeType: ref.mime });
+                (out.inlineMeta ??= []).push(meta);
                 continue;
             }
             let target = opts.writtenFiles?.get(cacheKey);
@@ -104,6 +217,7 @@ export async function resolveAttachments(refs, opts) {
                     throw new Error("too many filename collisions");
                 opts.writtenFiles?.set(cacheKey, target);
             }
+            await recordInboxBlobMeta(opts.inboxDir, target, meta).catch(() => { });
             const safeMime = String(ref.mime || "application/octet-stream").replace(/[\r\n\[\]]/g, "");
             out.lines.push(`[Archivo adjunto desde el móvil: ${target} (${safeMime}, ${formatSize(buf.length)})]`);
         }

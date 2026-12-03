@@ -1,9 +1,12 @@
 // Antigravity CLI (agy) stateful transcript.jsonl reader for RemotePi.
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { IMAGE_MIMES, lookupInboxBlobMeta, parseMobileAttachmentPaths } from "../extension/attachments.ts";
 import type { SnapshotEntry } from "../extension/snapshot.ts";
 import { SNAPSHOT_LIMIT } from "../extension/snapshot.ts";
 import { LIMITS } from "../extension/forwarder.ts";
+import { extractLocalImagePathsFromMarkdown, type ImageRef } from "../shared/media-upload.ts";
 import type { SubagentTokens, SubagentUpdateEvent } from "../shared/protocol.ts";
 import { SAFE_CONV_ID_RE, truncateBytes } from "../shared/util.ts";
 import {
@@ -151,13 +154,34 @@ function compactSnapshotEntry(entry: SnapshotEntry, isRecent: boolean): Snapshot
   if (!content || content.length === 0) return entry;
   const first = content[0] as Record<string, unknown> | undefined;
   if (!first || first.type !== "text" || typeof first.text !== "string" || first.text.length <= 1024) return entry;
+  const mediaBlocks = content.slice(1).filter((b: any) => b?.type === "image_ref");
   return {
     ...entry,
     msg: {
       ...msg,
-      content: [{ type: "text", text: truncateBytes(first.text, 1024).text }],
+      content: [{ type: "text", text: truncateBytes(first.text, 1024).text }, ...mediaBlocks],
     },
   };
+}
+
+export interface AgyTranscriptMediaOptions {
+  inboxDir?: string;
+  cwd?: () => string | null;
+  resolveCachedMedia?: (filePath: string) => ImageRef | null;
+  onMediaCandidate?: (eid: string, filePath: string) => void;
+}
+
+function mediaUriToPath(uri: unknown): string | null {
+  if (typeof uri !== "string" || !uri.trim()) return null;
+  const trimmed = uri.trim();
+  if (trimmed.startsWith("file://")) {
+    try {
+      return fileURLToPath(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  return path.isAbsolute(trimmed) ? path.normalize(trimmed) : null;
 }
 
 /**
@@ -185,20 +209,66 @@ export class AgyTranscriptReader {
   } | null = null;
   private readonly homeDir: string;
   private readonly siblingRoot: string;
+  private readonly convBrainDir: string;
   private readonly brainRoot: string;
   private cachedRealSiblingRoot: string | null;
   private cachedRealBrainRoot: string | null;
+  private readonly mediaOpts: AgyTranscriptMediaOptions;
 
   constructor(
     readonly transcriptPath: string,
     private redact: () => boolean = () => false,
     private resolveModel: () => string | null = () => null,
+    mediaOpts: AgyTranscriptMediaOptions = {},
   ) {
     this.homeDir = inferAgyHomeFromTranscriptPath(this.transcriptPath);
     this.siblingRoot = path.dirname(path.dirname(path.resolve(this.transcriptPath)));
+    this.convBrainDir = path.dirname(this.siblingRoot);
     this.brainRoot = path.resolve(this.homeDir, ".gemini", "antigravity-cli", "brain");
     this.cachedRealSiblingRoot = realpathOrNull(this.siblingRoot);
     this.cachedRealBrainRoot = realpathOrNull(this.brainRoot);
+    this.mediaOpts = mediaOpts;
+  }
+
+  getConversationBrainDir(): string {
+    return this.convBrainDir;
+  }
+
+  attachUploadedMedia(eid: string, filePath: string, ref: ImageRef): Record<string, unknown> | null {
+    if (this.redact() || !ref.blobId) return null;
+    const entry = this.entries.find((e) => e.eid === eid);
+    if (!entry || !entry.msg || typeof entry.msg !== "object") return null;
+    const msg = entry.msg as Record<string, unknown>;
+    if (!Array.isArray(msg.content)) return null;
+    const content = msg.content as Array<Record<string, unknown>>;
+    if (content.some((b) => b?.type === "image_ref" && b.blobId === ref.blobId)) {
+      return null;
+    }
+    const base = path.basename(filePath);
+    const placeholderIdx = content.findIndex(
+      (b) =>
+        b?.type === "image_ref" &&
+        !b.blobId &&
+        (b.filename === base || (!b.filename && typeof b.mimeType === "string" && b.mimeType.startsWith("image/"))),
+    );
+    if (placeholderIdx >= 0) {
+      content[placeholderIdx] = ref as unknown as Record<string, unknown>;
+    } else {
+      content.push(ref as unknown as Record<string, unknown>);
+    }
+    if (entry.kind === "user" || entry.kind === "assistant") {
+      return { type: "message_end", message: msg };
+    }
+    if (entry.kind === "tool_result") {
+      return {
+        type: "tool_execution_end",
+        toolCallId: msg.toolCallId,
+        toolName: msg.toolName,
+        isError: Boolean(msg.isError),
+        result: { content },
+      };
+    }
+    return null;
   }
 
   hasRunningSubagents(): boolean {
@@ -845,10 +915,52 @@ export class AgyTranscriptReader {
       this.lastTopic = extractSessionTopic(extracted.text);
     }
     const contentBlocks: unknown[] = [{ type: "text", text: truncateBytes(extracted.text, LIMITS.resultMaxBytes).text }];
-    if (Array.isArray(step.media)) {
-      for (const m of step.media) {
-        if (m?.mime_type?.startsWith("image/")) {
-          contentBlocks.push({ type: "image_ref", mimeType: m.mime_type, bytes: 0 });
+    if (!isRedacted) {
+      const seenBlobIds = new Set<string>();
+      const seenPaths = new Set<string>();
+      if (this.mediaOpts.inboxDir) {
+        for (const attPath of parseMobileAttachmentPaths(extracted.text)) {
+          const meta = lookupInboxBlobMeta(attPath, this.mediaOpts.inboxDir);
+          if (meta && IMAGE_MIMES.has(meta.mime) && !seenBlobIds.has(meta.blobId)) {
+            seenBlobIds.add(meta.blobId);
+            seenPaths.add(attPath);
+            contentBlocks.push({
+              type: "image_ref",
+              blobId: meta.blobId,
+              mimeType: meta.mime,
+              bytes: meta.size,
+              filename: meta.name,
+              ...(meta.width ? { width: meta.width } : {}),
+              ...(meta.height ? { height: meta.height } : {}),
+              ...(meta.sha256 ? { sha256: meta.sha256 } : {}),
+            });
+          }
+        }
+      }
+      if (Array.isArray(step.media)) {
+        for (const m of step.media) {
+          if (!m?.mime_type?.startsWith("image/")) continue;
+          const mediaPath = mediaUriToPath(m.uri);
+          if (mediaPath && !seenPaths.has(mediaPath)) {
+            seenPaths.add(mediaPath);
+            const cached = this.mediaOpts.resolveCachedMedia?.(mediaPath);
+            if (cached) {
+              if (!cached.blobId || !seenBlobIds.has(cached.blobId)) {
+                if (cached.blobId) seenBlobIds.add(cached.blobId);
+                contentBlocks.push(cached);
+              }
+            } else {
+              contentBlocks.push({
+                type: "image_ref",
+                mimeType: m.mime_type,
+                bytes: 0,
+                filename: path.basename(mediaPath),
+              });
+              this.mediaOpts.onMediaCandidate?.(eid, mediaPath);
+            }
+          } else if (!mediaPath) {
+            contentBlocks.push({ type: "image_ref", mimeType: m.mime_type, bytes: 0 });
+          }
         }
       }
     }
@@ -956,6 +1068,33 @@ export class AgyTranscriptReader {
     }
     if (!isRedacted && typeof step.content === "string" && step.content.trim()) {
       blocks.push({ type: "text", text: truncateBytes(step.content.trim(), LIMITS.resultMaxBytes).text });
+    }
+    if (!isRedacted) {
+      const candidatePaths: string[] = [];
+      const seenCandidate = new Set<string>();
+      const addCandidate = (p: string | null) => {
+        if (!p || seenCandidate.has(p)) return;
+        seenCandidate.add(p);
+        candidatePaths.push(p);
+      };
+      if (Array.isArray(step.media)) {
+        for (const m of step.media) {
+          if (m?.mime_type?.startsWith("image/")) addCandidate(mediaUriToPath(m.uri));
+        }
+      }
+      if (typeof step.content === "string") {
+        for (const p of extractLocalImagePathsFromMarkdown(step.content, this.mediaOpts.cwd?.() ?? undefined)) {
+          addCandidate(p);
+        }
+      }
+      for (const mediaPath of candidatePaths) {
+        const cached = this.mediaOpts.resolveCachedMedia?.(mediaPath);
+        if (cached) {
+          blocks.push(cached);
+        } else {
+          this.mediaOpts.onMediaCandidate?.(eid, mediaPath);
+        }
+      }
     }
     const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
     const expandedPerCall: NormalizedAgyTool[][] = [];
@@ -1092,8 +1231,9 @@ export class AgyTranscriptReader {
 
     const targetIds = pending.subagentIds && pending.subagentIds.length > 0 ? pending.subagentIds : [pending.toolCallId];
     for (let si = 0; si < targetIds.length; si++) {
+      const targetEid = si === 0 ? eid : `${eid}:${si}`;
       this.finalizeToolResult(
-        si === 0 ? eid : `${eid}:${si}`,
+        targetEid,
         targetIds[si]!,
         pending.name,
         pending.at,
@@ -1103,6 +1243,19 @@ export class AgyTranscriptReader {
         isRedacted,
         outEvents,
       );
+      if (si === 0 && !isRedacted && Array.isArray(step.media)) {
+        for (const m of step.media) {
+          if (!m?.mime_type?.startsWith("image/")) continue;
+          const mediaPath = mediaUriToPath(m.uri);
+          if (!mediaPath) continue;
+          const cached = this.mediaOpts.resolveCachedMedia?.(mediaPath);
+          if (cached) {
+            this.attachUploadedMedia(targetEid, mediaPath, cached);
+          } else {
+            this.mediaOpts.onMediaCandidate?.(targetEid, mediaPath);
+          }
+        }
+      }
     }
 
     if (pending.subagentIds && pending.subagentIds.length > 0) {
