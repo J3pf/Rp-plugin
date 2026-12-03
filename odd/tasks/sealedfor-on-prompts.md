@@ -16,7 +16,11 @@ S1. When a prompt is sealed for one device, send `sealedFor: <deviceId>` on `pro
 S2. Omitting it breaks nothing and leaks nothing, but sealed content stops travelling over the
     WebSocket and only the per-device push body carries it. That is a **silent degradation** — which
     is why it needs a test. Source: "You lose the app-channel delivery while push keeps working,
-    which is a silent degradation you would not notice in a test."
+    which is a silent degradation you would not notice in a test." With push as the only working
+    delivery path, a missing `sealedFor` degrades to "the app shows the redacted shape on the
+    websocket and the real content only in the notification". That is the half-broken state a human
+    notices three weeks later and a test notices immediately. This sentence is the reason the test
+    exists.
 S3. A sealed prompt with no per-device body for the receiver becomes the redacted shape
     (`title = agentLabel`, `message = null`, `options = []`, `redacted: true`). Handle that shape;
     a null body is not a bug.
