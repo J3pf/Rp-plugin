@@ -5,9 +5,15 @@ All notable changes to `@j3pf/pi-rp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.0] - 2026-12-03
 
-`rp-host serve`: modo directo, un relay embebido detrás de un túnel automático, sin servidor propio.
+`rp-host serve`: modo directo, un relay embebido detrás de un túnel automático, sin servidor propio. Cifrado extremo a extremo en el cable y tres correcciones de robustez que la integración puso al descubierto.
+
+### Fixed
+- **Exportar un fichero por ruta absoluta a través de un ancestro simbólico fallaba**: `resolveWithinRoots` y `resolveFileWithinRoots` comparaban la ruta de forma léxica contra una forma ya canonicalizada (`realpath`), así que `/var/…` contra `/private/var/…` en macOS, o cualquier raíz detrás de `/home` → `/mnt/home`, rechazaba un fichero que estaba dentro del espacio de trabajo. La app devuelve rutas absolutas, así que la exportación de ficheros legítimos fallaba para usuarios reales. Ambas funciones deciden ahora sobre el `realpath`; la forma léxica sólo sirve para responder `not_found`, de modo que una ruta inexistente no revela nada fuera de las raíces.
+- **Un `git` que agota el tiempo se reportaba como fallo normal**: `execGit` pasaba el `timeout` de Node a `execFile`, que saltaba antes que la escalada SIGTERM→SIGKILL y devolvía un proceso muerto por señal sin código numérico, así que todo timeout se convertía en salida 1, indistinguible de un error propio de git. La escalada manda ahora en el reloj y un proceso terminado por cualquier señal resuelve `code: -1` con la señal en `stderr`.
+- **Se sellaba contenido que otro dispositivo no podía abrir**: el relay entrega `prompt.opened` a todas las conexiones sin filtro por destinatario, y `sealTarget()` sellaba con un único candidato `enc1`. Con un móvil `enc1` emparejado y cualquier par que no anunciara `enc1` —un teléfono antiguo, o una instalación que no registra `pubkey` y por tanto era descartada al parsear— el contenido salía sellado hacia un par incapaz de abrirlo. Ahora se sella sólo cuando el único candidato `enc1` es además el único par anunciado, contando los pares descartados por no traer clave.
+
 
 ### Added
 - **`rp-host serve` levanta un relay embebido detrás de un túnel** y publica su URL en una línea JSON (`publicUrl`, `port`, `dataDir`, `tunnel`) lista para pintar el QR de emparejamiento. El relay corre como **proceso hijo** porque `better-sqlite3` es nativo y no debe entrar como dependencia de una extensión de Pi; el túnel es el segundo proceso hijo, supervisado.

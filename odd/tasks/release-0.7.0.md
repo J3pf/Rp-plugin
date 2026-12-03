@@ -1,0 +1,64 @@
+# Release 0.7.0 — notas de la release
+
+Estado: **preparado, sin publicar**. El tag `v0.7.0` y el `gh release create` esperan autorización del owner y
+el aterrizaje de la unidad correctiva del relay: las notas no deben prometer una capacidad de sesión que el
+relay todavía no honra.
+
+## Qué entra
+
+Modo directo completo: `rp-host serve` levanta un relay embebido detrás de un túnel supervisado y `/rp serve`
+empareja esta PC contra él por loopback, pintando el QR v2 en la conversación. Cifrado extremo a extremo `enc1`
+en el punto único del cable, con push sellado por dispositivo.
+
+Tres correcciones de robustez que la integración puso al descubierto:
+
+1. **Exportación por ruta absoluta a través de un ancestro simbólico** — era un fallo de producto, no de test:
+   la app devuelve rutas absolutas, y en macOS (`/var` → `/private/var`) o detrás de cualquier raíz enlazada
+   (`/home` → `/mnt/home`, montajes de contenedor) la exportación rechazaba ficheros legítimos. Platform-general.
+2. **Timeout de `git` reportado como fallo normal** — un proceso muerto por señal se convertía en salida `1`,
+   indistinguible de un error propio de `git`, y la escalada SIGTERM→SIGKILL era código muerto.
+3. **Sellado hacia un par incapaz de abrirlo** — un peer sin `pubkey` era invisible para la decisión, no sólo
+   no sellado. Ahora se sella sólo cuando el único `enc1` es además el único par anunciado.
+
+## Dependencias — separar lo nuestro de lo del host
+
+`npm audit` en este árbol: **11 avisos, 4 directos, 7 transitivos**.
+
+- **Directo y accionable por nosotros**: `ws` **high** (GHSA-37g9-w4hg-h9qr, agotamiento de memoria por respuestas
+  pong sin límite) — tiene `npm audit fix` disponible.
+- **Directo y menor**: `proxy-agent` **moderate**, alcanzable sólo por la cadena de proxy que usa el helper HTTP
+  del relay.
+- **No es código de RP**: `@earendil-works/pi-coding-agent` y `gentle-pi` **critical**, ambos entran por
+  `cross-spawn` en el host de plugins de Pi. No viajan en este paquete como código propio.
+- Transitivos: `undici` (high), `basic-ftp`, `get-uri`, `minimatch` (moderate).
+
+Arreglar `ws` no se hizo en esta unidad: queda como seguimiento con fecha.
+
+## Pendiente (lo resuelve el orquestador, no este repo)
+
+PENDIENTE: capacidades de sesión de la app — depende de la unidad correctiva del relay.
+
+## Verificación real de esta release
+
+- `npm run typecheck` limpio; `npm run build` limpio; `dist/` regenerado y commiteado (`git diff --exit-code -- dist` = 0).
+- CI en `b830432` (main) y en la unidad de correcciones: 6 jobs verdes en ambos. `windows (unit)` rojo en los dos,
+  por el defecto preexistente de `agy ask_question`, rojo en `main` desde v0.5.1.
+- `test/rex-bridge.test.ts` es **no verificado en local** (el entorno lo mata con SIGTERM en ambos árboles) y lo
+  prueba el job `matrix` de CI, no esta máquina.
+- `npm pack --dry-run` correcto antes del cambio de versión.
+
+## Instalación (paso humano, nunca automatizado por el agente)
+
+```bash
+# probar el clon en local
+cd ~/Projects/J3pf/Rp-plugin && npm install && npm run typecheck && npm test
+pi install /Users/drift/Projects/J3pf/Rp-plugin     # sesión nueva: /rp doctor, /rp test
+pi remove /Users/drift/Projects/J3pf/Rp-plugin      # desregistrar la ruta local
+# publicar
+git commit -am "chore(release): v0.7.0" && git tag v0.7.0 && git push origin main --tags
+gh release create v0.7.0
+pi install git:github.com/J3pf/Rp-plugin@v0.7.0
+pi update --extensions
+```
+
+Una entrada de ruta local en `settings.json` es, para Pi, **otro paquete**: si queda ahí, la release no llega.
