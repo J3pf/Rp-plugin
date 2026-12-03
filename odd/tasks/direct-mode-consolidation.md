@@ -42,13 +42,13 @@ S12. Technical artifacts (code, comments, commit messages, this document) are En
 ## Tasks
 
 T1.  | S1      | inline  | reconcile local `main` (15 behind) to `origin/main` @ fc3c314 before any integration; commit: n/a (fast-forward only).
-T2.  | S2,S3   | inline  | integrate `feat/modo-directo` (5 commits, +4252/-16) onto `origin/main`; commit: merge commit `<pending>`.
-T3.  | S3,S5   | inline  | resolve the 3 real source conflicts (`src/extension/commands.ts`, `src/extension/runtime.ts`, `src/host/main.ts`) plus `CHANGELOG.md`; regenerate `dist/`; commit: `<pending>`.
+T2.  | S2,S3   | inline  | integrate `feat/modo-directo` (5 commits, +4252/-16) onto `origin/main`; commit: merge commit `4b7240c`.
+T3.  | S3,S5   | inline  | resolve the 3 real source conflicts (`src/extension/commands.ts`, `src/extension/runtime.ts`, `src/host/main.ts`) plus `CHANGELOG.md`; regenerate `dist/`; commit: `4b7240c`.
 T4.  | S4      | inline  | record MERGE/SUPERSEDED/ARCHIVE per branch with evidence; delete or archive after owner approval; commit: `<pending>` (doc only).
 T5.  | S5      | inline  | `npm install && npm run typecheck && npm test` on the integrated tree; commit: none.
 T6.  | S5,S8   | inline  | commit rebuilt `dist/` and prove `git diff --exit-code -- dist`; commit: `<pending>`.
-T7.  | S9      | inline  | add `/rp serve` help text and doc surfaces (description string, usage list, `README.md`, `docs/INSTALACION.md`); commit: `<pending>`.
-T8.  | S10     | inline  | prove `caps?: string[]` in `AgentHelloBody` is accepted by the relay validator and contract fixtures; commit: `<pending>` if a fixture changes.
+T7.  | S9      | inline  | add `/rp serve` help text and doc surfaces (`SERVE_USAGE`, `--relay-path`/`--relay-command` forwarding, `README.md`, `docs/INSTALACION.md`); commit: `4b7240c`.
+T8.  | S10     | inline  | prove `caps?: string[]` in `AgentHelloBody` is accepted by the relay validator and contract fixtures; no fixture changed, so no commit.
 T9.  | S5,S8   | inline  | local Pi smoke test of the built clone per workspace `AGENTS.md` §4 (`pi install <clone>`, `/rp doctor`, `/rp test`), then unregister; commit: none.
 T10. | S5,S8   | inline  | release `0.7.0`: bump `package.json`, `CHANGELOG.md` Unreleased -> `[0.7.0]`, tag `v0.7.0`, `gh release create`; commit: `<pending>`.
 T11. | S4      | inline  | reconcile the two `modo-directo` refs (`feat/*`, `backup/*`) after the merge lands; commit: n/a.
