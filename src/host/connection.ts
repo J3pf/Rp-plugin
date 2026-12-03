@@ -10,6 +10,7 @@ import { HostError, listDirs, validateSessionId } from "./validate.ts";
 import { exportHostFile, type ExportHostFileOptions, type HostFileExportResult } from "./file-export.ts";
 import { listHostFiles, readHostFile } from "./files.ts";
 import { gitDiff, gitDiscard } from "./git.ts";
+import { sendHostTerminalInput, snapshotHostTerminal, type TerminalPaneResolver } from "./terminal.ts";
 
 const MAX_CONCURRENT_RPCS = 4;
 const MAX_QUEUED_RPCS = 32;
@@ -53,6 +54,7 @@ export interface HostConnectionOptions {
   maxConcurrentRpcs?: number;
   maxQueuedRpcs?: number;
   fileExporter?: (opts: ExportHostFileOptions) => Promise<HostFileExportResult>;
+  resolveTerminalPane?: TerminalPaneResolver;
 }
 
 export class HostConnection {
@@ -376,6 +378,37 @@ export class HostConnection {
             redactContent: !!this.o.redactContent,
           });
           return reply("host.file.read.result", res);
+        }
+        case "host.term.snapshot": {
+          const res = await snapshotHostTerminal(
+            {
+              paneId: String(d.paneId ?? ""),
+              backend: typeof d.backend === "string" ? d.backend : undefined,
+              lines: typeof d.lines === "number" ? d.lines : undefined,
+            },
+            {
+              redactContent: !!this.o.redactContent,
+              manager: this.o.manager,
+              resolvePane: this.o.resolveTerminalPane,
+            },
+          );
+          return reply("host.term.snapshot.result", res);
+        }
+        case "host.term.input": {
+          const res = await sendHostTerminalInput(
+            {
+              paneId: String(d.paneId ?? ""),
+              backend: typeof d.backend === "string" ? d.backend : undefined,
+              text: typeof d.text === "string" ? d.text : undefined,
+              keys: Array.isArray(d.keys) ? d.keys.map(String) : undefined,
+            },
+            {
+              redactContent: !!this.o.redactContent,
+              manager: this.o.manager,
+              resolvePane: this.o.resolveTerminalPane,
+            },
+          );
+          return reply("host.term.input.result", res);
         }
         case "host.herdr_layout":
           return reply("host.herdr_layout.result", await this.o.manager.herdrLayout());

@@ -325,6 +325,7 @@ export async function main(argv) {
                 cfg: host,
                 manager,
                 redactContent: cfg.redactContent,
+                resolveTerminalPane: (paneId, backend) => bridge?.resolveTerminalPane(paneId, backend) ?? null,
                 onLog: (m) => console.error(`[rp-host] ${m}`),
             });
             bridge = new HerdrAgentBridge({

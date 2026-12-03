@@ -318,6 +318,10 @@ export class BridgedAgentSession {
     return { ...this.info };
   }
 
+  get terminalAdapter(): MultiplexerAdapter {
+    return this.adapter;
+  }
+
   hasOpenGatePrompts(): boolean {
     return this.broker.openCount > 0;
   }
@@ -1997,6 +2001,27 @@ export class HerdrAgentBridge {
       key: serverKey,
       signal,
     });
+  }
+
+  resolveTerminalPane(paneId: string, backend?: string): { adapter: MultiplexerAdapter; paneId: string } | null {
+    for (const session of this.sessionsByKey.values()) {
+      if (session.paneId !== paneId) continue;
+      if (backend && session.terminalAdapter.name !== backend) continue;
+      return { adapter: session.terminalAdapter, paneId: session.paneId };
+    }
+    return null;
+  }
+
+  getActiveDevPorts(): Set<number> {
+    const ports = new Set<number>();
+    for (const session of this.sessionsByKey.values()) {
+      for (const entry of session.discoveredInfo.devPorts ?? []) {
+        if (Number.isInteger(entry.port) && entry.port >= 1 && entry.port <= 65535) {
+          ports.add(entry.port);
+        }
+      }
+    }
+    return ports;
   }
 }
 
