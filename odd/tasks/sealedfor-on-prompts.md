@@ -25,6 +25,20 @@ S3. A sealed prompt with no per-device body for the receiver becomes the redacte
     (`title = agentLabel`, `message = null`, `options = []`, `redacted: true`). Handle that shape;
     a null body is not a bug.
 S4. Redaction outranks sealed content — already true here, keep it true.
+S5. **The sealed push body carries nothing of ours in plaintext.** Relay's sealed APNs body is exactly
+    `{ pushId, enc }`, with the `aps` dictionary attached outside the encrypted body by
+    `wrapApnsPayload`. So after decryption only what we sealed survives: if a field is needed
+    post-decryption, it must live inside the sealed content. The `sealedFor` test must assert the
+    push body carries **no plaintext fields next to the sealed content** — that is the assertion
+    that would have caught relay's own leak.
+S6. **The redacted shape is shared across transports.** `title = agentLabel`, `message = null`,
+    `options = []`, `questions = null`, `redacted = true` for an opaque sealed prompt with no
+    per-device body — the same shape on direct, FCM and APNs. Our three-shape handling (sealed body /
+    content-free variant / no `push[]`) applies to push as well, not only to the websocket.
+S7. Open question to settle at implementation, not to assume: our sealed `prompt.open.push` entries are
+    currently documented as `{ deviceId, body }`. Relay describes its sealed push as `{ pushId, enc }`.
+    Confirm from relay's `PROTOCOLO`/schema which side composes which, and do not "fix" the field names
+    by guesswork — a wrong guess here is another silent degradation.
 
 ## Tasks
 
