@@ -8,6 +8,7 @@ import type { HostConfig } from "./config.ts";
 import type { HostManager } from "./manager.ts";
 import { HostError, listDirs, validateSessionId } from "./validate.ts";
 import { exportHostFile, type ExportHostFileOptions, type HostFileExportResult } from "./file-export.ts";
+import { listHostFiles, readHostFile } from "./files.ts";
 import { gitDiff, gitDiscard } from "./git.ts";
 
 const MAX_CONCURRENT_RPCS = 4;
@@ -360,6 +361,21 @@ export class HostConnection {
             redactContent: !!this.o.redactContent,
           });
           return reply("host.file_export.result", res);
+        }
+        case "host.files.list": {
+          const res = await listHostFiles(this.o.cfg, String(d.cwd ?? ""), {
+            query: typeof d.query === "string" ? d.query : undefined,
+            limit: typeof d.limit === "number" ? d.limit : undefined,
+            redactContent: !!this.o.redactContent,
+          });
+          return reply("host.files.list.result", res);
+        }
+        case "host.file.read": {
+          const res = readHostFile(this.o.cfg, String(d.cwd ?? ""), String(d.path ?? ""), {
+            maxBytes: typeof d.maxBytes === "number" ? d.maxBytes : undefined,
+            redactContent: !!this.o.redactContent,
+          });
+          return reply("host.file.read.result", res);
         }
         case "host.herdr_layout":
           return reply("host.herdr_layout.result", await this.o.manager.herdrLayout());

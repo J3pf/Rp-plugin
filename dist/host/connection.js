@@ -6,6 +6,7 @@ import { WsKeepalive, createRelayWebSocket, isFatalCloseCode, toWsUrl } from "..
 import { backoffDelay, errMsg } from "../shared/util.js";
 import { HostError, listDirs, validateSessionId } from "./validate.js";
 import { exportHostFile } from "./file-export.js";
+import { listHostFiles, readHostFile } from "./files.js";
 import { gitDiff, gitDiscard } from "./git.js";
 const MAX_CONCURRENT_RPCS = 4;
 const MAX_QUEUED_RPCS = 32;
@@ -340,6 +341,21 @@ export class HostConnection {
                         redactContent: !!this.o.redactContent,
                     });
                     return reply("host.file_export.result", res);
+                }
+                case "host.files.list": {
+                    const res = await listHostFiles(this.o.cfg, String(d.cwd ?? ""), {
+                        query: typeof d.query === "string" ? d.query : undefined,
+                        limit: typeof d.limit === "number" ? d.limit : undefined,
+                        redactContent: !!this.o.redactContent,
+                    });
+                    return reply("host.files.list.result", res);
+                }
+                case "host.file.read": {
+                    const res = readHostFile(this.o.cfg, String(d.cwd ?? ""), String(d.path ?? ""), {
+                        maxBytes: typeof d.maxBytes === "number" ? d.maxBytes : undefined,
+                        redactContent: !!this.o.redactContent,
+                    });
+                    return reply("host.file.read.result", res);
                 }
                 case "host.herdr_layout":
                     return reply("host.herdr_layout.result", await this.o.manager.herdrLayout());
