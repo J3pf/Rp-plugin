@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { HostError } from "./validate.js";
@@ -80,26 +81,36 @@ function resolveManagedTarget(paneId, backend, deps) {
     }
     throw new HostError("not_found", "unknown or unmanaged terminal pane");
 }
+function computeSnapshotEtag(content) {
+    return crypto.createHash("sha256").update(content, "utf8").digest("hex").slice(0, 16);
+}
+function formatSnapshotResult(paneId, captured, ifNoneMatch) {
+    const { content, truncated } = clampCaptureTail(captured);
+    const etag = computeSnapshotEtag(content);
+    if (ifNoneMatch && ifNoneMatch === etag) {
+        return { paneId, content: "", ok: true, etag, unchanged: true };
+    }
+    return { paneId, content, ok: true, etag, ...(truncated ? { truncated: true } : {}) };
+}
 export async function snapshotHostTerminal(req, deps) {
     if (deps.redactContent) {
         throw new HostError("bad_request", "terminal access disabled when redactContent is active");
     }
     const paneId = validatePaneId(req.paneId);
     const lines = Math.max(10, Math.min(500, Math.floor(req.lines ?? 120)));
+    const ifNoneMatch = typeof req.ifNoneMatch === "string" && req.ifNoneMatch.trim() ? req.ifNoneMatch.trim().slice(0, 64) : undefined;
     const target = resolveManagedTarget(paneId, req.backend, deps);
     if (target.kind === "adapter") {
         const captured = await target.target.adapter.capturePane(target.target.paneId, lines);
         if (captured === null) {
             return { paneId, content: "", ok: false, error: "failed to capture terminal pane" };
         }
-        const { content, truncated } = clampCaptureTail(captured);
-        return { paneId, content, ok: true, ...(truncated ? { truncated: true } : {}) };
+        return formatSnapshotResult(paneId, captured, ifNoneMatch);
     }
     const execTmux = deps.execTmux ?? defaultExecTmux;
     try {
         const captured = await execTmux(["capture-pane", "-p", "-t", target.session, "-S", `-${lines}`], 4_000);
-        const { content, truncated } = clampCaptureTail(captured);
-        return { paneId, content, ok: true, ...(truncated ? { truncated: true } : {}) };
+        return formatSnapshotResult(paneId, captured, ifNoneMatch);
     }
     catch (e) {
         return { paneId, content: "", ok: false, error: e instanceof Error ? e.message : String(e) };

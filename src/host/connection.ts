@@ -388,6 +388,7 @@ export class HostConnection {
               paneId: String(d.paneId ?? ""),
               backend: typeof d.backend === "string" ? d.backend : undefined,
               lines: typeof d.lines === "number" ? d.lines : undefined,
+              ifNoneMatch: typeof d.ifNoneMatch === "string" ? d.ifNoneMatch : undefined,
             },
             {
               redactContent: !!this.o.redactContent,

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { MultiplexerAdapter } from "./bridge/multiplexer.ts";
@@ -41,6 +42,7 @@ export interface HostTermSnapshotRequest {
   paneId: string;
   backend?: string;
   lines?: number;
+  ifNoneMatch?: string;
 }
 
 export interface HostTermSnapshotResult {
@@ -48,6 +50,8 @@ export interface HostTermSnapshotResult {
   content: string;
   ok: boolean;
   truncated?: boolean;
+  etag?: string;
+  unchanged?: boolean;
   error?: string;
 }
 
@@ -137,6 +141,23 @@ function resolveManagedTarget(
   throw new HostError("not_found", "unknown or unmanaged terminal pane");
 }
 
+function computeSnapshotEtag(content: string): string {
+  return crypto.createHash("sha256").update(content, "utf8").digest("hex").slice(0, 16);
+}
+
+function formatSnapshotResult(
+  paneId: string,
+  captured: string,
+  ifNoneMatch: string | undefined,
+): HostTermSnapshotResult {
+  const { content, truncated } = clampCaptureTail(captured);
+  const etag = computeSnapshotEtag(content);
+  if (ifNoneMatch && ifNoneMatch === etag) {
+    return { paneId, content: "", ok: true, etag, unchanged: true };
+  }
+  return { paneId, content, ok: true, etag, ...(truncated ? { truncated: true } : {}) };
+}
+
 export async function snapshotHostTerminal(
   req: HostTermSnapshotRequest,
   deps: HostTerminalDeps,
@@ -146,6 +167,7 @@ export async function snapshotHostTerminal(
   }
   const paneId = validatePaneId(req.paneId);
   const lines = Math.max(10, Math.min(500, Math.floor(req.lines ?? 120)));
+  const ifNoneMatch = typeof req.ifNoneMatch === "string" && req.ifNoneMatch.trim() ? req.ifNoneMatch.trim().slice(0, 64) : undefined;
   const target = resolveManagedTarget(paneId, req.backend, deps);
 
   if (target.kind === "adapter") {
@@ -153,15 +175,13 @@ export async function snapshotHostTerminal(
     if (captured === null) {
       return { paneId, content: "", ok: false, error: "failed to capture terminal pane" };
     }
-    const { content, truncated } = clampCaptureTail(captured);
-    return { paneId, content, ok: true, ...(truncated ? { truncated: true } : {}) };
+    return formatSnapshotResult(paneId, captured, ifNoneMatch);
   }
 
   const execTmux = deps.execTmux ?? defaultExecTmux;
   try {
     const captured = await execTmux(["capture-pane", "-p", "-t", target.session, "-S", `-${lines}`], 4_000);
-    const { content, truncated } = clampCaptureTail(captured);
-    return { paneId, content, ok: true, ...(truncated ? { truncated: true } : {}) };
+    return formatSnapshotResult(paneId, captured, ifNoneMatch);
   } catch (e) {
     return { paneId, content: "", ok: false, error: e instanceof Error ? e.message : String(e) };
   }
