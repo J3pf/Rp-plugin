@@ -344,6 +344,14 @@ export class HostConnection {
                 case "host.herdr_layout":
                     return reply("host.herdr_layout.result", await this.o.manager.herdrLayout());
                 case "host.spawn": {
+                    const wt = d.worktree && typeof d.worktree === "object" && typeof d.worktree.branch === "string"
+                        ? {
+                            branch: d.worktree.branch,
+                            ...(typeof d.worktree.baseRef === "string" && d.worktree.baseRef.trim()
+                                ? { baseRef: d.worktree.baseRef.trim() }
+                                : {}),
+                        }
+                        : undefined;
                     const rec = await this.o.manager.spawn({
                         cwd: String(d.cwd ?? ""),
                         name: typeof d.name === "string" ? d.name : undefined,
@@ -351,6 +359,7 @@ export class HostConnection {
                         backend: ["herdr", "rex", "tmux", "wt", "console"].includes(d.backend) ? d.backend : undefined,
                         herdrTarget: parseTarget(d.herdrTarget),
                         sessionId: typeof d.sessionId === "string" && d.sessionId.trim() ? d.sessionId.trim() : undefined,
+                        ...(wt ? { worktree: wt } : {}),
                     });
                     return reply("host.spawned", {
                         spawnId: rec.spawnId,
@@ -358,6 +367,7 @@ export class HostConnection {
                         herdr: rec.herdr?.paneId ? { workspaceId: rec.herdr.workspaceId ?? "", paneId: rec.herdr.paneId } : null,
                         tmuxSession: rec.tmuxSession,
                         ...(rec.rex ? { rex: rec.rex } : {}),
+                        ...(rec.worktreePath ? { worktreePath: rec.worktreePath, worktreeBranch: rec.worktreeBranch ?? null } : {}),
                     });
                 }
                 case "host.kill":

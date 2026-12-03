@@ -1,0 +1,94 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { normalizeHostConfig } from "../src/host/config.ts";
+import { createGitWorktree } from "../src/host/git.ts";
+import { HostManager } from "../src/host/manager.ts";
+import { HostError, validateGitRefName } from "../src/host/validate.ts";
+
+const tempDirs: string[] = [];
+function makeTmp(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function initGitRepo(dir: string): void {
+  fs.mkdirSync(dir, { recursive: true });
+  execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "pipe" });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "pipe" });
+  execFileSync("git", ["config", "user.name", "Tester"], { cwd: dir, stdio: "pipe" });
+  fs.writeFileSync(path.join(dir, "README.md"), "# repo\n");
+  execFileSync("git", ["add", "README.md"], { cwd: dir, stdio: "pipe" });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "pipe" });
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("git worktree spawn", () => {
+  it("validates git branch and baseRef names strictly against injection", () => {
+    expect(validateGitRefName("feat/my-branch_1")).toBe("feat/my-branch_1");
+    expect(validateGitRefName("main")).toBe("main");
+
+    for (const bad of ["", "   ", "-flag", "--exec=sh", "../evil", "a..b", "foo.lock", "a//b", "a b", "foo@{0}", "bar/", ".hidden"]) {
+      expect(() => validateGitRefName(bad)).toThrow(HostError);
+    }
+  });
+
+  it("creates an isolated worktree inside allowed roots and spawns agent inside it", async () => {
+    const root = makeTmp("rp-wt-root-");
+    const repoDir = path.join(root, "my-app");
+    initGitRepo(repoDir);
+    const cfg = normalizeHostConfig({ roots: [root], backend: "tmux" });
+
+    const created = await createGitWorktree(cfg, repoDir, { branch: "feat/isolated-wt", baseRef: "main" });
+    expect(created.branch).toBe("feat/isolated-wt");
+    expect(created.worktreePath.startsWith(fs.realpathSync(root))).toBe(true);
+    expect(fs.existsSync(path.join(created.worktreePath, "README.md"))).toBe(true);
+
+    // Branch inside worktree matches requested name
+    const currentBranch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+      cwd: created.worktreePath,
+      encoding: "utf8",
+    }).trim();
+    expect(currentBranch).toBe("feat/isolated-wt");
+
+    // Duplicate branch fails cleanly with HostError
+    await expect(createGitWorktree(cfg, repoDir, { branch: "feat/isolated-wt" })).rejects.toThrow(/already exists/i);
+
+    // Non-git dir fails cleanly
+    const plainDir = path.join(root, "plain");
+    fs.mkdirSync(plainDir);
+    await expect(createGitWorktree(cfg, plainDir, { branch: "feat/x" })).rejects.toThrow(/not a git repository/i);
+
+    // HostManager.spawn passes the new worktree path to backend and returns worktreePath/worktreeBranch
+    let spawnedCwd = "";
+    const mgr = new HostManager(cfg, {
+      storeFile: path.join(root, "spawns.json"),
+      run: async (cmd, args) => {
+        if (cmd === "tmux" && args[0] === "-V") return { code: 0, stdout: "tmux 3.4\n", stderr: "" };
+        if (cmd === "tmux" && args[0] === "new-session") {
+          const cIdx = args.indexOf("-c");
+          if (cIdx >= 0) spawnedCwd = args[cIdx + 1] ?? "";
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        return { code: 1, stdout: "", stderr: "unavailable" };
+      },
+    });
+    const rec = await mgr.spawn({
+      cwd: repoDir,
+      backend: "tmux",
+      worktree: { branch: "feat/from-manager" },
+    });
+    expect(rec.worktreeBranch).toBe("feat/from-manager");
+    expect(rec.worktreePath).toBeTruthy();
+    expect(spawnedCwd).toBe(rec.worktreePath);
+    expect(fs.existsSync(path.join(rec.worktreePath!, "README.md"))).toBe(true);
+  });
+});

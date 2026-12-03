@@ -10,6 +10,7 @@ import { TmuxBackend } from "./backends/tmux.js";
 import { ConsoleBackend, WindowsTerminalBackend } from "./backends/windows.js";
 import { run as realRun } from "./runner.js";
 import { HostError, isExternalCliLauncher, resolveLauncher, resolveWithinRoots, sanitizeLabel, validatePaneId, validateSessionId, validateSpawnId } from "./validate.js";
+import { createGitWorktree } from "./git.js";
 import { QuotaCollector } from "./quota.js";
 export class HostManager {
     cfg;
@@ -126,17 +127,29 @@ export class HostManager {
         }
     }
     async spawn(p) {
-        const cwd = resolveWithinRoots(this.cfg, p.cwd);
+        let cwd = resolveWithinRoots(this.cfg, p.cwd);
         const launcher = resolveLauncher(this.cfg, p.launcher);
-        const name = sanitizeLabel(p.name, path.basename(cwd) || "agent");
         const backendName = await this.resolveBackend(p.backend);
         if (p.herdrTarget && backendName !== "herdr")
             throw new HostError("bad_request", "herdrTarget requires the herdr backend");
+        let worktreePath = null;
+        let worktreeBranch = null;
+        if (p.worktree) {
+            const created = await createGitWorktree(this.cfg, cwd, p.worktree);
+            cwd = created.worktreePath;
+            worktreePath = created.worktreePath;
+            worktreeBranch = created.branch;
+        }
+        const name = sanitizeLabel(p.name, worktreeBranch ? `${path.basename(p.cwd)}@${worktreeBranch}` : path.basename(cwd) || "agent");
         const spawnId = newId();
         const sessionId = p.sessionId ? validateSessionId(p.sessionId) : undefined;
         const isExternalCli = isExternalCliLauncher(splitCommand(launcher.command));
         const launcherCommand = sessionId && !isExternalCli ? `${launcher.command} --session ${sessionId}` : launcher.command;
-        const rec = await this.backends[backendName].spawn({ cwd, name, launcherCommand, spawnId, herdrTarget: p.herdrTarget, sessionId });
+        const spawned = await this.backends[backendName].spawn({ cwd, name, launcherCommand, spawnId, herdrTarget: p.herdrTarget, sessionId });
+        const rec = {
+            ...spawned,
+            ...(worktreePath ? { worktreePath, worktreeBranch } : {}),
+        };
         this.records.set(spawnId, rec);
         this.trimRecords();
         this.save();
