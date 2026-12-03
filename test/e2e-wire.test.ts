@@ -230,7 +230,7 @@ describe("sealed content on the wire", () => {
 
     // Only when the pinned key comes back does the latch re-arm, and the retry is sealed, not clear.
     relay.deliver(envelope("agent.welcome", keyed(pinnedKey)));
-    await waitFor(() => logs.some((m) => m.includes("re-arming")));
+    await waitFor(() => logs.some((m) => m.includes("re-arming"))).catch((e) => { throw new Error(`${e.message} [rearm-order] condition=pinned-enc1-rearm-never-logged | tests-before-in-file=seals-in-order,aborts-instead-of-clear,pinned-key-changed | welcomes=${relay!.all.filter((x) => x.t === "agent.welcome").length} issues=${JSON.stringify(sealer.issues())} failures=${failures.length} logs=${logs.length}`); });
     conn.send("prompt.open", prompt("P3"));
     await waitFor(() => relay!.all.some((e) => e.t === "prompt.open"));
     const sent = relay.all.filter((e) => e.t === "prompt.open");
