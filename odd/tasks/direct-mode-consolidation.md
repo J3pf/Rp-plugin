@@ -1,0 +1,96 @@
+# Direct-mode consolidation (`feat/modo-directo` -> `main`)
+
+Integrate the unfinished direct-connection feature branch into `origin/main` of the Pi extension and host
+daemon, then make every other local branch prove a disposition. Second in the RP integration order: this
+package consumes the relay wire protocol, so its integration follows Rp-relay's `main`.
+Phase 1 is discovery only; source integration starts in Phase 2.
+
+## Specs
+
+S1. Base the work on the remote default branch, never on the stale local one: "debemos pararnos en main o
+    la rama principal remota de cada proyecto".
+S2. Bring what the remote does not have yet: "traer los cambios que no tengamos en el remoto".
+S3. The feature to consolidate is the direct-connection work: "actualizar y mejorar la rama de conexion mas
+    directa" / "teniamos una funcionalidad en construccion pero nuestro equipo tuvo que subir ajustes y
+    estas ramas de mejora y facilidad de conexion quedaron atras".
+S4. Every branch whose commits are outside `origin/main` gets a proven disposition: "Scope: EVERY branch
+    with commits outside origin/main must receive a proven disposition. Consolidate real product work into
+    main; archive experiments with a written reason. Nothing left unclassified." Allowed values are exactly
+    MERGE, SUPERSEDED, ARCHIVE. SUPERSEDED must name the main commits that already implement it; ARCHIVE
+    must state what the branch was and why production must not take it.
+S5. Validation gates consolidation and release: "luego de que quede validado que todo quedo correcto". The
+    repository floor is `npm run typecheck && npm test` (Rp-plugin `AGENTS.md`, "Verification Before Turn
+    End"), plus `git diff --exit-code -- dist` because `dist/` is committed (CI `check` job, ci.yml:19).
+S6. Phase 1 is discovery only: "This phase (Phase 1) is DISCOVERY ONLY: no source edits, no commits, no
+    merges, no rebases, no pushes, no tags, no branch deletions, no releases." The ODD document is "the only
+    write allowed in this phase".
+S7. Onboarding is explicitly excluded from this repository's phases: the app "also gets a full guided
+    onboarding ... That is a LATER phase, not yours now (relay/plugin agents: not your scope at all)."
+S8. Integration must not break the live install ritual: the clone is tested locally, the release is
+    published, the local path is unregistered, and the package is installed from git at the tag
+    (workspace `AGENTS.md` §4-§5). A local path entry in `settings.json` blocks the release from arriving.
+S9. `/rp` subcommand surface changes require help text and docs: a new subcommand must appear in the
+    registration description, the unknown-subcommand usage list, and `README.md` / `docs`.
+S10. Wire compatibility is binding: `src/shared/protocol.ts` must stay compatible with the canonical
+    schemas in `J3pf/Rp-relay` (`packages/protocol/`, `docs/PROTOCOLO.md`) and with
+    `test/contract.test.ts` plus `test/fixtures/protocol/*.json`.
+S11. Every claim in the reports needs its command and real output; "Do not trust my numbers below: re-derive
+    them and explicitly confirm or correct each one."
+S13. Pre-release reds are a product unit, not a test-relaxation unit: "file-export is not just a test red: if the
+    guarded-file-export validator rejects a legitimate path on macOS, then file export is broken for real users on
+    a supported platform. Treat it as a product bug with a test, not as a test to relax." The report must say
+    whether the defect is macOS-only or platform-general.
+S14. The SIGTERM->SIGKILL escalation must be resolved with evidence: "either the escalation is genuinely broken or
+    the test's expectation encodes an environment assumption. You may fix the expectation ONLY with proof that the
+    behaviour is correct; you may not delete the test or loosen it to pass."
+S15. `test/rex-bridge.test.ts` stays "unverified", never "failed": it is unrunnable on this machine on both trees.
+S12. Technical artifacts (code, comments, commit messages, this document) are English. User-facing plugin
+    copy keeps the repository's existing Spanish convention (`src/extension/commands.ts` messages).
+
+## Tasks
+
+T1.  | S1      | inline  | reconcile local `main` (15 behind) to `origin/main` @ fc3c314 before any integration; commit: n/a (fast-forward only).
+T2.  | S2,S3   | inline  | integrate `feat/modo-directo` (5 commits, +4252/-16) onto `origin/main`; commit: merge commit `4b7240c`.
+T3.  | S3,S5   | inline  | resolve the 3 real source conflicts (`src/extension/commands.ts`, `src/extension/runtime.ts`, `src/host/main.ts`) plus `CHANGELOG.md`; regenerate `dist/`; commit: `4b7240c`.
+T4.  | S4      | inline  | record MERGE/SUPERSEDED/ARCHIVE per branch with evidence; delete or archive after owner approval; commit: `<pending>` (doc only).
+T5.  | S5      | inline  | `npm install && npm run typecheck && npm test` on the integrated tree; commit: none.
+T6.  | S5,S8   | inline  | commit rebuilt `dist/` and prove `git diff --exit-code -- dist`; commit: `<pending>`.
+T7.  | S9      | inline  | add `/rp serve` help text and doc surfaces (`SERVE_USAGE`, `--relay-path`/`--relay-command` forwarding, `README.md`, `docs/INSTALACION.md`); commit: `4b7240c`.
+T8.  | S10     | inline  | prove `caps?: string[]` in `AgentHelloBody` is accepted by the relay validator and contract fixtures; no fixture changed, so no commit.
+T9.  | S5,S8   | inline  | local Pi smoke test of the built clone per workspace `AGENTS.md` §4 (`pi install <clone>`, `/rp doctor`, `/rp test`), then unregister; commit: none.
+T10. | S5,S8   | inline  | release `0.7.0`: bump `package.json`, `CHANGELOG.md` Unreleased -> `[0.7.0]`, tag `v0.7.0`, `gh release create`; commit: `<pending>`.
+T11. | S4      | inline  | reconcile the two `modo-directo` refs (`feat/*`, `backup/*`) after the merge lands; commit: n/a.
+T13. | S13     | writer  | accept an absolute path whose lexical form differs from its realpath (symlinked ancestor) in `resolveFileWithinRoots`, with a platform-independent RED test; commit: `<pending>`.
+T14. | S14     | inline  | resolve W-13 with evidence and fix the real defect or prove the test's assumption wrong; commit: `<pending>`.
+T12. | S11,S12 | inline  | report the verified outcome with real command output; commit: none.
+
+## Log
+
+L1 (owner intent, verbatim):
+"Intencion: actualizar y mejorar la rama de conexion mas directa. Detalles: Tenemos 3 proyectos que juntos componen a RP y teniamos una funcionalidad en construccion pero nuestro equipo tuvo que subir ajustes y estas ramas de mejora y facilidad de conexion quedaron atras, debemos pararnos en main o la rama principal remota de cada proyecto y traer los cambios que no tengamos en el remoto pero con el plus de que luego de que quede validado que todo quedo correcto, se debe mejorar el onbording de la app, para que este lista para salir a produccion."
+
+L2 (owner decisions, verbatim): "Scope: EVERY branch with commits outside origin/main must receive a proven disposition. Consolidate real product work into main; archive experiments with a written reason. Nothing left unclassified." / "The app also gets a full guided onboarding (welcome -> pair via v2 QR -> pick project -> first chat) plus a production checklist. That is a LATER phase, not yours now (relay/plugin agents: not your scope at all)."
+
+L3 (Phase 1 constraints, verbatim): "This phase (Phase 1) is DISCOVERY ONLY: no source edits, no commits, no merges, no rebases, no pushes, no tags, no branch deletions, no releases. If you think you must change something, report it instead." / "Every claim needs evidence: the exact command and its real output excerpt." / "Technical artifacts (doc, commits, code) in English." / "Do not trust my numbers below: re-derive them and explicitly confirm or correct each one."
+
+L4 (measured evidence, 2026-12-03, `git fetch --all --prune` then `git rev-list --left-right --count`):
+- local `main` @ 975d408, `git status --porcelain -uall | wc -l` = 0, `git stash list | wc -l` = 0, one worktree, but `origin/main...main` = `15 0`: local main is **15 behind**, not level with origin/main. Correction to the handoff.
+- `origin/main` @ fc3c314 = `chore(release): v0.6.0` line; `package.json` version at `origin/main` is `0.6.0`, tag `v0.6.0` (8fe45e9) is an ancestor.
+- `feat/modo-directo` @ d1e5bc5 = `backup/modo-directo`; `origin/main...feat/modo-directo` = `66 5`; merge-base 50e3a3b (2026-10-29 07:12:24 -0500); `git diff --shortstat origin/main...feat/modo-directo` = `46 files changed, 4252 insertions(+), 16 deletions(-)`; `git cherry -v` = 5 lines all `+` (none merged by patch-id).
+- `origin/feat/host-autostart` (3e6f9d9), `feat/roots-resilience` (8cafbb6), `fix/commit-dist-for-git-install` (993c026), `fix/default-roots-autodetect` (060c950), `fix/quota-piquota-resolution` (b22c9ea): `git merge-base --is-ancestor <ref> origin/main` = YES for all five (fully contained).
+- `git merge-tree --write-tree --name-only origin/main feat/modo-directo` exit 1, conflicts: `CHANGELOG.md`, `dist/extension/commands.js`, `dist/extension/runtime.js`, `dist/host/main.js`, `src/extension/commands.ts`, `src/extension/runtime.ts`, `src/host/main.ts`.
+- History convention: `git log --merges -3 origin/main` = 826d749 / 59315bd / 10d93bc (2026-10-15), subjects `feat(mesh): merge feat/agent-mesh into main`; 3 merge commits in the last 100, 0 PR-suffixed subjects. Feature branches land via an explicit merge commit; day-to-day work is linear.
+- Delta `src/shared/protocol.ts` = `caps?: string[]` on `AgentHelloBody` only; `PROTOCOL_VERSION` stays 1; no fixture or contract-test change.
+
+L5 (decision recorded, Phase 1): no source mutation and no repository mutation of any kind this phase besides this file; the conflict proof uses read-only `git merge-tree --write-tree`, which materializes objects but touches no worktree, branch, or index.
+
+L6 (authority chain): questions for the owner are addressed to the orchestrator session `01a23a52-5c04`; anything resolvable from the repository is decided and recorded here instead.
+
+L7 (Phase 2A execution, T1-T3 + T7, 2026-12-03):
+- `git merge --ff-only origin/main` -> main at `fc3c314`; `git merge --no-ff feat/modo-directo`. Conflicts materialized exactly as merge-tree predicted (7 paths) plus one auto-merged `test/commands.test.ts`.
+- Conflict decisions: (a) `src/extension/commands.ts` imports — kept main's `GATE_MODES` import from `./config.ts` (main moved it there; the branch still declared a local `const GATE_MODES`), kept the branch's `direct.ts`/`host-config`/`serve` imports, merged `configDir` into the existing `../shared/platform.ts` import, and kept both `GENTLE_RANGE` and `gentleRangeLabel` from `compat.ts` since main exports both. (b) `commands.ts` subcommand table — kept `PLUGIN_GIT_SOURCE` (main-only) plus the branch's `VALUE_FLAGS` and `serve` entry, dropped the branch's duplicate `GATE_MODES`. (c) `src/extension/runtime.ts` — dropped the branch's unused `node:path`/`node:child_process` imports, and merged `onWelcome` to both update the device directory and keep main's `sendSnapshot(true, w.lastSeq)` sequence argument. (d) `src/host/main.ts` — kept main's lazy `await import` convention (only the `serve` stack is imported eagerly because `parseServeArgs` validates against `TUNNEL_PROVIDERS` at module scope; `loadHostConfig` is imported lazily inside the `serve` case like every other command), kept main's inbox-cleanup helpers alongside the branch's `MainDeps`/`waitForStopSignal`/`parseServeArgs`, and merged the CLI header to list `serve | doctor | roots`. (e) `dist/*` regenerated by `npm run build`, never hand-merged.
+- Extra type break caused by the merge (not a conflict): `test/perf-bridge.test.ts` built a `HostConfig` literal without the new required `serve` field -> spread `DEFAULT_HOST_CONFIG` instead of adding one field, so the next added field cannot break it again.
+- T7: `/rp serve help` prints a usage block (`SERVE_USAGE`) covering `--funnel` vs `--tunnel`, `--data-dir`, `--name`/`--context`, `--relay-path`, `--relay-command`, and warns that `--tunnel none` is local-only; `--relay-path`/`--relay-command` were being parsed and silently dropped, now forwarded to `startDirectMode`. Two RED tests added first (both failed: usage never printed, overrides arrived as `null`), both GREEN after the fix. `docs/INSTALACION.md` gained a "Modo directo" section and `README.md` gained the two override lines plus `/rp serve help`.
+- Verification: `npm run typecheck` clean; `npm run build` clean; `node bin/rp-host.mjs --help` exit 0 with the serve block; `npm pack --dry-run` ok (165 files); per-file suite run over 41 of 42 test files: **621 passed, 2 failed**.
+- The two failures are pre-existing, proven by differential run in a throwaway `git worktree` at `origin/main` (removed afterwards): `test/file-export.test.ts` fails identically on base (`1 failed | 3 passed`, `Error: file path is outside the agent workspace` at `src/host/validate.ts:236`), and `test/host-hardening.test.ts` W-13 fails identically on base (`expected 1 to be -1`). Neither file is touched by this merge.
+- `test/rex-bridge.test.ts` cannot run on this machine: each invocation gets SIGTERM'd (exit 143) before any test prints, with the default forks pool, with `--pool=threads`, and inside its own session. The same kill happens on `origin/main` in a throwaway worktree, so it is environmental and pre-existing, not caused by this merge. It is unverified locally and covered by CI's `matrix` job.
