@@ -111,3 +111,46 @@ the latch is a latch and not a one-shot.
 
 **S32 boundary, named not omitted:** new coverage waits on conditions; the pre-existing 50/200 ms
 sleeps stay, because they pass consistently and rewriting them widens a security diff past its value.
+
+## Log (post-review correction, 2026-12-03)
+
+**L20 — the corrective delta was reviewed, and the gate disagreed with CI.** `main` = `ca13981`
+(`5c94ff4..ca13981`, 8 files, +213/−37). Three defects from the delta review of `5c94ff4`:
+R1-001 (a failed first-use pin write failed **open**: no devices, no issues, caps still `enc1`,
+plaintext on the wire, and a notice claiming the opposite) and R4-002 (the S30 re-arm cleared the
+latch **before** the directory was recomputed, so a keyless welcome restored clear sending) are both
+**real and fixed**; R3-001 (`/rp device trust|re-pair` never executes) is **disproved** — `const sub =
+tokens.shift()` at `commands.ts:71` already consumed `device`, and two user-shaped tests pass on the
+unfixed tree and stay as the guard.
+
+**L21 — the wire test for the re-arm was REWRITTEN, not relaxed.** It now proves mismatch → keyless
+welcome does not clear → wire empty → pinned key returns → re-arm → sealed retry. The old assertion
+(a changed-key welcome re-arms) encoded precisely the downgrade R4-002 found. Reverting it re-opens
+the downgrade.
+
+**L22 — a test that has only ever been run warm is not a passing test.** L29 established that a
+small-set green is not evidence; this adds the warm tree. The cold-clone gate failed where CI was
+green: `test/e2e-wire.test.ts > re-arms only when a pinned enc1 peer is available again` times out
+(3015 ms) inside the full suite in a fresh clone while passing as a file in a warm worktree, and
+passing in CI's full suite. Order- or load-dependence, not a wrong waiter in isolation. **No tag.**
+The gate is the only place this distinction gets made, and it earned its cost by disagreeing.
+
+**L23 — `rex-bridge` was excluded from the gate, not characterised — a gap.** Symptom: SIGTERM
+(exit 143) in the warm worktree. Never run on both trees, so its "identical before and after" test
+does not exist. Written as a gap, not as "environmental".
+
+**L24 — T27 precondition, applied and recorded.** Never run a workspace-projected review while the
+checkout is parked: `baseRef` + `committedOnly` take the base from the range and the candidate from
+the worktree HEAD, and a parked checkout silently produces an **inverted** diff (`review-15e42774…`
+returned twelve CRITICALs that were true statements about the pre-fix code). Verify `HEAD` equals the
+intended candidate before inspect, every time.
+
+**L25 — lineage labels.** `review-15e42774526374d2` void by inverted projection (tree evidence first,
+not the finding count). `review-94f49d488834ccae` **superseded-by-correction**, output: R1-001 and
+R4-002, the only two real findings a review produced tonight. `review-09382ae7224eeb2d` open and
+unspent on the delta `5c94ff4..ca13981`.
+
+**Next session, in order:** (1) one line of instrumentation on that test **with ordering context**
+(which conditions never fires, and which tests preceded it in the file) — diagnosis only; (2) run
+`rex-bridge` on both trees and characterise or abandon it explicitly; (3) fix what (1) names with RED
+observed in a **cold clone**, never a warm worktree; (4) then the delta lineage.
