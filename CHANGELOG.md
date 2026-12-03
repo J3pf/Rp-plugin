@@ -5,6 +5,33 @@ All notable changes to `@j3pf/pi-rp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+`rp-host serve`: modo directo, un relay embebido detrás de un túnel automático, sin servidor propio.
+
+### Added
+- **`rp-host serve` levanta un relay embebido detrás de un túnel** y publica su URL en una línea JSON (`publicUrl`, `port`, `dataDir`, `tunnel`) lista para pintar el QR de emparejamiento. El relay corre como **proceso hijo** porque `better-sqlite3` es nativo y no debe entrar como dependencia de una extensión de Pi; el túnel es el segundo proceso hijo, supervisado.
+- **Dos proveedores de túnel**: `cloudflared` (quick tunnel, sin cuenta ni dominio) y `tailscale` (Funnel, usando el DNS del propio nodo). `--tunnel none` deja el relay sólo en loopback para pruebas locales.
+- **Supervisor de procesos hijo reutilizable** (`src/host/serve/supervisor.ts`): líneas de log con prefijo, `waitForLine` para esperar la URL del túnel, reinicio con backoff exponencial y tope de intentos, y apagado determinista que nunca deja huérfanos. Un binario ausente es fatal de inmediato, sin reintentos.
+- **`serve` en `host.json`** (`tunnel`, `relayCommand`, `relayPath`, `dataDir`) con overrides por entorno `RP_SERVE_TUNNEL`, `RP_SERVE_RELAY_COMMAND`, `RP_SERVE_DATA_DIR`. El relay puede llegar del PATH (`rp-relay`) o de un `--relay-path` concreto.
+
+### Added (T6 — `/rp serve`)
+- **`/rp serve [--funnel|--tunnel cloudflared|tailscale|none]`**: levanta el relay embebido detrás del túnel, empareja esta PC contra él por **loopback** (nunca a través del túnel) y pinta el QR v2 `rp://pair?u=&c=&k=direct&f=&n=` en la conversación. El QR lo dibuja el CLI del relay, así que el plugin no gana `qrcode-terminal` como dependencia.
+- **Identidad de máquina P-256** en `<data-dir>/machine.key` (permisos `600`), con huella `keyId` = 22 caracteres de base64url(SHA-256(SPKI DER)). Un fichero corrupto **no** se regenera en silencio: regenerar invalidaría todos los pines y todo el contenido sellado.
+- **Emparejamiento persistente**: `machine.json` (600) guarda `machineId`/`machineToken`/`keyId`, así un reinicio no re-empareja la PC y un cambio de URL del túnel sólo obliga a re-escanear el QR en el móvil (aviso explícito).
+- **`/rp status`** muestra el endpoint directo y la huella; `/rp off` y `/rp unpair` apagan el stack y borran el estado directo.
+- `rp-relay pair device|machine --json` y `rp-relay qr <texto>`: salida legible por máquina y QR de cualquier texto, para que el plugin componga el QR v2 sin dependencias nuevas.
+
+### Added (T7 — cifrado del lado PC)
+- **Contenido sellado de extremo a extremo** en `src/shared/e2e/`: derivación `ECDH P-256` + `HKDF-SHA256` (salt = SHA-256 de los dos `keyId` ordenados, `info = "rp-e2e-v1"`) y `AES-256-GCM` con AAD atada a emisor, tipo e id. Byte-compatible con `@j3pf/rp-protocol` (probado contra un vector fijo: misma clave, abre lo que sella el relay y re-sella al mismo ciphertext).
+- **Sellado en el punto único del cable** (`Connection.send`): `prompt.open`, `prompt.settled`, `agent.event` y `agent.snapshot` se sellan en una cadena que preserva el orden de llamada, así `prompt.settled` nunca adelanta a su `prompt.open`. Ids, tipos, `kind`, `category`, `danger` y horas siguen legibles para que el relay enrute.
+- **Push con contenido por dispositivo**: `prompt.open.push = [{deviceId, body}]`, una copia sellada por dispositivo con AAD (`t="push"`, `id=promptId`), de modo que la notificación conserva título, agente, máquina y opciones sin que el relay lea nada.
+- **Directorio de dispositivos** desde `agent.welcome.devices` y `caps: ["enc1"]` en `agent.hello`. La clave de máquina vive en `machine.key` junto a la config de RP (o junto a `RP_CONFIG`), compartida por el modo relay y el modo directo: una sola huella por PC.
+- Degradación explícita: sin claves de dispositivo, o con más de un dispositivo `enc1`, el contenido conversacional viaja en claro y se dice; nunca se sella para uno y se deja ilegible para otro.
+
+### Notes
+- El relay embebido se configura con perfil `single-host`, `backup.enabled: false` y `publicUrl` del túnel, en `<data-dir>/relay.json` con permisos `600`. Verificado contra `@j3pf/rp-relay` real: arranca, responde `/healthz` y se apaga sin dejar procesos.
+
 ## [0.6.0] - 2026-12-02
 
 Superlogical Rex backend support, live dev-server port publishing, guarded PC-to-mobile file export, and `gentle-pi 5.x` test alignment.
@@ -121,33 +148,6 @@ Active task streaming, interactive `/term` pane peek, automated Git dirty refres
 - **Reconnect Snapshot Elision**: Skips redundant full transcript snapshots upon reconnect if the relay sequence has not diverged.
 - **WebSocket Permessage-Deflate**: Negotiates RFC 7692 deflate compression with 1KB threshold.
 - **Adaptive Discovery Polling**: Backs off discovery polling frequency when agents are idle, conserving CPU and disk I/O.
-
-## [Unreleased]
-
-`rp-host serve`: modo directo, un relay embebido detrás de un túnel automático, sin servidor propio.
-
-### Added
-- **`rp-host serve` levanta un relay embebido detrás de un túnel** y publica su URL en una línea JSON (`publicUrl`, `port`, `dataDir`, `tunnel`) lista para pintar el QR de emparejamiento. El relay corre como **proceso hijo** porque `better-sqlite3` es nativo y no debe entrar como dependencia de una extensión de Pi; el túnel es el segundo proceso hijo, supervisado.
-- **Dos proveedores de túnel**: `cloudflared` (quick tunnel, sin cuenta ni dominio) y `tailscale` (Funnel, usando el DNS del propio nodo). `--tunnel none` deja el relay sólo en loopback para pruebas locales.
-- **Supervisor de procesos hijo reutilizable** (`src/host/serve/supervisor.ts`): líneas de log con prefijo, `waitForLine` para esperar la URL del túnel, reinicio con backoff exponencial y tope de intentos, y apagado determinista que nunca deja huérfanos. Un binario ausente es fatal de inmediato, sin reintentos.
-- **`serve` en `host.json`** (`tunnel`, `relayCommand`, `relayPath`, `dataDir`) con overrides por entorno `RP_SERVE_TUNNEL`, `RP_SERVE_RELAY_COMMAND`, `RP_SERVE_DATA_DIR`. El relay puede llegar del PATH (`rp-relay`) o de un `--relay-path` concreto.
-
-### Added (T6 — `/rp serve`)
-- **`/rp serve [--funnel|--tunnel cloudflared|tailscale|none]`**: levanta el relay embebido detrás del túnel, empareja esta PC contra él por **loopback** (nunca a través del túnel) y pinta el QR v2 `rp://pair?u=&c=&k=direct&f=&n=` en la conversación. El QR lo dibuja el CLI del relay, así que el plugin no gana `qrcode-terminal` como dependencia.
-- **Identidad de máquina P-256** en `<data-dir>/machine.key` (permisos `600`), con huella `keyId` = 22 caracteres de base64url(SHA-256(SPKI DER)). Un fichero corrupto **no** se regenera en silencio: regenerar invalidaría todos los pines y todo el contenido sellado.
-- **Emparejamiento persistente**: `machine.json` (600) guarda `machineId`/`machineToken`/`keyId`, así un reinicio no re-empareja la PC y un cambio de URL del túnel sólo obliga a re-escanear el QR en el móvil (aviso explícito).
-- **`/rp status`** muestra el endpoint directo y la huella; `/rp off` y `/rp unpair` apagan el stack y borran el estado directo.
-- `rp-relay pair device|machine --json` y `rp-relay qr <texto>`: salida legible por máquina y QR de cualquier texto, para que el plugin componga el QR v2 sin dependencias nuevas.
-
-### Added (T7 — cifrado del lado PC)
-- **Contenido sellado de extremo a extremo** en `src/shared/e2e/`: derivación `ECDH P-256` + `HKDF-SHA256` (salt = SHA-256 de los dos `keyId` ordenados, `info = "rp-e2e-v1"`) y `AES-256-GCM` con AAD atada a emisor, tipo e id. Byte-compatible con `@j3pf/rp-protocol` (probado contra un vector fijo: misma clave, abre lo que sella el relay y re-sella al mismo ciphertext).
-- **Sellado en el punto único del cable** (`Connection.send`): `prompt.open`, `prompt.settled`, `agent.event` y `agent.snapshot` se sellan en una cadena que preserva el orden de llamada, así `prompt.settled` nunca adelanta a su `prompt.open`. Ids, tipos, `kind`, `category`, `danger` y horas siguen legibles para que el relay enrute.
-- **Push con contenido por dispositivo**: `prompt.open.push = [{deviceId, body}]`, una copia sellada por dispositivo con AAD (`t="push"`, `id=promptId`), de modo que la notificación conserva título, agente, máquina y opciones sin que el relay lea nada.
-- **Directorio de dispositivos** desde `agent.welcome.devices` y `caps: ["enc1"]` en `agent.hello`. La clave de máquina vive en `machine.key` junto a la config de RP (o junto a `RP_CONFIG`), compartida por el modo relay y el modo directo: una sola huella por PC.
-- Degradación explícita: sin claves de dispositivo, o con más de un dispositivo `enc1`, el contenido conversacional viaja en claro y se dice; nunca se sella para uno y se deja ilegible para otro.
-
-### Notes
-- El relay embebido se configura con perfil `single-host`, `backup.enabled: false` y `publicUrl` del túnel, en `<data-dir>/relay.json` con permisos `600`. Verificado contra `@j3pf/rp-relay` real: arranca, responde `/healthz` y se apaga sin dejar procesos.
 
 ## [0.3.5] - 2026-10-29
 
