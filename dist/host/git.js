@@ -731,3 +731,65 @@ export async function removeGitWorktree(cfg, repoCwd, worktreePath, branch) {
     await execGit(repo.repoRoot, ["worktree", "remove", "--force", worktreePath], 10_000, ceilingDirs);
     await execGit(repo.repoRoot, ["branch", "-D", safeBranch], 5_000, ceilingDirs);
 }
+const PROTECTED_BRANCHES = new Set(["main", "master", "HEAD"]);
+/**
+ * Safely removes a RemotePi-managed linked git worktree located directly inside a `.rp-worktrees/`
+ * directory within configured `cfg.roots`. Refuses dirty worktrees unless `force === true`.
+ */
+export async function cleanupHostWorktree(cfg, requestedPath, opts = {}) {
+    const realPath = resolveWithinRoots(cfg, requestedPath);
+    if (path.basename(path.dirname(realPath)) !== ".rp-worktrees") {
+        throw new HostError("bad_request", "only worktrees inside .rp-worktrees/ can be removed");
+    }
+    const dotGit = path.join(realPath, ".git");
+    let isLinkedWorktree = false;
+    try {
+        isLinkedWorktree = fs.lstatSync(dotGit).isFile();
+    }
+    catch {
+        isLinkedWorktree = false;
+    }
+    if (!isLinkedWorktree) {
+        throw new HostError("bad_request", "target path is not a linked git worktree");
+    }
+    const canonicalRoots = canonicalRootsFor(cfg);
+    const ceilingDirs = ceilingDirsFor(cfg, canonicalRoots);
+    const commonRes = await execGit(realPath, ["rev-parse", "--git-common-dir"], 5_000, ceilingDirs);
+    if (commonRes.code !== 0 || !commonRes.stdout.trim()) {
+        throw new HostError("bad_request", commonRes.stderr.trim() || "failed to resolve parent git repository");
+    }
+    let mainRepoRoot;
+    try {
+        const resolvedCommon = fs.realpathSync(path.resolve(realPath, commonRes.stdout.trim()));
+        mainRepoRoot = path.dirname(resolvedCommon);
+    }
+    catch {
+        throw new HostError("bad_request", "parent git repository is outside allowed roots");
+    }
+    if (!canonicalRoots.some((r) => isInside(r, mainRepoRoot))) {
+        throw new HostError("bad_request", "parent git repository is outside allowed roots");
+    }
+    if (!opts.force) {
+        const st = await execGit(realPath, ["status", "--porcelain"], 5_000, ceilingDirs);
+        if (st.code !== 0) {
+            return { ok: false, path: realPath, error: st.stderr.trim() || "failed to check worktree status" };
+        }
+        if (st.stdout.trim().length > 0) {
+            return { ok: false, path: realPath, dirty: true, error: "el worktree tiene cambios sin commitear" };
+        }
+    }
+    const branchRes = await execGit(realPath, ["rev-parse", "--abbrev-ref", "HEAD"], 5_000, ceilingDirs);
+    const branch = branchRes.code === 0 ? branchRes.stdout.trim() : "";
+    const rmArgs = ["worktree", "remove", ...(opts.force ? ["--force"] : []), "--", realPath];
+    const rmRes = await execGit(mainRepoRoot, rmArgs, 15_000, ceilingDirs);
+    if (rmRes.code !== 0) {
+        return { ok: false, path: realPath, error: rmRes.stderr.trim() || "git worktree remove failed" };
+    }
+    let deletedBranch;
+    if (branch && !PROTECTED_BRANCHES.has(branch)) {
+        const delRes = await execGit(mainRepoRoot, ["branch", opts.force ? "-D" : "-d", "--", branch], 5_000, ceilingDirs);
+        if (delRes.code === 0)
+            deletedBranch = branch;
+    }
+    return { ok: true, path: realPath, ...(deletedBranch ? { branch: deletedBranch } : {}) };
+}

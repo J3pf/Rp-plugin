@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { normalizeHostConfig } from "../src/host/config.ts";
-import { createGitWorktree } from "../src/host/git.ts";
+import { cleanupHostWorktree, createGitWorktree } from "../src/host/git.ts";
 import { HostManager } from "../src/host/manager.ts";
 import { HostError, validateGitRefName } from "../src/host/validate.ts";
 
@@ -157,5 +157,36 @@ describe("git worktree spawn", () => {
       encoding: "utf8",
     });
     expect(worktreesList).not.toContain("feat/rolled-back");
+  });
+
+  it("cleans up clean worktrees inside .rp-worktrees, blocks dirty ones unless forced, and rejects non-worktree dirs", async () => {
+    const root = makeTmp("rp-wt-cleanup-");
+    const repoDir = path.join(root, "my-app");
+    initGitRepo(repoDir);
+    const cfg = normalizeHostConfig({ roots: [root] });
+
+    // Non-.rp-worktrees directory is strictly rejected
+    await expect(cleanupHostWorktree(cfg, repoDir)).rejects.toThrow(/\.rp-worktrees/i);
+
+    // Clean worktree is removed along with its branch
+    const cleanWt = await createGitWorktree(cfg, repoDir, { branch: "feat/clean-rm" });
+    const cleanRes = await cleanupHostWorktree(cfg, cleanWt.worktreePath);
+    expect(cleanRes).toEqual({ ok: true, path: cleanWt.worktreePath, branch: "feat/clean-rm" });
+    expect(fs.existsSync(cleanWt.worktreePath)).toBe(false);
+    expect(
+      execFileSync("git", ["branch", "--list", "feat/clean-rm"], { cwd: repoDir, encoding: "utf8" }).trim(),
+    ).toBe("");
+
+    // Dirty worktree is refused when force is false, and removed when force is true
+    const dirtyWt = await createGitWorktree(cfg, repoDir, { branch: "feat/dirty-rm" });
+    fs.writeFileSync(path.join(dirtyWt.worktreePath, "wip.txt"), "uncommitted\n");
+
+    const refused = await cleanupHostWorktree(cfg, dirtyWt.worktreePath, { force: false });
+    expect(refused).toMatchObject({ ok: false, dirty: true });
+    expect(fs.existsSync(dirtyWt.worktreePath)).toBe(true);
+
+    const forced = await cleanupHostWorktree(cfg, dirtyWt.worktreePath, { force: true });
+    expect(forced).toEqual({ ok: true, path: dirtyWt.worktreePath, branch: "feat/dirty-rm" });
+    expect(fs.existsSync(dirtyWt.worktreePath)).toBe(false);
   });
 });

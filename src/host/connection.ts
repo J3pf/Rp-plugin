@@ -9,7 +9,7 @@ import type { HostManager } from "./manager.ts";
 import { HostError, listDirs, validateSessionId } from "./validate.ts";
 import { exportHostFile, type ExportHostFileOptions, type HostFileExportResult } from "./file-export.ts";
 import { listHostFiles, readHostFile } from "./files.ts";
-import { gitDiff, gitDiscard } from "./git.ts";
+import { cleanupHostWorktree, gitDiff, gitDiscard } from "./git.ts";
 import { sendHostTerminalInput, snapshotHostTerminal, type TerminalAdapterResolver, type TerminalPaneResolver } from "./terminal.ts";
 import { handleTunnelHttpRequest, type HostTunnelHttpChunk } from "./tunnel.ts";
 
@@ -475,6 +475,12 @@ export class HostConnection {
           return reply("ack", {});
         case "host.herdr_close":
           return reply("host.herdr_closed", await this.o.manager.herdrClose(d.paneId));
+        case "host.worktree.remove": {
+          const res = await cleanupHostWorktree(this.o.cfg, String(d.path ?? ""), {
+            force: d.force === true,
+          });
+          return reply("host.worktree.remove.result", res);
+        }
         default:
           return;
       }

@@ -7,7 +7,7 @@ import { backoffDelay, errMsg } from "../shared/util.js";
 import { HostError, listDirs, validateSessionId } from "./validate.js";
 import { exportHostFile } from "./file-export.js";
 import { listHostFiles, readHostFile } from "./files.js";
-import { gitDiff, gitDiscard } from "./git.js";
+import { cleanupHostWorktree, gitDiff, gitDiscard } from "./git.js";
 import { sendHostTerminalInput, snapshotHostTerminal } from "./terminal.js";
 import { handleTunnelHttpRequest } from "./tunnel.js";
 const MAX_CONCURRENT_RPCS = 4;
@@ -442,6 +442,12 @@ export class HostConnection {
                     return reply("ack", {});
                 case "host.herdr_close":
                     return reply("host.herdr_closed", await this.o.manager.herdrClose(d.paneId));
+                case "host.worktree.remove": {
+                    const res = await cleanupHostWorktree(this.o.cfg, String(d.path ?? ""), {
+                        force: d.force === true,
+                    });
+                    return reply("host.worktree.remove.result", res);
+                }
                 default:
                     return;
             }
