@@ -6,10 +6,13 @@ import dns from "node:dns/promises";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { createRelayWebSocket, httpRequest, toHttpUrl, toWsUrl } from "../shared/http.ts";
 import { CLOSE } from "../shared/protocol.ts";
-import { piHomes } from "../shared/platform.ts";
+import { configDir, piHomes } from "../shared/platform.ts";
 import { errMsg, splitCommand } from "../shared/util.ts";
 import { GATE_MODES, updateConfigFile, type GateMode, type RpConfig } from "./config.ts";
-import { detectGentleVersion, gentleRangeLabel, gentleVersionSupported, hasGentleAskTools } from "./compat.ts";
+import { setActiveDirect, startDirectMode, stopActiveDirect } from "./direct.ts";
+import { loadHostConfig } from "../host/config.ts";
+import { resolveServeSettings } from "../host/serve/index.ts";
+import { GENTLE_RANGE, detectGentleVersion, gentleRangeLabel, gentleVersionSupported, hasGentleAskTools } from "./compat.ts";
 import type { Runtime } from "./runtime.ts";
 import { promptContext } from "./prompts/classify.ts";
 import type WebSocket from "ws";
@@ -20,11 +23,16 @@ export interface CommandHooks {
   getRuntime(): Runtime | undefined;
   startRuntime(ctx: ExtensionCommandContext): void;
   stopRuntime(): Promise<void>;
+  /** Injected in tests; the real command boots the embedded relay and tunnel. */
+  startDirect?: typeof startDirectMode;
 }
 
 export const PLUGIN_PACKAGE = "@j3pf/pi-rp";
 export const PLUGIN_GIT_SOURCE = "git:github.com/J3pf/Rp-plugin";
-const SUBCOMMANDS = ["pair", "status", "doctor", "on", "off", "gate", "test", "unpair"];
+
+/** Flags that take a value; everything else is a boolean switch. */
+const VALUE_FLAGS = ["name", "context", "tunnel", "data-dir", "relay-path", "relay-command"];
+const SUBCOMMANDS = ["pair", "serve", "status", "doctor", "on", "off", "gate", "test", "unpair"];
 
 /** Split a command line honoring single/double quotes. */
 export const tokenize = splitCommand;
@@ -37,7 +45,7 @@ export function parseFlags(tokens: string[]): { positional: string[]; flags: Rec
     if (t.startsWith("--")) {
       const eq = t.indexOf("=");
       if (eq > 0) flags[t.slice(2, eq)] = t.slice(eq + 1);
-      else if (tokens[i + 1] !== undefined && !tokens[i + 1]!.startsWith("--") && ["name", "context"].includes(t.slice(2))) flags[t.slice(2)] = tokens[++i]!;
+      else if (tokens[i + 1] !== undefined && !tokens[i + 1]!.startsWith("--") && VALUE_FLAGS.includes(t.slice(2))) flags[t.slice(2)] = tokens[++i]!;
       else flags[t.slice(2)] = true;
     } else positional.push(t);
   }
@@ -46,7 +54,7 @@ export function parseFlags(tokens: string[]): { positional: string[]; flags: Rec
 
 export function registerCommands(pi: ExtensionAPI, hooks: CommandHooks): void {
   pi.registerCommand("rp", {
-    description: "RP: pair|status|doctor|on|off|gate|test|unpair",
+    description: "RP: pair|serve|status|doctor|on|off|gate|test|unpair",
     getArgumentCompletions: (prefix) => {
       const items = SUBCOMMANDS.filter((s) => s.startsWith(prefix.trim())).map((s) => ({ value: s, label: s }));
       return items.length ? items : null;
@@ -58,6 +66,8 @@ export function registerCommands(pi: ExtensionAPI, hooks: CommandHooks): void {
         switch (sub) {
           case "pair":
             return await cmdPair(hooks, tokens, ctx);
+          case "serve":
+            return await cmdServe(pi, hooks, tokens, ctx);
           case "status":
             return cmdStatus(hooks, ctx);
           case "doctor":
@@ -84,7 +94,11 @@ export function registerCommands(pi: ExtensionAPI, hooks: CommandHooks): void {
 
 // ---------- pair ----------
 
-export async function pairMachine(relayUrl: string, code: string, body: { hostname: string; name?: string; context?: string }) {
+export async function pairMachine(
+  relayUrl: string,
+  code: string,
+  body: { hostname: string; name?: string; context?: string; pubkey?: string },
+) {
   const res = await httpRequest(toHttpUrl(relayUrl, "/v1/pair/machine"), { method: "POST", body: { code, ...body }, timeoutMs: 15_000 });
   if (res.status !== 200 || !res.json?.machineId || !res.json?.machineToken) {
     const reason = res.json?.message || res.json?.error?.message || `http ${res.status}`;
@@ -122,12 +136,133 @@ async function cmdPair(h: CommandHooks, tokens: string[], ctx: ExtensionCommandC
   h.startRuntime(ctx);
 }
 
+// ---------- serve (modo directo) ----------
+
+/**
+ * `/rp serve [--tunnel cloudflared|tailscale|none] [--funnel] [--data-dir <ruta>] [--name N]`
+ *
+ * Levanta el relay embebido detrás de un túnel, empareja esta PC contra él y pinta el QR v2 con
+ * el que el móvil se conecta sin relay propio. El QR lo dibuja el CLI del relay (qrcode-terminal
+ * vive allí, no aquí).
+ */
+/** `/rp serve help` — the command had no in-terminal surface at all, only README lines. */
+const SERVE_USAGE = [
+  "RP serve — modo directo: relay embebido detrás de un túnel, sin servidor propio.",
+  "  /rp serve                              cloudflared (por defecto)",
+  "  /rp serve --funnel                     Tailscale Funnel",
+  "  /rp serve --tunnel <cloudflared|tailscale|none>",
+  "  /rp serve --data-dir <ruta>            dónde viven las claves y los datos del relay",
+  "  /rp serve --name <nombre> --context <personal|work>",
+  "  /rp serve --relay-path <ruta>          relay desde un clon concreto (dist/cli/index.js)",
+  "  /rp serve --relay-command <cmd>        cómo lanzar el relay (por defecto: rp-relay)",
+  "  --tunnel none deja el relay sólo en loopback: sirve para probar en local, no para el móvil fuera de casa.",
+].join("\n");
+
+async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx: ExtensionCommandContext): Promise<void> {
+  if (tokens.some((t) => t === "help" || t === "--help" || t === "-h")) {
+    ctx.ui.notify(SERVE_USAGE, "info");
+    return;
+  }
+  const { flags } = parseFlags(tokens);
+  const flagTunnel = typeof flags.tunnel === "string" ? flags.tunnel : flags.funnel ? "tailscale" : undefined;
+  const hostServe = loadHostConfig().cfg.serve;
+  let settings: ReturnType<typeof resolveServeSettings>;
+  try {
+    settings = resolveServeSettings(
+      {
+        serve: {
+          tunnel: (flagTunnel ?? hostServe.tunnel) as typeof hostServe.tunnel,
+          relayCommand: typeof flags["relay-command"] === "string" ? flags["relay-command"] : hostServe.relayCommand,
+          relayPath: typeof flags["relay-path"] === "string" ? flags["relay-path"] : hostServe.relayPath,
+          dataDir: typeof flags["data-dir"] === "string" ? flags["data-dir"] : (h.cfg.direct?.dataDir || hostServe.dataDir),
+        },
+      },
+      process.env,
+      process.platform,
+    );
+  } catch (e) {
+    ctx.ui.notify(`RP serve: ${errMsg(e)}`, "error");
+    return;
+  }
+
+  const name = typeof flags.name === "string" ? flags.name : (h.cfg.machine.name ?? os.hostname());
+  const context = typeof flags.context === "string" ? flags.context : (h.cfg.machine.context ?? "personal");
+  const previous = h.cfg.direct?.publicUrl;
+
+  ctx.ui.setStatus("rp", "RP: levantando modo directo…");
+  ctx.ui.notify(`RP serve: arrancando relay embebido y túnel ${settings.tunnel} (puede tardar unos segundos)…`, "info");
+  const runDirect = h.startDirect ?? startDirectMode;
+  let run: Awaited<ReturnType<typeof startDirectMode>>;
+  try {
+    run = await runDirect({
+      dataDir: settings.dataDir,
+      tunnel: settings.tunnel,
+      relayCommand: settings.relayCommand,
+      relayPath: settings.relayPath,
+      name,
+      context,
+      onLog: (line) => process.stderr.write(`[rp serve] ${line}\n`),
+    });
+  } catch (e) {
+    ctx.ui.setStatus("rp", undefined);
+    ctx.ui.notify(`RP serve: ${errMsg(e)}`, "error");
+    return;
+  }
+
+  const saved = updateConfigFile(h.cfgPath, (c) => {
+    // Esta PC habla con su propio relay por loopback: no hace falta salir al túnel.
+    c.relayUrl = run.localUrl;
+    c.machineId = run.machineId;
+    c.machineToken = run.machineToken;
+    c.machine = { name, context };
+    c.direct = {
+      publicUrl: run.publicUrl,
+      tunnel: run.tunnel,
+      dataDir: run.dataDir,
+      port: run.port,
+      keyId: run.keyId,
+      updatedAt: new Date().toISOString(),
+    };
+    c.enabled = true;
+  });
+  Object.assign(h.cfg, {
+    relayUrl: saved.relayUrl,
+    machineId: saved.machineId,
+    machineToken: saved.machineToken,
+    machine: saved.machine,
+    direct: saved.direct,
+    enabled: true,
+  });
+
+  ctx.ui.setStatus("rp", `RP: modo directo ${run.publicUrl}`);
+  ctx.ui.notify(
+    previous && previous !== run.publicUrl
+      ? `RP: modo directo listo en ${run.publicUrl}. La URL cambió (antes ${previous}): vuelve a escanear el QR con la app.`
+      : `RP: modo directo listo en ${run.publicUrl} (${run.tunnel}). Escanea el QR con la app.`,
+    "info",
+  );
+  if (run.machinePaired) ctx.ui.notify(`RP: esta PC quedó emparejada con su relay embebido (huella ${run.keyId}).`, "info");
+
+  await pi.sendMessage({
+    customType: "rp-direct-qr",
+    content: `Modo directo — ${run.publicUrl}\n\n${run.qr}\n\nRP: la app se empareja escaneando este QR; caduca en 10 minutos y es de un solo uso.`,
+    display: true,
+  });
+
+  setActiveDirect({ publicUrl: run.publicUrl, stop: run.stop });
+  await h.stopRuntime();
+  h.startRuntime(ctx);
+}
+
 // ---------- status ----------
 
 export function formatStatus(h: CommandHooks, rt: Runtime | undefined): string {
   const lines: string[] = [];
   lines.push(`Relay: ${h.cfg.relayUrl ?? "(sin configurar)"}`);
   lines.push(`PC: ${h.cfg.machine.name ?? "?"} · contexto ${h.cfg.machine.context ?? "?"} · ${h.cfg.machineToken ? "emparejada" : "SIN emparejar (/rp pair)"}`);
+  if (h.cfg.direct) {
+    lines.push(`Modo directo: ${h.cfg.direct.publicUrl} · túnel ${h.cfg.direct.tunnel} · huella ${h.cfg.direct.keyId || "?"}`);
+  }
   lines.push(`Habilitado: ${h.cfg.enabled ? "sí" : "no"} · redactContent: ${h.cfg.redactContent}`);
   if (!rt) {
     lines.push("Runtime: inactivo en esta sesión");
@@ -319,6 +454,7 @@ async function cmdOn(h: CommandHooks, ctx: ExtensionCommandContext): Promise<voi
 
 async function cmdOff(h: CommandHooks, tokens: string[], ctx: ExtensionCommandContext): Promise<void> {
   const { flags } = parseFlags(tokens);
+  await stopActiveDirect();
   await h.stopRuntime();
   h.cfg.enabled = false;
   if (flags.persist) updateConfigFile(h.cfgPath, (c) => void (c.enabled = false));
@@ -349,14 +485,17 @@ async function cmdTest(h: CommandHooks, ctx: ExtensionCommandContext): Promise<v
 }
 
 async function cmdUnpair(h: CommandHooks, ctx: ExtensionCommandContext): Promise<void> {
+  await stopActiveDirect();
   await h.stopRuntime();
   updateConfigFile(h.cfgPath, (c) => {
     c.machineId = null;
     c.machineToken = null;
     c.machine = {};
+    c.direct = null;
   });
   h.cfg.machineId = null;
   h.cfg.machineToken = null;
   h.cfg.machine = {};
+  h.cfg.direct = null;
   ctx.ui.notify("RP: credenciales locales borradas. Revoca la PC también desde la app si quieres cerrar el acceso en el relay.", "info");
 }

@@ -139,6 +139,27 @@ Una vez instalado el plugin en Pi:
    /rp doctor
    ```
 
+### Modo directo: emparejar sin montar un relay
+
+Si no tienes dónde alojar el relay, el plugin puede levantar uno **embebido** detrás de un túnel automático y darte el QR para el móvil. No hace falta un servidor propio ni un dominio.
+
+```text
+/rp serve                    # cloudflared (por defecto): URL https://…trycloudflare.com
+/rp serve --funnel           # Tailscale Funnel: URL https://<nodo>.<tailnet>.ts.net
+/rp serve --tunnel none      # sin túnel, sólo loopback: para probar en local
+/rp serve help               # todas las opciones, dentro de la terminal
+```
+
+El orden es: crea (o reutiliza) la clave P-256 de esta máquina en `<data-dir>/machine.key` con permisos `600`; levanta el túnel; arranca el relay embebido; empareja **esta PC** contra su propio relay por loopback; pide un código de dispositivo de 10 minutos y pinta el QR v2 `rp://pair?u=…&c=…&k=direct&f=…` en la conversación. Escanéalo con la app.
+
+Qué necesitas instalado:
+
+- **cloudflared** en el `PATH` (proveedor por defecto). Es un quick tunnel: no requiere cuenta, pero la URL cambia cada arranque.
+- **tailscale**, ya autenticado y con Funnel habilitado en el tailnet, si usas `--funnel`. La URL es estable mientras el nodo exista.
+- **`rp-relay`** en el `PATH` (`npm i -g @j3pf/rp-relay`), o `--relay-path <ruta>/dist/cli/index.js` para usar un clon concreto.
+
+Si falta el binario, el arranque falla de inmediato diciendo cuál falta: el supervisor de procesos no reintenta un binario ausente. `/rp status` muestra el endpoint directo y la huella de la clave; `/rp off` y `/rp unpair` apagan el stack y borran el estado directo.
+
 ---
 
 ## 3. Resolución de Problemas (Troubleshooting)

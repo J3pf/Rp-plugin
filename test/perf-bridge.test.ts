@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_CONFIG, type RpConfig } from "../src/extension/config.ts";
+import { DEFAULT_HOST_CONFIG } from "../src/host/config.ts";
 import { Connection, type Transport, type TransportHandlers, type TransportName } from "../src/extension/connection.ts";
 import { AgyTranscriptReader, resolveAgyTranscriptPath } from "../src/host/agy-transcript.ts";
 import {
@@ -960,6 +961,7 @@ describe("S1 bridge performance & battery optimizations", () => {
       });
       const manager = new HostManager(
         {
+          ...DEFAULT_HOST_CONFIG,
           roots: [dir],
           backend: "herdr",
           herdrSession: "default",

@@ -118,7 +118,7 @@ Documentos: [INSTALACION](docs/INSTALACION.md) (instalación y troubleshooting) 
 }
 ```
 Variables: `RP_RELAY_URL`, `RP_DISABLED=1`, `RP_CONFIG`, `RP_DEBUG=1`; flags de Pi `--rp-off`, `--rp-spawn-id` y `--rp-no-auto-host` (omite el autostart para esa ejecución).
-`rp-host` usa `host.json` (mismo directorio). Las carpetas que el teléfono puede explorar se gestionan con `rp-host roots` (`list`, `add <ruta>`, `remove <ruta>`); si no configuras ninguna, usa las carpetas de proyectos habituales que existan (`~/Projects`, `~/dev`, `~/code`, …) y, si no hay ninguna, `rp-host doctor` y la app te piden ejecutar `rp-host roots add <ruta>`. Campos: `roots`, `backend`, `launchers`, `defaultLauncher`, `herdrSession`, `quotaEnabled`, `quotaCommand`, `quotaIntervalSec`.
+`rp-host` usa `host.json` (mismo directorio). Las carpetas que el teléfono puede explorar se gestionan con `rp-host roots` (`list`, `add <ruta>`, `remove <ruta>`); si no configuras ninguna, usa las carpetas de proyectos habituales que existan (`~/Projects`, `~/dev`, `~/code`, …) y, si no hay ninguna, `rp-host doctor` y la app te piden ejecutar `rp-host roots add <ruta>`. Campos: `roots`, `backend`, `launchers`, `defaultLauncher`, `herdrSession`, `quotaEnabled`, `quotaCommand`, `quotaIntervalSec`, `serve`.
 
 ```bash
 rp-host init
@@ -126,6 +126,62 @@ rp-host install
 rp-host doctor       # diagnostica el servicio y devuelve error si hay problemas
 rp-host status
 ```
+
+### Modo directo (`/rp serve`)
+
+Si no tienes dónde montar el relay, `/rp serve` levanta uno embebido detrás de un túnel y te da un QR para el móvil:
+
+```bash
+/rp serve                 # cloudflared (por defecto)
+/rp serve --funnel        # Tailscale Funnel
+/rp serve --tunnel none   # sin túnel, sólo para probar en local
+/rp serve --data-dir ~/.rp-direct --name "Mi PC"
+/rp serve --relay-path ~/Projects/J3pf/Rp-relay/dist/cli/index.js   # relay desde un clon concreto
+/rp serve help            # uso y opciones, dentro de la terminal
+```
+
+Qué hace, en orden: crea (o reutiliza) el par de claves P-256 de esta máquina en `<data-dir>/machine.key` con permisos `600`; levanta el túnel y el relay embebido; empareja **esta PC** contra su propio relay por loopback y guarda `machineId`/`machineToken` en `<data-dir>/machine.json` (por eso un reinicio no vuelve a emparejar, y la URL puede cambiar sin perder la PC); pide un código de dispositivo de 10 minutos y pinta el QR v2 en la conversación:
+
+```
+rp://pair?u=<publicUrl>&c=<código>&k=direct&f=<huella>&n=<nombre>
+```
+
+`k=direct` y `f` (huella de la clave de máquina) hacen que la app fije la identidad del endpoint antes de enviar nada: si la clave no coincide, el emparejamiento se rechaza. La app necesita volver a escanear el QR cuando la URL pública cambia; `/rp serve` lo avisa y `/rp status` muestra el endpoint y la huella actuales. `/rp off` y `/rp unpair` apagan el stack.
+
+#### Cifrado de extremo a extremo (`enc1`)
+
+Cuando el móvil anuncia la capacidad `enc1`, la máquina sella el contenido antes de que salga del proceso:
+
+- **Qué se sella**: título, mensaje y etiquetas de opciones de `prompt.open`; `preview` de `prompt.settled`; `text`/`preview`/`detail` de `agent.event`; `lastPreview` de `agent.snapshot`; y el **cuerpo entero del push**, una copia por dispositivo.
+- **Qué no se sella**: ids, tipos, `kind`, `category`, `danger`, estados, horas y tamaños. El relay los necesita para enrutar, guardar y paginar.
+- **Claves**: una clave por par (dispositivo, máquina) con `ECDH P-256` + `HKDF-SHA256` + `AES-256-GCM`; el par se direcciona con el AAD (`keyIdEmisor`, tipo, id), nunca con claves distintas por sentido. El `keyId` de cada clave es la huella de 22 caracteres que va en el QR.
+- **Push**: cada dispositivo recibe su propia copia sellada, así que la notificación conserva título, agente, máquina y opciones. El relay sólo reenvía cadenas opacas.
+- **Degradación**: sin clave de dispositivo (v1) o con más de un dispositivo `enc1` (el `prompt.open` sólo puede llevar un título), el contenido viaja en claro y la UI lo marca; el push por dispositivo sigue sellado siempre que haya claves. El fan-out conversacional multi-dispositivo está en `odd/tasks/multi-endpoint.md`.
+
+La máquina NO depende de `@j3pf/rp-protocol`: replica la cripto en `src/shared/e2e/` y se valida contra el mismo vector de interoperabilidad que la app.
+
+### Modo directo por CLI (`rp-host serve`)
+
+Conecta el móvil sin montar un relay propio: `rp-host serve` levanta un relay **embebido** detrás de un túnel automático y publica su URL. El relay corre como proceso hijo porque su base de datos (`better-sqlite3`) es nativa y no debe entrar como dependencia de una extensión de Pi; el túnel corre como segundo proceso hijo supervisado.
+
+```bash
+rp-host serve                                  # cloudflared (por defecto): URL https://…trycloudflare.com
+rp-host serve --tunnel tailscale               # Tailscale Funnel: URL https://<nodo>.<tailnet>.ts.net
+rp-host serve --tunnel none                    # sin túnel: sólo http://127.0.0.1:<puerto> (pruebas locales)
+rp-host serve --data-dir ~/.rp-direct           # dónde viven la config y los datos del relay embebido
+rp-host serve --relay-command "rp-relay"        # cómo lanzar el relay (por defecto, `rp-relay` del PATH)
+rp-host serve --relay-path /ruta/rp-relay/dist/cli/index.js   # o apuntar a un clon/instalación concreta
+```
+
+Al arrancar escribe una única línea JSON en stdout, pensada para que la extensión pinte el QR de emparejamiento:
+
+```json
+{"publicUrl":"https://x.trycloudflare.com","port":60109,"dataDir":"/home/tu/rp/direct","tunnel":"cloudflared"}
+```
+
+Orden de arranque: se elige un puerto libre en loopback, se levanta el túnel (su URL hace falta antes que la config del relay), se escribe `<data-dir>/relay.json` con perfil `single-host` y `publicUrl` del túnel, y se arranca el relay hasta que responde `/healthz`. Si el relay no llega a estar sano, se cierra el túnel y no queda ningún proceso huérfano. `Ctrl-C`/`SIGTERM` apaga el relay y el túnel en orden.
+
+Requiere el relay instalado aparte (`npm i -g @j3pf/rp-relay`) salvo que uses `--relay-path`. Campos de `host.json`: `serve.tunnel` (`cloudflared`|`tailscale`|`none`), `serve.relayCommand`, `serve.relayPath`, `serve.dataDir`. Variables equivalentes: `RP_SERVE_TUNNEL`, `RP_SERVE_RELAY_COMMAND`, `RP_SERVE_DATA_DIR`.
 
 Después de emparejar el PC con `/rp pair`, `rp-host install` configura el servicio de usuario para cada SO. Linux usa systemd `--user` con PATH capturado y lingering; Windows importa una tarea XML (UTF-16LE con BOM) ejecutada de forma invisible mediante `conhost.exe --headless` (sin ventanas emergentes, sin límite de duración de 72h, con reinicios y ejecución en batería, evitando scripts .vbs propensos a bloqueos corporativos); macOS instala un agente launchd con PATH y logs. Al iniciar una sesión Pi (`session_start`), la extensión comprueba el servicio y, si falta, está obsoleto o no corre, intenta instalarlo/repararlo o iniciarlo en segundo plano sin bloquear ni hacer fallar Pi. La comprobación se limita a una vez cada 10 minutos.
 
