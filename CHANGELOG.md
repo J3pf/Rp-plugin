@@ -35,8 +35,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Directorio de dispositivos** desde `agent.welcome.devices` y `caps: ["enc1"]` en `agent.hello`. La clave de máquina vive en `machine.key` junto a la config de RP (o junto a `RP_CONFIG`), compartida por el modo relay y el modo directo: una sola huella por PC.
 - Degradación explícita: sin claves de dispositivo, o con más de un dispositivo `enc1`, el contenido conversacional viaja en claro y se dice; nunca se sella para uno y se deja ilegible para otro.
 
+### Added (T20 — confianza al primer uso y `sealedFor`)
+- **Confianza al primer uso (TOFU)**: la primera clave que el relay anuncia para un `deviceId` se fija en `<data-dir>/devices.pin` (permisos `600`, junto a `machine.key`). Si el mismo `deviceId` anuncia después otra clave, el sellado hacia ese par se rechaza con la huella SHA-256 completa y la instrucción de re-emparejar. Un fichero de pines corrupto se **rechaza pero no se sobrescribe**: regenerarlo en silencio volvería a confiar en el relay y convertiría el pin en un trámite.
+- **`/rp device trust` y `/rp device re-pair <deviceId>`**: ver qué pares están fijados, aceptar uno nuevo tras un emparejamiento legítimo y recuperarse de un cambio de clave sin borrar el estado a mano.
+- **`sealedFor` en `prompt.open`**: la clave de contenido se deriva por par (máquina, dispositivo), así que el relay sólo puede enrutar el contenido sellado si sabe a qué dispositivo va. Omitirlo no rompe nada visible: la notificación sigue funcionando mientras el canal de la app degrada en silencio a la forma redactada. Por eso el campo se emite sólo cuando de verdad se selló, y el test lo fija.
+- **Un fallo de sellado cancela el envío**: si se eligió sellar y el sellado falla (pin desconocido, pin cambiado, clave ilegible), nada sale en claro. El latch de fallo se re-arma cuando el relay vuelve a anunciar el directorio de dispositivos, de modo que una trama mala no deja la sesión muda para siempre; cada descarte sellado se muestra, no sólo el primero.
+
 ### Notes
 - El relay embebido se configura con perfil `single-host`, `backup.enabled: false` y `publicUrl` del túnel, en `<data-dir>/relay.json` con permisos `600`. Verificado contra `@j3pf/rp-relay` real: arranca, responde `/healthz` y se apaga sin dejar procesos.
+
+### Interoperabilidad y confianza residual
+- Esta versión habla con **`@j3pf/rp-relay` v0.10.0**. Fijar la etiqueta y no `main`: el relay publica commits de documentación después del release y una referencia a `main` deja de ser reproducible al día siguiente.
+- Se emite `sealedFor` para que el contenido sellado se entregue por el canal WebSocket, y `enc1` se declara sólo donde de verdad se puede abrir contenido sellado.
+- El contenido sellado exige una app que anuncie `enc1`. Una app que no anuncie la capacidad recibe texto claro: es la degradación documentada, no una rebaja, porque un cliente antiguo no puede fijarse por TOFU.
+- **El primer pin es TOFU a través del relay**: hasta que el pin exista, la clave que fija la PC es la que el relay anunció, así que un relay malicioso o comprometido en ese primer instante puede presentar su propia clave. A partir de ahí el pin detecta cualquier cambio. La fijación fuera de banda (comparar la huella por un canal ajeno al relay) es el trabajo pendiente que cierra del todo el hallazgo, y esta versión no lo afirma cerrado.
+- El sellado solo es de extremo a extremo si la app sella también sus propios envíos. Se detectó que la superficie iOS de la app enviaba texto claro; la corrección pertenece a la app y no a este plugin, que no puede garantizarlo desde su lado y no lo reclama.
+
+### Cobertura de plataforma
+- **El job de tests unitarios en Windows está ampliamente en rojo** (13 ficheros: `agy-ask-question`, `bridge-hardening`, `contract`, `direct`, `e2e-identity`, `herdr-bridge`, `host-cli`, `host-hardening`, `host`, `media-upload`, `perf-bridge`, `perf-wire-runtime`, `serve-cli`). Es idéntico antes y después de este trabajo y **no es una regresión de 0.7.0**, ni bloquea el release. No es "un fichero inestable conocido": es un fallo de plataforma amplio y anterior, con investigación propia abierta (manejo de rutas y entorno en Windows frente a un runner incapaz de ejecutar la suite).
+- **TOFU está verificado en Linux y macOS, no en Windows**: `e2e-identity`, donde vive el almacén de pines, está en ese conjunto en rojo. Una función de seguridad con cobertura parcial de plataforma lo dice donde el lector encuentra el comportamiento, no en una lista de seguimiento.
 
 ## [0.6.0] - 2026-12-02
 
