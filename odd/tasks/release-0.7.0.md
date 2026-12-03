@@ -188,3 +188,12 @@ synchronous-teardown path. Deterministic across both trees and all three pools: 
 `--pool=forks` → `-15` in 6 of 6 runs. This is why the full suite died at 1-15s in a cold clone and why a
 warm single file looked green: the runner was the victim, not the harness. Correcting L23: it is not a gap in
 characterization, it is a product defect with a one-line cause.
+
+**L28 — the fix is a pid guard, and the RED was taken in a cold clone.** `rex-adapter.ts` now signals the
+events child only when it has a positive pid (`RexEventsChild` gained the optional `pid` the real
+`ChildProcess` always had). Two existing fakes asserted `killed === true` while modelling an unborn child —
+they were asserting the defect — so both now carry a pid, which is what a started process has. RED: in a
+cold clone of `536d563` (`/tmp/rp-cold-p3`) with only the new test copied in, `expected true to be false`.
+GREEN: `test/rex-bridge.test.ts` exits 0 with 18 tests, where the same command on the unfixed trees exited
+`-15` in 6 of 6 pool/tree combinations. The new test is deterministic precisely because it asserts the
+*absence* of the signal instead of reproducing the group kill.
