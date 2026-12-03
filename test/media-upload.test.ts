@@ -398,4 +398,70 @@ describe("media-upload", () => {
     );
     expect(msg.content[0]).toMatchObject({ type: "image_ref", blobId: "01PI0000000000000000000001" });
   });
+
+  it("preserves all .rp-blobs.json entries under concurrent resolveAttachments calls to a shared inboxDir", async () => {
+    const inboxDir = makeTmp("rp-media-conc-inbox-");
+    const count = 8;
+    const results = await Promise.all(
+      Array.from({ length: count }, (_, i) =>
+        resolveAttachments(
+          [{ blobId: `01CONC0000000000000000000${i}`, name: `pic-${i}.png`, mime: "image/png", size: TINY_PNG.length }],
+          {
+            fetchBlob: async () => ({ status: 200, body: TINY_PNG, headers: {} }),
+            inboxDir,
+            sessionId: `sess-${i}`,
+            inlineImages: false,
+          },
+        ),
+      ),
+    );
+    for (let i = 0; i < count; i++) {
+      const paths = parseMobileAttachmentPaths(results[i]!.lines[0]!);
+      expect(paths.length).toBe(1);
+      const meta = lookupInboxBlobMeta(paths[0]!, inboxDir);
+      expect(meta?.blobId).toBe(`01CONC0000000000000000000${i}`);
+    }
+  });
+
+  it("attaches uploaded media to an image-only agy PLANNER_RESPONSE step with step.media and no text", () => {
+    const home = makeTmp("rp-media-imgonly-");
+    const convDir = path.join(home, ".gemini", "antigravity-cli", "brain", "conv-imgonly");
+    const logsDir = path.join(convDir, ".system_generated", "logs");
+    fs.mkdirSync(logsDir, { recursive: true });
+    const imgPath = path.join(convDir, "render.png");
+    fs.writeFileSync(imgPath, TINY_PNG);
+    const transcriptPath = path.join(logsDir, "transcript.jsonl");
+    fs.writeFileSync(
+      transcriptPath,
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-02T22:00:05Z",
+        media: [{ uri: `file://${imgPath}`, mime_type: "image/png" }],
+      }) + "\n",
+    );
+
+    const candidates: Array<{ eid: string; filePath: string }> = [];
+    const reader = new AgyTranscriptReader(transcriptPath, () => false, () => "gemini", {
+      onMediaCandidate: (eid, filePath) => candidates.push({ eid, filePath }),
+    });
+    const snap = reader.readSnapshot();
+    expect(candidates).toEqual([{ eid: "agy:1", filePath: imgPath }]);
+    expect(snap.entries.length).toBe(1);
+
+    const updated = reader.attachUploadedMedia("agy:1", imgPath, {
+      type: "image_ref",
+      blobId: "01IMGONLY00000000000000001",
+      mimeType: "image/png",
+      bytes: TINY_PNG.length,
+      filename: "render.png",
+      width: 1,
+      height: 1,
+    });
+    expect(updated).not.toBeNull();
+    const after = reader.readSnapshot();
+    expect((after.entries[0]?.msg as any)?.content).toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: "image_ref", blobId: "01IMGONLY00000000000000001" })]),
+    );
+  });
 });

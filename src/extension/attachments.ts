@@ -1,4 +1,5 @@
 // Attachments: GET /v1/blobs/{id} → ImageContent (≤10 MB images) or a file in the inbox referenced by path.
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { httpRequest, toHttpUrl } from "../shared/http.ts";
@@ -56,35 +57,51 @@ export function parseMobileAttachmentPaths(text: string): string[] {
   return out;
 }
 
+const inboxMetaLocks = new Map<string, Promise<void>>();
+
 async function recordInboxBlobMeta(inboxDir: string, targetPath: string, meta: InboxBlobMeta): Promise<void> {
   const realInbox = fs.realpathSync(inboxDir);
   const relKey = path.relative(realInbox, fs.realpathSync(targetPath)).split(path.sep).join("/");
   if (!relKey || relKey.startsWith("..") || path.isAbsolute(relKey)) return;
-  const indexPath = path.join(realInbox, INBOX_META_FILE);
-  let data: Record<string, InboxBlobMeta> = {};
+  const prev = inboxMetaLocks.get(realInbox) ?? Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      const indexPath = path.join(realInbox, INBOX_META_FILE);
+      let data: Record<string, InboxBlobMeta> = {};
+      try {
+        const raw = await fs.promises.readFile(indexPath, "utf8");
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          data = parsed as Record<string, InboxBlobMeta>;
+        }
+      } catch {
+        data = {};
+      }
+      delete data[relKey];
+      data[relKey] = meta;
+      const keys = Object.keys(data);
+      if (keys.length > MAX_INBOX_META_ENTRIES) {
+        for (const k of keys.slice(0, keys.length - MAX_INBOX_META_ENTRIES)) {
+          delete data[k];
+        }
+      }
+      const rand = crypto.randomBytes(6).toString("hex");
+      const tmp = path.join(realInbox, `${INBOX_META_FILE}.${process.pid}.${rand}.tmp`);
+      try {
+        await fs.promises.writeFile(tmp, JSON.stringify(data), { mode: 0o600 });
+        await fs.promises.rename(tmp, indexPath);
+      } catch {
+        await fs.promises.rm(tmp, { force: true }).catch(() => {});
+      }
+    });
+  inboxMetaLocks.set(realInbox, next);
   try {
-    const raw = await fs.promises.readFile(indexPath, "utf8");
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      data = parsed as Record<string, InboxBlobMeta>;
+    await next;
+  } finally {
+    if (inboxMetaLocks.get(realInbox) === next) {
+      inboxMetaLocks.delete(realInbox);
     }
-  } catch {
-    data = {};
-  }
-  delete data[relKey];
-  data[relKey] = meta;
-  const keys = Object.keys(data);
-  if (keys.length > MAX_INBOX_META_ENTRIES) {
-    for (const k of keys.slice(0, keys.length - MAX_INBOX_META_ENTRIES)) {
-      delete data[k];
-    }
-  }
-  const tmp = path.join(realInbox, `${INBOX_META_FILE}.${process.pid}.${Date.now()}.tmp`);
-  try {
-    await fs.promises.writeFile(tmp, JSON.stringify(data), { mode: 0o600 });
-    await fs.promises.rename(tmp, indexPath);
-  } catch {
-    await fs.promises.rm(tmp, { force: true }).catch(() => {});
   }
 }
 

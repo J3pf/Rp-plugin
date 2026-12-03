@@ -1070,29 +1070,39 @@ export class AgyTranscriptReader {
       blocks.push({ type: "text", text: truncateBytes(step.content.trim(), LIMITS.resultMaxBytes).text });
     }
     if (!isRedacted) {
-      const candidatePaths: string[] = [];
+      const candidates: Array<{ filePath: string; mimeType: string; fromStepMedia: boolean }> = [];
       const seenCandidate = new Set<string>();
-      const addCandidate = (p: string | null) => {
+      const addCandidate = (p: string | null, mimeType: string, fromStepMedia: boolean) => {
         if (!p || seenCandidate.has(p)) return;
         seenCandidate.add(p);
-        candidatePaths.push(p);
+        candidates.push({ filePath: p, mimeType, fromStepMedia });
       };
       if (Array.isArray(step.media)) {
         for (const m of step.media) {
-          if (m?.mime_type?.startsWith("image/")) addCandidate(mediaUriToPath(m.uri));
+          if (m?.mime_type?.startsWith("image/")) {
+            addCandidate(mediaUriToPath(m.uri), m.mime_type, true);
+          }
         }
       }
       if (typeof step.content === "string") {
         for (const p of extractLocalImagePathsFromMarkdown(step.content, this.mediaOpts.cwd?.() ?? undefined)) {
-          addCandidate(p);
+          addCandidate(p, "image/png", false);
         }
       }
-      for (const mediaPath of candidatePaths) {
-        const cached = this.mediaOpts.resolveCachedMedia?.(mediaPath);
+      for (const candidate of candidates) {
+        const cached = this.mediaOpts.resolveCachedMedia?.(candidate.filePath);
         if (cached) {
           blocks.push(cached);
         } else {
-          this.mediaOpts.onMediaCandidate?.(eid, mediaPath);
+          if (candidate.fromStepMedia) {
+            blocks.push({
+              type: "image_ref",
+              mimeType: candidate.mimeType,
+              bytes: 0,
+              filename: path.basename(candidate.filePath),
+            });
+          }
+          this.mediaOpts.onMediaCandidate?.(eid, candidate.filePath);
         }
       }
     }
@@ -1250,7 +1260,8 @@ export class AgyTranscriptReader {
           if (!mediaPath) continue;
           const cached = this.mediaOpts.resolveCachedMedia?.(mediaPath);
           if (cached) {
-            this.attachUploadedMedia(targetEid, mediaPath, cached);
+            const mediaEv = this.attachUploadedMedia(targetEid, mediaPath, cached);
+            if (mediaEv) outEvents.push(mediaEv);
           } else {
             this.mediaOpts.onMediaCandidate?.(targetEid, mediaPath);
           }
