@@ -36,7 +36,11 @@ export interface ConnectionOptions {
   /** Called once when the connection gives up for good (4001/4002/4003). */
   onFatal?: (code: number, reason: string) => void;
   /** Seals the content fields of each outbound body before it becomes an envelope (protocol v2). */
-  sealer?: { transform(t: string, d: unknown, opts?: { id?: string }): Promise<unknown> };
+  sealer?: {
+    transform(t: string, d: unknown, opts?: { id?: string }): Promise<unknown>;
+    /** Non-null only when there is a pinned, single, enc1 peer to seal for: the condition for a safe retry. */
+    target?: () => unknown;
+  };
   onLog?: (msg: string) => void;
   /** Sealing was selected and failed: the send was aborted so no plaintext escapes. Must reach the user. */
   onSealFailure?: (message: string) => void;
@@ -553,13 +557,6 @@ export class Connection {
 
   private handle(env: Envelope): void {
     if (env.t === "agent.welcome") {
-      // S30 / R3-001: a welcome is the relay re-announcing the device directory, which is exactly when a
-      // pin may have changed. Without re-arming, one malformed or hostile frame would make the plugin mute
-      // for the rest of the session. Retries stay safe because transform still refuses on a bad pin.
-      if (this.sealFailure) {
-        this.sealFailure = null;
-        this.o.onLog?.("e2e: device directory re-announced, re-arming the sealing latch");
-      }
       this.welcomed = true;
       this.probingWs = false;
       this.clearStabilityTimer();
@@ -589,6 +586,13 @@ export class Connection {
       this.setState("connected");
       if (this.transportName === "longpoll") this.scheduleWsRetry();
       this.o.onWelcome(env.d as WelcomeBody);
+      // S30 / R4-002: re-arm AFTER the directory has been recomputed, and only when there is a pinned,
+      // single, enc1 peer to seal for. Clearing the latch before that let a hostile relay answer a pin
+      // mismatch with a keyless welcome, empty the issue list and silently restore clear-text sending.
+      if (this.sealFailure && this.o.sealer?.target?.()) {
+        this.sealFailure = null;
+        this.o.onLog?.("e2e: a pinned enc1 peer is available again, re-arming the sealing latch");
+      }
       this.flush();
       for (const w of this.connectedWaiters.splice(0)) w(true);
       return;

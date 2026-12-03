@@ -167,8 +167,18 @@ export function createSealer(o: SealerOptions): Sealer {
       const nextAdvertised = parseDevices(raw);
       if (opts.trustFirstUse && pins.length === 0 && nextAdvertised.length > 0) {
         const firstUsePins = nextAdvertised.map(({ deviceId, pubkey }) => ({ deviceId, pubkey }));
-        o.savePins(firstUsePins);
-        pins = firstUsePins;
+        try {
+          o.savePins(firstUsePins);
+          pins = firstUsePins;
+        } catch (err) {
+          // Fail closed. The pins did not persist, so no device is trusted: without this the sealer would
+          // have no devices and no issues, cap would still advertise enc1, and the content would leave in
+          // clear. Never report a defence that did not engage.
+          applyAdvertised(nextAdvertised);
+          devices = [];
+          issues = [`pin persistence failed, sealing refused: ${(err as Error).message}`];
+          return;
+        }
       }
       applyAdvertised(nextAdvertised);
     },

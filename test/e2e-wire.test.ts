@@ -59,7 +59,7 @@ describe("sealed content on the wire", () => {
     conn.start();
 
     await received(relay, "agent.hello");
-    await new Promise((r) => setTimeout(r, 50));
+    await waitFor(() => relay!.all.some((e) => e.t === "agent.hello"));
     const hello = (await received(relay, "agent.hello"))[0]!.d as Record<string, unknown>;
     expect(hello.caps).toEqual([CAP_ENC]);
 
@@ -106,10 +106,10 @@ describe("sealed content on the wire", () => {
     });
     conn.start();
     await received(relay, "agent.hello");
-    await new Promise((r) => setTimeout(r, 50));
+    await waitFor(() => relay!.all.some((e) => e.t === "agent.hello"));
 
     conn.send("prompt.open", { promptId: "P1", kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
-    await new Promise((r) => setTimeout(r, 200));
+    await waitFor(() => failures.length >= 1 || relay!.all.some((e) => e.t === "prompt.open"));
 
     // Fail closed: nothing reached the relay, and the user was told.
     expect(relay.all.filter((e) => e.t === "prompt.open")).toHaveLength(0);
@@ -149,10 +149,10 @@ describe("sealed content on the wire", () => {
     });
     conn.start();
     await received(relay, "agent.hello");
-    await new Promise((r) => setTimeout(r, 50));
+    await waitFor(() => relay!.all.some((e) => e.t === "agent.hello"));
 
     conn.send("prompt.open", { promptId: "P2", kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
-    await new Promise((r) => setTimeout(r, 200));
+    await waitFor(() => failures.length >= 1 || relay!.all.some((e) => e.t === "prompt.open"));
 
     // The property: no plaintext on the wire, asserted by absence rather than by a throw.
     expect(relay.all.filter((e) => e.t === "prompt.open")).toHaveLength(0);
@@ -182,13 +182,15 @@ describe("sealed content on the wire", () => {
    * frame mutes the session. Re-arming is safe ONLY because transform still refuses on a bad pin, so this
    * asserts both halves together: the next send is attempted again, and it still carries no plaintext.
    */
-  it("re-arms the latch on a device-directory welcome without ever leaking plaintext", async () => {
+  it("re-arms only when a pinned enc1 peer is available again, and never leaks", async () => {
     relay = await new FakeRelay().start();
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpwirearm-"));
     const machine = loadOrCreateMachineIdentity(path.join(dir, "machine" + ".key")).identity;
-    const welcomeBody = { serverTime: Date.now(), lastSeq: null, pendingAnswers: [], devices: [{ deviceId: "dev-arm", pubkey: generateMachineIdentity().pubkey, caps: [CAP_ENC] }] };
-    relay.welcomeBody = welcomeBody;
-    const pins = [{ deviceId: "dev-arm", pubkey: generateMachineIdentity().pubkey }];
+    const pinnedKey = generateMachineIdentity().pubkey;
+    const otherKey = generateMachineIdentity().pubkey;
+    const keyed = (pubkey: string) => ({ serverTime: Date.now(), lastSeq: null, pendingAnswers: [], devices: [{ deviceId: "dev-arm", pubkey, caps: [CAP_ENC] }] });
+    relay.welcomeBody = keyed(otherKey);
+    const pins = [{ deviceId: "dev-arm", pubkey: pinnedKey }];
     const failures: string[] = [];
     const logs: string[] = [];
     const sealer = createSealer({
@@ -213,19 +215,28 @@ describe("sealed content on the wire", () => {
     conn.start();
     await waitFor(() => relay!.all.some((e) => e.t === "agent.hello"));
     const prompt = (id: string) => ({ promptId: id, kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
-    // S33: the first send is refused and nothing reaches the wire.
+
+    // A mismatch latches a refusal; nothing reaches the wire.
     conn.send("prompt.open", prompt("P1"));
     await waitFor(() => failures.length === 1);
-    // S30: the relay re-announces the directory; the latch re-arms.
-    relay.deliver(envelope("agent.welcome", welcomeBody));
-    await waitFor(() => logs.some((m) => m.includes("re-arming")));
-    // Second half: attempted again (a second visible outcome, S31) ...
+    expect(sealer.issues().join(" ")).toContain("device key changed");
+
+    // A welcome that still offers no trusted key must NOT clear the latch: that was the downgrade.
+    relay.deliver(envelope("agent.welcome", { serverTime: Date.now(), lastSeq: null, pendingAnswers: [], devices: [] }));
+    await waitFor(() => sealer.issues().length === 0);
     conn.send("prompt.open", prompt("P2"));
     await waitFor(() => failures.length === 2);
-    // ... and still no plaintext, so re-arming cannot leak.
     expect(relay.all.filter((e) => e.t === "prompt.open")).toHaveLength(0);
+
+    // Only when the pinned key comes back does the latch re-arm, and the retry is sealed, not clear.
+    relay.deliver(envelope("agent.welcome", keyed(pinnedKey)));
+    await waitFor(() => logs.some((m) => m.includes("re-arming")));
+    conn.send("prompt.open", prompt("P3"));
+    await waitFor(() => relay!.all.some((e) => e.t === "prompt.open"));
+    const sent = relay.all.filter((e) => e.t === "prompt.open");
+    expect(sent).toHaveLength(1);
+    expect((sent[0]!.d as Record<string, unknown>).sealedFor).toBe("dev-arm");
     expect(JSON.stringify(relay.all)).not.toContain("detalle");
-    expect(failures.length).toBe(2);
     conn.stop();
   });
 }

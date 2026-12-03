@@ -532,7 +532,7 @@ export class Runtime {
       this.sealer?.updateDevices((w as { devices?: unknown }).devices, { trustFirstUse: true });
       for (const issue of this.sealer?.issues() ?? []) this.notify(`RP: ${issue}`, "error");
     } catch (err) {
-      this.notify(`RP: no se pudieron guardar las claves de dispositivos; se bloqueó el cifrado (${(err as Error).message})`, "error");
+      this.notify(`RP: no se pudieron guardar las claves de dispositivos; el cifrado se rechaza y no se envía contenido en claro (${(err as Error).message})`, "error");
     }
     this.sendSnapshot(true, w.lastSeq);
     this.conn.sendDirect("agent.status", { status: this.statuses.current });
