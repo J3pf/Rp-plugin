@@ -14,6 +14,7 @@ export function execGit(cwd, args, timeout = 5000, ceilingDirs) {
     return new Promise((resolve) => {
         let settled = false;
         let killTimer;
+        let termTimer;
         const env = {
             ...process.env,
             GIT_LITERAL_PATHSPECS: "1",
@@ -25,7 +26,9 @@ export function execGit(cwd, args, timeout = 5000, ceilingDirs) {
         }
         const child = execFile("git", ["--no-optional-locks", "--literal-pathspecs", "-c", "core.quotePath=false", ...args], {
             cwd,
-            timeout,
+            // No `timeout` here on purpose: Node's own timeout fires first, reports no numeric code, and
+            // preempts the SIGTERM-to-SIGKILL escalation below, so a hung git looked like an ordinary
+            // exit-1 failure. The escalation is owned by the timers underneath.
             maxBuffer: 4 * 1024 * 1024,
             windowsHide: true,
             env,
@@ -35,14 +38,35 @@ export function execGit(cwd, args, timeout = 5000, ceilingDirs) {
             settled = true;
             if (killTimer)
                 clearTimeout(killTimer);
+            if (termTimer)
+                clearTimeout(termTimer);
+            // A child killed by a signal carries no numeric code, so it used to be reported as exit 1 and
+            // was indistinguishable from git failing on its own. Keep the -1 sentinel and name the signal.
+            const killedBy = err && typeof err.signal === "string" ? err.signal : null;
+            if (killedBy) {
+                resolve({ stdout: stdout || "", stderr: `git command killed by ${killedBy}${stderr ? `: ${stderr}` : ""}`, code: -1 });
+                return;
+            }
             const code = err && "code" in err && typeof err.code === "number" ? err.code : err ? 1 : 0;
             resolve({ stdout: stdout || "", stderr: stderr || "", code });
         });
         const sigkillGraceMs = Math.min(1_000, Math.max(200, timeout));
+        termTimer = setTimeout(() => {
+            if (settled)
+                return;
+            try {
+                child.kill("SIGTERM");
+            }
+            catch {
+                /* ignore */
+            }
+        }, timeout);
+        termTimer.unref?.();
         killTimer = setTimeout(() => {
             if (settled)
                 return;
             settled = true;
+            clearTimeout(termTimer);
             try {
                 child.kill("SIGKILL");
             }
