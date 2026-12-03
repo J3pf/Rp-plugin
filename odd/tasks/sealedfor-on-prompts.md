@@ -61,7 +61,38 @@ S8. `sealedFor` is confirmed in relay's implementation, not inferred: relay comp
     `sealedFor` null, so **no** websocket connection gets content and the prompt travels only inside
     the per-device push body — exactly the S2 degradation, now proven rather than suspected.
 
-## Tasks
+## Specs (continued — answered from relay main `42a7317`)
+
+S9. `pushId` is **optional inside the inner body**, so our deliberate absence is correct. Sources:
+    `packages/protocol/src/push.ts:15` declares `pushId: Type.Optional(Id)`; `common.ts:123` declares
+    what the machine sends as `push: Type.Optional(Type.Array(Type.Object({ deviceId: Id, body: Sealed }),
+    { maxItems: 64 }))`. Assert **absent and relay-composed**. Do not add a slot.
+S10. **The machine must enforce `maxLength 500` on the plaintext `message` before sealing.** `body` is
+    typed `Sealed`, so relay never validates the inner `PushPromptBody` and there is no server-side
+    check to catch a violation. The only enforcer in the chain is the phone's parser, so a body that
+    violates the bound fails on the device and passes every test we own unless we assert it.
+    **Reject, do not truncate**: a silently shortened prompt message is a second silent failure.
+S11. Our body never carries `redacted: true` — fact, not inference. Relay's dispatcher builds
+    `PushPromptBody & { pushId?, redacted? }` itself at `src/push/dispatcher.ts:271` for the variants
+    it produces (plaintext, content-free); a machine-sealed body seals real content by definition.
+    Assert the absence of `redacted: true`, never the presence of `redacted: false`.
+
+### Why these assertions exist at all
+
+Because the payload is sealed, **nobody in the middle enforces the field set or the length bound**.
+Relay cannot see the plaintext, so it cannot validate it. That is not a gap in relay — it is the price
+of end-to-end encryption — and it means **our tests are the only place these contracts can fail**. The
+next person to touch `pushBodies` needs to know that before they "simplify" them.
+
+### The unit, therefore
+
+1. `sealedFor` equals the sealed target's `deviceId`.
+2. The decrypted inner payload matches `PushPromptBody` with `title` / `options[].label` / `message`
+   sealed and **no plaintext field beside them**.
+3. The outer body is exactly `{ pushId, enc }`.
+4. A message over 500 characters is **rejected at our boundary**, not sealed and shipped.
+
+## Tasks (updated)
 
 T18. | S1,S2 | inline | emit `sealedFor` with the sealed target's `deviceId`, with a test that asserts the field equals the sealed device; commit: `<pending>`.
 T19. | S3,S4 | inline | confirm the redacted-shape path and redaction precedence with a test; commit: `<pending>`.
