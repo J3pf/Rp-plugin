@@ -205,3 +205,39 @@ GREEN: `test/rex-bridge.test.ts` exits 0 with 18 tests, where the same command o
 a 3015 ms wait, so the sequence differs and the attribution stays open. What it does mean: that red is not
 reproducible on this commit, and P1's line (536d563) stays in the test so the next occurrence names its own
 condition and order instead of "waitFor timed out". Cold clone, not a warm worktree, in both directions.
+
+## Log (P4, 2026-12-03)
+
+**L30 — external verification of the pid guard (not re-run here).** The orchestrator reverted only the guard
+in a cold clone of `e0eb504` (`git checkout 536d563 -- src/host/bridge/rex-adapter.ts`) while keeping the test
+helpers with pids, and `npx vitest run test/rex-bridge.test.ts` did not fail an assertion: it killed the
+process group and took the orchestrator's own shell with it, exit 143, log stopping at `RUN v5.0.5`. The guard
+is load-bearing and the mechanism named in L27 is the right one. Recorded as external evidence; not repeated.
+
+**L31 — P4: the wire test waited on a frame, and a frame is not the state.** In a full cold-clone run the
+first wire test failed `1 failed / 666 passed` with `TypeError: Cannot read properties of undefined (reading
+'deviceId')` at the `push[0].deviceId` assertion, intermittently: three isolated runs of the same file were
+green (the orchestrator's evidence), so it is an ordering race between test files, not a broken test.
+Cause, read in the test and then in the client: it waited for `agent.hello` to leave, which says nothing about
+the device directory, and `Connection.send` runs `sealer.transform` **at call time**, not at flush. A send
+issued before the welcome is therefore sealed against an empty directory, `sealTarget([])` returns null, the
+documented clear path is taken, `prompt.open` goes out with no `push[]`, and the assertion reads `deviceId`
+off `undefined`.
+
+**RED was deterministic, not luck.** Setting `relay.autoWelcome = false`, sending, and delivering the welcome
+afterwards reproduces the exact reported `TypeError` at the same line every time, in a warm worktree. That is
+how the second scenario below is pinned.
+
+**The fix waits on the condition that actually enables sealing.** The test now holds the welcome, asserts the
+precondition is genuinely **absent** while only the frame exists (`sealer.target()` is null), delivers the
+welcome, waits for `sealer.target()?.deviceId === "dev-1"`, and asserts the directory explicitly, naming
+`devices=` and `issues=` in the failure message instead of dying in a mute TypeError. A second test pins the
+race deterministically: a send that precedes the welcome carries no `push` and no `sealedFor` (today's clear
+path), and the next send after the directory settles is sealed to `dev-1`. `test/e2e-wire.test.ts` is now 5
+tests, run 5 times consecutively: **5/5 green, exit 0, five of five**.
+
+**Named, not decided — a product question.** With a pin configured, a send issued before the welcome leaves in
+**clear** even though a peer is announced a moment later. Nothing is broken relative to the documented v1
+boundary (`sealTarget` returns null until a peer is announced), but "pinned session refuses until the directory
+settles" is a different promise and belongs to the owner. The second test is the one to flip if that is the
+decision.
