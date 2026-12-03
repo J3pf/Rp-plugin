@@ -142,6 +142,13 @@ export function createSealer(o) {
         async transform(t, d, opts) {
             if (!d || typeof d !== "object")
                 return d;
+            // Fail closed on a pin problem. Returning a null target would take the documented clear path,
+            // which is exactly the downgrade a hostile relay could induce by changing an advertised key.
+            // R1-001, R1-002 and R1-003 are one property: seal only to a pinned, single, enc1 peer; if
+            // sealing was selected and cannot happen, nothing is sent at all.
+            if (issues.length > 0) {
+                throw new Error(`sealing refused: ${issues.join("; ")}`);
+            }
             const body = d;
             const target = sealTarget(devices, announced);
             switch (t) {

@@ -117,4 +117,48 @@ describe("sealed content on the wire", () => {
     expect(failures[0]).toContain("no se pudo cifrar");
     conn.stop();
   });
-});
+
+  it("sends no plaintext when a pinned device changes its key", async () => {
+    relay = await new FakeRelay().start();
+    const machine = loadOrCreateMachineIdentity(path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rpwirepin-")), "machine.key")).identity;
+    // Pinned under one key; the welcome below announces a DIFFERENT key for the same deviceId.
+    const pinnedKey = generateMachineIdentity().pubkey;
+    const changedKey = generateMachineIdentity().pubkey;
+    relay.welcomeBody = { serverTime: Date.now(), lastSeq: null, pendingAnswers: [], devices: [{ deviceId: "dev-changed", pubkey: changedKey, caps: [CAP_ENC] }] };
+
+    const pins = [{ deviceId: "dev-changed", pubkey: pinnedKey }];
+    const failures: string[] = [];
+    const sealer = createSealer({
+      identity: machine,
+      pins,
+      savePins: () => {},
+      ctx: () => ({ agentId: "a1", agentLabel: "pi@pc", machineId: "m1", machineName: "PC", machineContext: "personal" }),
+    });
+    const conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices),
+      onMessage: () => {},
+      onState: () => {},
+      onSealFailure: (m) => failures.push(m),
+    });
+    conn.start();
+    await received(relay, "agent.hello");
+    await new Promise((r) => setTimeout(r, 50));
+
+    conn.send("prompt.open", { promptId: "P2", kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
+    await new Promise((r) => setTimeout(r, 200));
+
+    // The property: no plaintext on the wire, asserted by absence rather than by a throw.
+    expect(relay.all.filter((e) => e.t === "prompt.open")).toHaveLength(0);
+    expect(JSON.stringify(relay.all)).not.toContain("¿Permitir?");
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatch(/changed|re-pair/);
+    conn.stop();
+  });
+}
+);

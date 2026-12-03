@@ -113,20 +113,18 @@ describe("sealing outbound content", () => {
 
   it("rejects a changed key, surfaces re-pair required, and does not seal", async () => {
     const { sealer } = makeSealer({ devices: [device(tablet, "dev-1")] }, [{ deviceId: "dev-1", pubkey: phone.pubkey }], false);
-    const sealed = (await sealer.transform("prompt.open", OPEN_PROMPT)) as Record<string, any>;
+    // The old contract degraded to clear text here, which let a relay induce a downgrade by changing a
+    // key. Now it refuses outright and the message names the device and its fingerprint.
+    await expect(sealer.transform("prompt.open", OPEN_PROMPT)).rejects.toThrow(/sealing refused/);
     expect(sealer.target()).toBeNull();
     expect(sealer.issues().join(" ")).toContain("device key changed, re-pair required");
-    expect(sealed.title).toBe(OPEN_PROMPT.title);
-    expect(sealed.push).toEqual([]);
   });
 
   it("does not seal to an unknown enc1 device", async () => {
     const { sealer } = makeSealer({ devices: [device(tablet, "unknown")] }, [{ deviceId: "known", pubkey: phone.pubkey }], false);
-    const sealed = (await sealer.transform("prompt.open", OPEN_PROMPT)) as Record<string, any>;
+    await expect(sealer.transform("prompt.open", OPEN_PROMPT)).rejects.toThrow(/sealing refused/);
     expect(sealer.devices()).toEqual([]);
     expect(sealer.target()).toBeNull();
-    expect(sealed.title).toBe(OPEN_PROMPT.title);
-    expect(sealed.push).toEqual([]);
   });
 
   it("seals only to the replacement key after explicit re-pair", async () => {
