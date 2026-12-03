@@ -695,44 +695,18 @@ export class Connection {
             this.sendEnvelope(t, d, opts);
             return;
         }
-        // Before the welcome the directory does not exist yet, and sealing decided against an empty directory
-        // is exactly how a pinned session used to leak clear. Keep the raw body and let flush() seal it, in
-        // call order, once the welcome has populated the directory.
-        if (!this.connected) {
-            const env = envelope(t, d, opts);
-            this.enqueue(env, CRITICAL_TYPES.has(t), false, JSON.stringify(env), undefined, { t, d, opts });
-            // The bound starts when the send is queued, not when a welcome finally flushes it: a welcome that never
-            // arrives must still end in a visible failure, never in a mute queue.
-            if (sealer.awaitDirectory?.())
-                this.armDirectoryWait();
-            return;
-        }
-        // One chain keeps sealing order identical to call order: prompt.open never overtakes prompt.settled.
-        this.sealChain = this.sealChain.then(async () => {
-            if (this.sealFailure) {
-                // S31 / R3-002: every drop is surfaced, not just the first, and not only through onLog.
-                this.o.onLog?.(`e2e: not sending ${t}, an earlier sealing failure is latched`);
-                this.o.onSealFailure?.(`${this.sealFailure} (${t} también bloqueado)`);
-                return;
-            }
-            let body = d;
-            try {
-                body = await sealer.transform(t, d, { id: opts.id });
-            }
-            catch (err) {
-                // Fail closed. Sealing was selected, so a failure here is an unexpected state, not the documented
-                // clear-text degradation (that is sealTarget() returning null). Sending the plaintext would leak it.
-                const message = `RP: no se pudo cifrar ${t}; el envío se canceló para no mandarlo en claro (${err.message})`;
-                this.sealFailure = message;
-                this.o.onLog?.(`e2e: sealing ${t} failed, send aborted: ${err.message}`);
-                this.o.onSealFailure?.(message);
-                return;
-            }
-            this.sendEnvelope(t, body, opts);
-        });
+        // ONE path for every sealed send: queue the RAW body and seal it in flush, in call order. Sealing at call
+        // time was how a pinned session leaked clear; a second sealing path (the old per-send chain) let a
+        // post-welcome send overtake an earlier queued one, which is the same ordering defect with another face.
+        const env = envelope(t, d, opts);
+        this.enqueue(env, CRITICAL_TYPES.has(t), false, JSON.stringify(env), undefined, { t, d, opts });
+        // The bound starts when the send is queued, not when a welcome finally flushes it: a welcome that never
+        // arrives must still end in a visible failure, never in a mute queue.
+        if (sealer.awaitDirectory?.())
+            this.armDirectoryWait();
+        this.flush();
     }
-    sealChain = Promise.resolve();
-    /** Set on the first sealing failure: the chain never silently continues in clear for this session. */
+    /** Set on the first sealing failure: nothing silently continues in clear for this session. */
     sealFailure = null;
     sendEnvelope(t, d, opts = {}) {
         const env = envelope(t, d, opts);
@@ -853,6 +827,11 @@ export class Connection {
             return "ready";
         }
         if (this.sealFailure) {
+            // R4-001: the latch must not keep a spent deadline alive. A send queued after the bound was reached
+            // would otherwise never arm a fresh timer and could sit in the queue mute, which is the same defect
+            // the bound exists to prevent. Report the drop and let the next send start its own window.
+            this.clearDirectoryTimer();
+            this.directoryDeadline = null;
             this.log(`e2e: not sending ${pending.t}, an earlier sealing failure is latched`);
             this.o.onSealFailure?.(`${this.sealFailure} (${pending.t} también bloqueado)`);
             return "drop";

@@ -217,6 +217,91 @@ describe("sealed content on the wire", () => {
     conn.stop();
   });
 
+  /** R4-002 regression: one sealing path. A queued pre-welcome send cannot be overtaken by a later one. */
+  it("keeps call order when a queued send and a post-welcome send meet", async () => {
+    relay = await new FakeRelay().start();
+    relay.autoWelcome = false;
+    const machine = loadOrCreateMachineIdentity(path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rpwireorder-")), "machine" + ".key")).identity;
+    relay.welcomeBody = { serverTime: Date.now(), lastSeq: null, pendingAnswers: [], devices: [{ deviceId: "dev-1", pubkey: phone.pubkey, caps: [CAP_ENC] }] };
+    const sealer = createSealer({
+      identity: machine,
+      pins: [{ deviceId: "dev-1", pubkey: phone.pubkey }],
+      savePins: () => {},
+      ctx: () => ({ agentId: "a1", agentLabel: "pi@pc", machineId: "m1", machineName: "PC", machineContext: "personal" }),
+    });
+    let conn: Connection;
+    conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      // A send issued inside onWelcome must also land after everything queued before it.
+      onWelcome: (w) => {
+        sealer.updateDevices((w as { devices?: unknown }).devices);
+        conn.send("prompt.open", { promptId: "W", kind: "confirm", category: "permission", title: "¿w?", message: "m", options: [{ id: "yes", label: "Sí" }] });
+      },
+      onMessage: () => {},
+      onState: () => {},
+    });
+    conn.start();
+    await received(relay, "agent.hello");
+    const prompt = (id: string) => ({ promptId: id, kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
+    conn.send("prompt.open", prompt("A"));
+    conn.send("prompt.settled", { promptId: "A", preview: "Sí" });
+    conn.send("prompt.open", prompt("B"));
+    relay.deliver(envelope("agent.welcome", relay.welcomeBody));
+
+    await waitFor(() => relay!.all.filter((e) => e.t === "prompt.open").length === 3, 5_000);
+    const openedIds = relay.all.filter((e) => e.t === "prompt.open").map((e) => (e.d as { promptId?: string }).promptId);
+    expect(openedIds).toEqual(["A", "B", "W"]);
+    const order = relay.all.filter((e) => e.t === "prompt.open" || e.t === "prompt.settled").map((e) => `${e.t}:${(e.d as { promptId?: string }).promptId}`);
+    expect(order).toEqual(["prompt.open:A", "prompt.settled:A", "prompt.open:B", "prompt.open:W"]);
+    for (const e of relay.all.filter((x) => x.t === "prompt.open")) expect((e.d as { push?: Array<{ deviceId: string }> }).push?.[0]?.deviceId).toBe("dev-1");
+    expect(JSON.stringify(relay.all)).not.toContain("detalle");
+    conn.stop();
+  });
+
+  /** R4-001 regression: the latch must not leave a spent deadline behind, muting the queue. */
+  it("still reports a send queued after the bound was reached, instead of going mute", async () => {
+    relay = await new FakeRelay().start();
+    relay.autoWelcome = false;
+    const machine = loadOrCreateMachineIdentity(path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rpwirelatch-")), "machine" + ".key")).identity;
+    const failures: string[] = [];
+    const sealer = createSealer({
+      identity: machine,
+      pins: [{ deviceId: "dev-1", pubkey: phone.pubkey }],
+      savePins: () => {},
+      ctx: () => ({ agentId: "a1", agentLabel: "pi@pc", machineId: "m1", machineName: "PC", machineContext: "personal" }),
+    });
+    const conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      directoryWaitMs: 60,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices),
+      onMessage: () => {},
+      onState: () => {},
+      onSealFailure: (m) => failures.push(m),
+    });
+    conn.start();
+    await received(relay, "agent.hello");
+    conn.send("prompt.open", { promptId: "A", kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
+    await waitFor(() => failures.length >= 1, 2_000);
+    expect(failures[0]).toMatch(/60 ms/);
+
+    // The send AFTER the bound is the one that used to go mute: the spent deadline was never cleared.
+    conn.send("prompt.open", { promptId: "B", kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
+    await waitFor(() => failures.length >= 2, 2_000);
+    expect(failures[1]).toMatch(/bloqueado/);
+    expect(relay.all.filter((e) => e.t === "prompt.open")).toHaveLength(0);
+    conn.stop();
+  });
+
   it("aborts the send instead of falling back to clear when sealing fails", async () => {
     relay = await new FakeRelay().start();
     const machine = loadOrCreateMachineIdentity(path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rpwirebad-")), "machine.key")).identity;
