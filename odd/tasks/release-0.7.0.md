@@ -197,3 +197,11 @@ cold clone of `536d563` (`/tmp/rp-cold-p3`) with only the new test copied in, `e
 GREEN: `test/rex-bridge.test.ts` exits 0 with 18 tests, where the same command on the unfixed trees exited
 `-15` in 6 of 6 pool/tree combinations. The new test is deterministic precisely because it asserts the
 *absence* of the signal instead of reproducing the group kill.
+
+**L29 — the cold-clone gate is green, and the 3015 ms red does not reproduce.** `/tmp/rp-cold-e0eb504`
+(checkout `e0eb504`, fresh `npm install`): **41 files passed, 3 skipped (44); 667 tests passed, 19 skipped
+(686); 13.58s; exit 0.** Before the pid guard the same command died by SIGTERM in seconds. What this does
+**not** prove: that the group kill caused the recorded 3015 ms re-arm timeout — a kill at 1.3s cannot produce
+a 3015 ms wait, so the sequence differs and the attribution stays open. What it does mean: that red is not
+reproducible on this commit, and P1's line (536d563) stays in the test so the next occurrence names its own
+condition and order instead of "waitFor timed out". Cold clone, not a warm worktree, in both directions.
