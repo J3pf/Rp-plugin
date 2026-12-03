@@ -110,3 +110,27 @@ L13 (Option C executed): merge `4b7240c` replaced by a linear replay on `integ/d
 - Two mistakes recorded so nobody repeats them: (1) the CHANGELOG union resolver had its sides inverted, placing `[Unreleased]` after main's entries — corrected by `a0937c4` rather than rewriting history, because `git reset --hard` was refused by the safety policy; (2) the T7 extraction patch was first generated in the wrong direction (`git diff 4b7240c HEAD` removes T7); the correct form is `git diff HEAD 4b7240c -- <files>`.
 - **Acceptance test met**: `git diff 4b7240c HEAD -- . ':(exclude)odd/tasks/direct-mode-consolidation.md'` is empty.
 
+L14 (landing, 2026-12-03): CI run `47046230157` on the final linear shape `b830432` = 6 jobs green, `windows (unit)` red. The Windows red is pre-existing and proven job-for-job against `main`'s own run `47036544885` (same file `test/agy-ask-question.test.ts`, same lines 404/516, same assertion `expected [] to have a length of 1`), red since v0.5.1. `origin/main` moved `fc3c314..b830432` by fast-forward — no force anywhere. Local `main` was on the discarded merge `4b7240c`; aligned the safe way after authorisation: `git branch backup/main-merge-shape 4b7240c` first, then `git branch -f main origin/main`. The abandoned shape is now a named branch, not a reflog hope.
+
+L15 (pre-release red unit, branch `fix/export-abs-path`, pushed as `integ/red-unit`): `948916b` file-export, `76d9d83` W-13, `5fde706` sealing. CI run `47047299903` = 6 jobs green, `windows (unit)` red exactly as main. Differential on the shared `execGit` change (old vs new build, four scenarios: success, non-repo exit 128, unknown subcommand, missing binary) = **SAME on code, stdout and stderr**; no regression introduced. That differential surfaced a pre-existing second instance of the W-13 class: a **missing git binary yields `code: 1` with empty stderr on both old and new code**, so "git failed" and "git is not installed" remain indistinguishable. Kept out of this unit by owner decision, filed as follow-up.
+
+L16 (operator error, recorded so it is not repeated): I opened the native review with the worktree detached at `8644bc5`, then **switched to `fix/export-abs-path` while the lineage was still open**. That changed the candidate tree under the authority: `initial_review_tree 712f893f…` vs `current_candidate_tree f57920d2…`, target identity no longer resolving, extra paths (`src/host/git.ts`, `src/host/validate.ts`, `test/file-export.test.ts`, `test/host-hardening.test.ts`). STATUS then returned `action: recover`, `action_disposition: scope_changed` — the provider's own selection, which must not be substituted. **Rule: park the worktree on the reviewed commit until the lineage closes.**
+
+L17 (review state, unresolved and gated): lineage `review-eb3944760fad42f9` on `8644bc5`. Reviewers ran (`opencode-go/deepseek-v4.1-flash`; risk 4701 bytes, reliability 3866 bytes). The refuter ran on **`opencode-go/glm-5.3-flash`** — the fixed model, no 400 — and returned `correction_required`: "candidate-caused severe findings require one bounded correction". **Its findings text was never exposed**: the closure carried only `result_bytes: 2699`, and the following STATUS no longer showed the findings because the state had moved. Recorded as a harness defect (an unactionable verdict), not as an operator error, and never paraphrased. Recovery needs a separate owner authorisation covering this lineage only; not executed.
+
+L18 (per-commit review candidates, prepared and NOT opened — every base ref is a full sha, and the worktree must be parked on the candidate before opening):
+
+| commit | subject | base | size |
+|---|---|---|---|
+| `c74563f` | feat(host): supervise child processes and tunnels | `fc3c31431b32aed124917de16c8902d55a030d44` | 6 files, +898 |
+| `4f4cd94` | feat(host): rp-host serve boots an embedded relay | `c74563f9e09b9d66ae1750965ee3d9c6d6488458` | 12 files, +1098/-5 |
+| `87f3c57` | feat(rp): /rp serve boots direct mode | `4f4cd94e20b0a701e0d1af12fd53d385aa433248` | 14 files, +1193/-12 |
+| `8644bc5` | feat(e2e): seal prompt, event and push (reviewed, closed correction_required) | `87f3c571b3c3b8e53bfcd9de1d8b4316b12f5c80` | 22 files, +1074/-7 |
+| `549e42a` | fix(e2e): seal the push body without the prompt id | `8644bc5468090922ad078ebadc3b65a42ff4d1c9` | 3 files, +8/-4 |
+| `6e1ffe7` | feat(rp): document and complete the serve surface (T7) | `549e42a97dbf5f8317fcf859b6fb3b98c6cce118` | 6 files, +125/-4 |
+
+All six are far under the budget that refused the 4486-line merge candidate, which is the practical proof for Option C.
+
+L19 (version unit, `ff4fc45`): `package.json` -> `0.7.0`; `CHANGELOG.md` `[Unreleased]` -> `[0.7.0] - 2026-12-03` with a Spanish `### Fixed` section for the three red-unit fixes, in the repo's user-facing voice; `odd/tasks/release-0.7.0.md` carries the release notes, the dependency split (`ws` high and actionable here; `@earendil-works/pi-coding-agent` and `gentle-pi` criticals belong to the Pi plugin host through `cross-spawn`, not to RP's code; `proxy-agent` moderate reachable only through the proxy chain), the human install ritual, and the `PENDIENTE` marker for the app's session capabilities, left for the orchestrator. Not tagged: the tag waits for owner authorisation and relay's corrective unit.
+
+
