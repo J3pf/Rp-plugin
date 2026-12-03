@@ -87,6 +87,7 @@ describe("R4-002: a keyless welcome must not restore clear sending", () => {
     relay.welcomeBody = welcomeKeyed;
     const pins = [{ deviceId: "dev-a", pubkey: generateMachineIdentity().pubkey }];
     const failures: string[] = [];
+    const states: string[] = [];
     const sealer = createSealer({
       identity: machine,
       pins,
@@ -102,11 +103,11 @@ describe("R4-002: a keyless welcome must not restore clear sending", () => {
       makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
       onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices),
       onMessage: () => {},
-      onState: () => {},
+      onState: (st: string) => states.push(st),
       onSealFailure: (m) => failures.push(m),
     });
     conn.start();
-    await waitFor(() => relay!.all.some((e) => e.t === "agent.hello"));
+    await waitFor(() => states.includes("connected") && relay!.all.some((e) => e.t === "agent.hello"));
 
     // PRECONDITIONS FIRST, or this test can pass vacuously: a pin must exist, a mismatch must have
     // happened, and the refusal must actually be in force before the hostile welcome arrives.
