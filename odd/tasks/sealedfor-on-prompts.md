@@ -35,10 +35,31 @@ S6. **The redacted shape is shared across transports.** `title = agentLabel`, `m
     `options = []`, `questions = null`, `redacted = true` for an opaque sealed prompt with no
     per-device body — the same shape on direct, FCM and APNs. Our three-shape handling (sealed body /
     content-free variant / no `push[]`) applies to push as well, not only to the websocket.
-S7. Open question to settle at implementation, not to assume: our sealed `prompt.open.push` entries are
-    currently documented as `{ deviceId, body }`. Relay describes its sealed push as `{ pushId, enc }`.
-    Confirm from relay's `PROTOCOLO`/schema which side composes which, and do not "fix" the field names
-    by guesswork — a wrong guess here is another silent degradation.
+S7. **Resolved from relay's code (main `42a7317`), not from memory — two layers, both real.**
+    `packages/protocol/src/push.ts` and the `prompt.open` handler in `src/domain/prompts.ts`:
+
+    - `{ deviceId, body }` in `prompt.open.push[]` is **our side**. Relay's handler deletes `push` from
+      the broadcast `prompt.opened` before any app sees it, so the app never receives `push[]` — which
+      confirms the three-shape handling from the other direction.
+    - `body` must decrypt into a full **`PushPromptBody`**, because that is what the phone parses:
+      `pushId?`, `promptId`, `agentId`, `agentLabel`, `machineId`, `machineName`, `machineContext`,
+      `kind`, `category`, `title` (SealedText), `message` (plain ≤500 chars OR Sealed, nullable),
+      `options[]` of `{ id, label: SealedText }`, `allowFreeText`, `danger?`, `redacted?`.
+    - `{ pushId, enc }` is **relay's** APNs on-the-wire body, composed from ours in
+      `src/push/dispatcher.ts`: `apnsBody = sealed ? { pushId, enc: sealed } : …`, then
+      `wrapApnsPayload(encryptPush(d.push_key, apnsBody), kind)`. Two layers: `enc` carries the
+      machine-sealed `PushPromptBody`, and the whole `apnsBody` is encrypted again to the device push
+      key with `aps` attached outside.
+
+    **What the test asserts, therefore:** the decrypted inner payload is a `PushPromptBody` with
+    `title` / `options[].label` / `message` in sealed form and **no plaintext prompt fields beside
+    them**; and the outer body is exactly `{ pushId, enc }`. Asserting `{ deviceId, body }` on the wire
+    would assert our own input rather than what the phone receives.
+S8. `sealedFor` is confirmed in relay's implementation, not inferred: relay computes it from the prompt
+    and filters WebSocket delivery to `c.deviceId === sealedFor && c.enc1 === true`, using the shared
+    content-free shape for every other connection. Omit `sealedFor` and `carried` is true with
+    `sealedFor` null, so **no** websocket connection gets content and the prompt travels only inside
+    the per-device push body — exactly the S2 degradation, now proven rather than suspected.
 
 ## Tasks
 
