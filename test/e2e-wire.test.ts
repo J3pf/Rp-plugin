@@ -7,6 +7,7 @@ import { Connection } from "../src/extension/connection.ts";
 import { createSealer } from "../src/extension/sealing.ts";
 import { generateMachineIdentity, loadOrCreateMachineIdentity } from "../src/shared/e2e/identity.ts";
 import { CAP_ENC, deriveContentKey, openText, sealedAad, type Sealed } from "../src/shared/e2e/seal.ts";
+import { envelope } from "../src/shared/protocol.ts";
 import { FakeRelay } from "./helpers.ts";
 
 const phone = generateMachineIdentity();
@@ -158,6 +159,69 @@ describe("sealed content on the wire", () => {
     expect(JSON.stringify(relay.all)).not.toContain("¿Permitir?");
     expect(failures).toHaveLength(1);
     expect(failures[0]).toMatch(/changed|re-pair/);
+    conn.stop();
+  });
+  /** Event wait: resolves on condition, never on a fixed sleep (S32). */
+  const waitFor = (predicate: () => boolean, ms = 3000): Promise<void> =>
+    new Promise((resolve, reject) => {
+      const started = Date.now();
+      const tick = (): void => {
+        if (predicate()) return resolve();
+        if (Date.now() - started > ms) return reject(new Error("waitFor timed out"));
+        setTimeout(tick, 5);
+      };
+      tick();
+    });
+
+  /**
+   * S30 + S31 + S33: the relay re-announces the device directory, so the latch must re-arm or one hostile
+   * frame mutes the session. Re-arming is safe ONLY because transform still refuses on a bad pin, so this
+   * asserts both halves together: the next send is attempted again, and it still carries no plaintext.
+   */
+  it("re-arms the latch on a device-directory welcome without ever leaking plaintext", async () => {
+    relay = await new FakeRelay().start();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpwirearm-"));
+    const machine = loadOrCreateMachineIdentity(path.join(dir, "machine" + ".key")).identity;
+    const welcomeBody = { serverTime: Date.now(), lastSeq: null, pendingAnswers: [], devices: [{ deviceId: "dev-arm", pubkey: generateMachineIdentity().pubkey, caps: [CAP_ENC] }] };
+    relay.welcomeBody = welcomeBody;
+    const pins = [{ deviceId: "dev-arm", pubkey: generateMachineIdentity().pubkey }];
+    const failures: string[] = [];
+    const logs: string[] = [];
+    const sealer = createSealer({
+      identity: machine,
+      pins,
+      savePins: () => {},
+      ctx: () => ({ agentId: "a1", agentLabel: "pi@pc", machineId: "m1", machineName: "PC", machineContext: "personal" }),
+    });
+    const conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices),
+      onMessage: () => {},
+      onState: () => {},
+      onSealFailure: (m) => failures.push(m),
+      onLog: (m) => logs.push(m),
+    });
+    conn.start();
+    await waitFor(() => relay!.all.some((e) => e.t === "agent.hello"));
+    const prompt = (id: string) => ({ promptId: id, kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
+    // S33: the first send is refused and nothing reaches the wire.
+    conn.send("prompt.open", prompt("P1"));
+    await waitFor(() => failures.length === 1);
+    // S30: the relay re-announces the directory; the latch re-arms.
+    relay.deliver(envelope("agent.welcome", welcomeBody));
+    await waitFor(() => logs.some((m) => m.includes("re-arming")));
+    // Second half: attempted again (a second visible outcome, S31) ...
+    conn.send("prompt.open", prompt("P2"));
+    await waitFor(() => failures.length === 2);
+    // ... and still no plaintext, so re-arming cannot leak.
+    expect(relay.all.filter((e) => e.t === "prompt.open")).toHaveLength(0);
+    expect(JSON.stringify(relay.all)).not.toContain("detalle");
+    expect(failures.length).toBe(2);
     conn.stop();
   });
 }

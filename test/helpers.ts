@@ -38,6 +38,13 @@ export class FakeRelay {
   pollWaiters: Array<(m: Envelope[]) => void> = [];
   httpResponses = new Map<string, (req: http.IncomingMessage, body: any) => { status: number; body?: any; headers?: Record<string, string> }>();
   port = 0;
+  /** Relay -> agent delivery, which the double previously could not do: needed to observe a re-arm. */
+  deliver(env: Envelope, only?: (conn: RelayConn) => boolean): void {
+    for (const conn of this.conns) {
+      if (only && !only(conn)) continue;
+      conn.ws.send(JSON.stringify(env));
+    }
+  }
 
   async start(port = 0): Promise<this> {
     this.server.on("upgrade", (req, socket, head) => {

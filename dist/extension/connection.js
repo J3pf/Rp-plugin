@@ -507,6 +507,13 @@ export class Connection {
     }
     handle(env) {
         if (env.t === "agent.welcome") {
+            // S30 / R3-001: a welcome is the relay re-announcing the device directory, which is exactly when a
+            // pin may have changed. Without re-arming, one malformed or hostile frame would make the plugin mute
+            // for the rest of the session. Retries stay safe because transform still refuses on a bad pin.
+            if (this.sealFailure) {
+                this.sealFailure = null;
+                this.o.onLog?.("e2e: device directory re-announced, re-arming the sealing latch");
+            }
             this.welcomed = true;
             this.probingWs = false;
             this.clearStabilityTimer();
@@ -686,7 +693,9 @@ export class Connection {
         // One chain keeps sealing order identical to call order: prompt.open never overtakes prompt.settled.
         this.sealChain = this.sealChain.then(async () => {
             if (this.sealFailure) {
+                // S31 / R3-002: every drop is surfaced, not just the first, and not only through onLog.
                 this.o.onLog?.(`e2e: not sending ${t}, an earlier sealing failure is latched`);
+                this.o.onSealFailure?.(`${this.sealFailure} (${t} también bloqueado)`);
                 return;
             }
             let body = d;
