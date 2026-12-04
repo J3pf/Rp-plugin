@@ -300,3 +300,14 @@ still hung the suite once.
 targeted validator rejected the earlier correction. `assess` on this range says medium / `reviewDue: false`, and
 a fresh lineage over the successor of a stopped one would route around the stop rather than review it. The
 release still waits on the owner's tag decision and on that review decision.
+
+**L35 — authority answered, and the answer is "leave it stopped".** No new lineage, no maintainer repair path, no
+successor lineage over a stopped one. `assess` says medium with `reviewDue: false`, so no review is due, and a
+fresh START over the successor of `review-9ac111fa457e1a57` would be routing around the stop rather than
+reviewing. The lineage stays stopped **with its reason recorded** here; resuming it later is the owner's decision
+with the binding the stop itself prints. The `v0.7.0` tag remains the owner's decision too.
+
+The lesson worth carrying out of this unit is not the fix: it is that `562ea5e` passed 5 × 10 and 5 × 47 on two
+files and still hung the whole suite once. A per-file green is not a suite green, and a synchronous loop that
+freezes the event loop is invisible to `testTimeout` — the run has to be bounded from outside, and a hang must be
+counted as a defect, never as slowness.
