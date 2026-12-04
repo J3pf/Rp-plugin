@@ -333,6 +333,67 @@ function sanitizeHeaderFilename(name: string): string {
   return name.replace(/[\r\n"\\]/g, "_").slice(0, 200) || "image.png";
 }
 
+export class MediaUploadHttpError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly retryAfterMs?: number,
+  ) {
+    super(message);
+    this.name = "MediaUploadHttpError";
+  }
+}
+
+function parseRetryAfterMs(headerVal: string | string[] | undefined): number | undefined {
+  const raw = Array.isArray(headerVal) ? headerVal[0] : headerVal;
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    if (Number.isFinite(secs) && secs >= 0) return Math.min(15_000, Math.max(500, secs * 1000));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta > 0) return Math.min(15_000, Math.max(500, delta));
+  }
+  return undefined;
+}
+
+const MAX_CONCURRENT_MEDIA_UPLOADS = 2;
+const MAX_RATE_LIMIT_RETRIES = 2;
+const FAILED_RATE_LIMIT_SHA_COOLDOWN_MS = 60_000;
+
+let activeMediaUploads = 0;
+const mediaUploadWaiters: Array<() => void> = [];
+let globalRateLimitedUntilMs = 0;
+
+async function withSharedMediaUploadSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeMediaUploads >= MAX_CONCURRENT_MEDIA_UPLOADS) {
+    await new Promise<void>((resolve) => mediaUploadWaiters.push(resolve));
+  } else {
+    activeMediaUploads++;
+  }
+  try {
+    return await fn();
+  } finally {
+    const next = mediaUploadWaiters.shift();
+    if (next) {
+      next();
+    } else {
+      activeMediaUploads--;
+    }
+  }
+}
+
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref?.();
+  });
+}
+
 export async function uploadAgentMediaBlob(opts: {
   relayUrl: string;
   token: string;
@@ -399,7 +460,9 @@ export async function uploadAgentMediaBlob(opts: {
           }
           const status = res.statusCode ?? 0;
           if (status !== 201 && status !== 200) {
-            done(new Error(json?.error?.message ?? `agent_media upload failed (${status})`));
+            const msg = json?.error?.message ?? `agent_media upload failed (${status})`;
+            const retryAfterMs = status === 429 ? parseRetryAfterMs(res.headers["retry-after"]) : undefined;
+            done(new MediaUploadHttpError(msg, status, retryAfterMs));
             return;
           }
           if (typeof json?.blobId !== "string" || typeof json?.sha256 !== "string" || typeof json?.size !== "number") {
@@ -452,6 +515,7 @@ export class AgentMediaUploader {
   private readonly bySha = new Map<string, ImageRef>();
   private readonly byPath = new Map<string, PathCacheEntry>();
   private readonly inFlight = new Map<string, Promise<ImageRef | null>>();
+  private readonly rateLimitedShaUntil = new Map<string, number>();
   private readonly maxCache: number;
   private readonly compressThreshold: number;
   private readonly maxUploadBytes: number;
@@ -515,6 +579,20 @@ export class AgentMediaUploader {
     }
   }
 
+  private rememberRateLimitedSha(rawSha: string, untilMs: number): void {
+    const now = Date.now();
+    for (const [k, exp] of this.rateLimitedShaUntil) {
+      if (exp <= now) this.rateLimitedShaUntil.delete(k);
+    }
+    this.rateLimitedShaUntil.delete(rawSha);
+    this.rateLimitedShaUntil.set(rawSha, untilMs);
+    while (this.rateLimitedShaUntil.size > this.maxCache) {
+      const oldest = this.rateLimitedShaUntil.keys().next().value;
+      if (!oldest) break;
+      this.rateLimitedShaUntil.delete(oldest);
+    }
+  }
+
   private rememberPath(filePath: string, mtimeMs: number, size: number, ref: ImageRef): void {
     this.byPath.delete(filePath);
     this.byPath.set(filePath, { mtimeMs, size, ref });
@@ -562,6 +640,14 @@ export class AgentMediaUploader {
     const active = this.inFlight.get(rawSha);
     if (active) return active;
 
+    const cooldownUntil = this.rateLimitedShaUntil.get(rawSha);
+    if (cooldownUntil !== undefined) {
+      if (Date.now() < cooldownUntil) {
+        return null;
+      }
+      this.rateLimitedShaUntil.delete(rawSha);
+    }
+
     const task = (async (): Promise<ImageRef | null> => {
       try {
         if (this.opts.redact()) return null;
@@ -588,11 +674,74 @@ export class AgentMediaUploader {
         }
         if (this.opts.redact()) return null;
 
-        const uploaded = await this.uploadFn({
-          buf: payloadBuf,
-          mime: payloadSniffed.mime,
-          filename: uploadName,
-        });
+        let uploaded: UploadResult | null = null;
+        let attempt = 0;
+        let cooldownDeferrals = 0;
+        while (attempt <= MAX_RATE_LIMIT_RETRIES) {
+          const waitGlobal = globalRateLimitedUntilMs - Date.now();
+          if (waitGlobal > 0) {
+            await sleepMs(Math.min(waitGlobal, 15_000));
+          }
+          if (this.opts.redact()) return null;
+          let deferredMs = 0;
+          try {
+            const slotResult = await withSharedMediaUploadSlot(async (): Promise<
+              { kind: "ok"; value: UploadResult } | { kind: "redacted" } | { kind: "cooldown"; waitMs: number }
+            > => {
+              if (this.opts.redact()) return { kind: "redacted" };
+              const remainingCooldown = globalRateLimitedUntilMs - Date.now();
+              if (remainingCooldown > 0) {
+                return { kind: "cooldown", waitMs: Math.min(remainingCooldown, 15_000) };
+              }
+              try {
+                const value = await this.uploadFn({
+                  buf: payloadBuf,
+                  mime: payloadSniffed.mime,
+                  filename: uploadName,
+                });
+                return { kind: "ok", value };
+              } catch (err: any) {
+                const status = typeof err?.status === "number" ? err.status : 0;
+                if (status === 429) {
+                  const retryMs =
+                    typeof err?.retryAfterMs === "number" && Number.isFinite(err.retryAfterMs) && err.retryAfterMs > 0
+                      ? Math.min(15_000, err.retryAfterMs)
+                      : Math.min(15_000, 1_500 * 2 ** attempt);
+                  globalRateLimitedUntilMs = Math.max(globalRateLimitedUntilMs, Date.now() + retryMs);
+                }
+                throw err;
+              }
+            });
+            if (slotResult.kind === "redacted") return null;
+            if (slotResult.kind === "cooldown") {
+              deferredMs = slotResult.waitMs;
+            } else {
+              uploaded = slotResult.value;
+              break;
+            }
+          } catch (err: any) {
+            const status = typeof err?.status === "number" ? err.status : 0;
+            if (status === 429) {
+              const retryMs = Math.max(1, Math.min(15_000, globalRateLimitedUntilMs - Date.now()));
+              if (attempt < MAX_RATE_LIMIT_RETRIES) {
+                attempt++;
+                await sleepMs(retryMs);
+                continue;
+              }
+              this.rememberRateLimitedSha(rawSha, Date.now() + FAILED_RATE_LIMIT_SHA_COOLDOWN_MS);
+            }
+            throw err;
+          }
+          if (deferredMs > 0) {
+            if (++cooldownDeferrals > MAX_RATE_LIMIT_RETRIES + 2) {
+              this.rememberRateLimitedSha(rawSha, Date.now() + FAILED_RATE_LIMIT_SHA_COOLDOWN_MS);
+              return null;
+            }
+            await sleepMs(deferredMs);
+          }
+        }
+        if (!uploaded) return null;
+        this.rateLimitedShaUntil.delete(rawSha);
 
         const ref: ImageRef = {
           type: "image_ref",

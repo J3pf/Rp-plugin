@@ -464,4 +464,198 @@ describe("media-upload", () => {
       expect.arrayContaining([expect.objectContaining({ type: "image_ref", blobId: "01IMGONLY00000000000000001" })]),
     );
   });
+
+  it("bounds shared upload concurrency across uploaders and retries cleanly on HTTP 429", async () => {
+    const root = makeTmp("rp-media-throttle-");
+    const files = Array.from({ length: 6 }, (_, i) => {
+      const p = path.join(root, `img-${i}.png`);
+      // Distinct 1x1 PNG buffers by appending a trailing comment byte so each has a unique SHA
+      fs.writeFileSync(p, Buffer.concat([TINY_PNG, Buffer.from([i])]));
+      return p;
+    });
+
+    let active = 0;
+    let peak = 0;
+    let attempts = 0;
+    let rateLimitHits = 0;
+    const errors: string[] = [];
+
+    const mkUploader = (id: string) =>
+      new AgentMediaUploader({
+        relayUrl: "http://127.0.0.1:9",
+        token: "rpm_test",
+        agentId: id,
+        redact: () => false,
+        allowedRoots: () => [root],
+        onError: (m) => errors.push(m),
+        uploadFn: async ({ buf, mime }) => {
+          active++;
+          peak = Math.max(peak, active);
+          attempts++;
+          try {
+            await new Promise((r) => setTimeout(r, 15));
+            if (rateLimitHits === 0) {
+              rateLimitHits++;
+              const err: any = new Error("demasiadas peticiones");
+              err.status = 429;
+              err.retryAfterMs = 20;
+              throw err;
+            }
+            return {
+              blobId: `01THR0000000000000000000${attempts}`,
+              sha256: crypto.createHash("sha256").update(buf).digest("hex"),
+              size: buf.length,
+              mime,
+            };
+          } finally {
+            active--;
+          }
+        },
+      });
+
+    // Simulate 3 separate bridged sessions uploading in parallel
+    const uploaders = [mkUploader("m1:a1"), mkUploader("m1:a2"), mkUploader("m1:a3")];
+    const results = await Promise.all(files.map((f, i) => uploaders[i % uploaders.length]!.uploadFile(f)));
+
+    expect(peak).toBeLessThanOrEqual(2);
+    expect(errors).toEqual([]);
+    expect(results.every((r) => r !== null)).toBe(true);
+  });
+
+  it("never exceeds shared concurrency cap when a new upload races a waking waiter", async () => {
+    const root = makeTmp("rp-media-sem-race-");
+    const files = Array.from({ length: 4 }, (_, i) => {
+      const p = path.join(root, `race-${i}.png`);
+      fs.writeFileSync(p, Buffer.concat([TINY_PNG, Buffer.from([120 + i])]));
+      return p;
+    });
+    let active = 0;
+    let peak = 0;
+    const resolvers: Array<() => void> = [];
+    const uploader = new AgentMediaUploader({
+      relayUrl: "http://127.0.0.1:9",
+      token: "rpm_test",
+      agentId: "m1:race",
+      redact: () => false,
+      allowedRoots: () => [root],
+      uploadFn: async ({ buf, mime }) => {
+        active++;
+        peak = Math.max(peak, active);
+        try {
+          await new Promise<void>((r) => resolvers.push(r));
+          return {
+            blobId: `01RACE0000000000000000000${resolvers.length}`,
+            sha256: crypto.createHash("sha256").update(buf).digest("hex"),
+            size: buf.length,
+            mime,
+          };
+        } finally {
+          active--;
+        }
+      },
+    });
+    const p0 = uploader.uploadFile(files[0]!);
+    const p1 = uploader.uploadFile(files[1]!);
+    const p2 = uploader.uploadFile(files[2]!);
+    await new Promise((r) => setTimeout(r, 10));
+    let p3!: Promise<unknown>;
+    resolvers[0]!();
+    Promise.resolve()
+      .then(() => {})
+      .then(() => {
+        p3 = uploader.uploadFile(files[3]!);
+      });
+    await new Promise((r) => setTimeout(r, 20));
+    for (let i = 0; i < 10; i++) {
+      while (resolvers.length > 0) resolvers.shift()!();
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    await Promise.all([p0, p1, p2, p3]);
+    expect(peak).toBeLessThanOrEqual(2);
+  });
+
+  it("re-checks redact() after acquiring a queued upload slot", async () => {
+    const root = makeTmp("rp-media-redact-queue-");
+    const files = Array.from({ length: 3 }, (_, i) => {
+      const p = path.join(root, `red-${i}.png`);
+      fs.writeFileSync(p, Buffer.concat([TINY_PNG, Buffer.from([140 + i])]));
+      return p;
+    });
+    let redact = false;
+    const resolvers: Array<() => void> = [];
+    const uploaded: string[] = [];
+    const uploader = new AgentMediaUploader({
+      relayUrl: "http://127.0.0.1:9",
+      token: "rpm_test",
+      agentId: "m1:redact",
+      redact: () => redact,
+      allowedRoots: () => [root],
+      uploadFn: async ({ buf, mime, filename }) => {
+        uploaded.push(filename);
+        await new Promise<void>((r) => resolvers.push(r));
+        return {
+          blobId: `01RED00000000000000000000${uploaded.length}`,
+          sha256: crypto.createHash("sha256").update(buf).digest("hex"),
+          size: buf.length,
+          mime,
+        };
+      },
+    });
+    const p0 = uploader.uploadFile(files[0]!);
+    const p1 = uploader.uploadFile(files[1]!);
+    const p2 = uploader.uploadFile(files[2]!);
+    await new Promise((r) => setTimeout(r, 10));
+    redact = true;
+    while (resolvers.length > 0) resolvers.shift()!();
+    await new Promise((r) => setTimeout(r, 10));
+    while (resolvers.length > 0) resolvers.shift()!();
+    expect(await p2).toBeNull();
+    await Promise.all([p0, p1]);
+    expect(uploaded).toHaveLength(2);
+  });
+
+  it("honors global 429 cooldown for waiters already queued for an upload slot", async () => {
+    const root = makeTmp("rp-media-429-waiter-");
+    const files = Array.from({ length: 3 }, (_, i) => {
+      const p = path.join(root, `rl-${i}.png`);
+      fs.writeFileSync(p, Buffer.concat([TINY_PNG, Buffer.from([160 + i])]));
+      return p;
+    });
+    const resolvers: Array<(err?: any) => void> = [];
+    const startTimes: Record<string, number> = {};
+    let rateLimitedAt = 0;
+    const uploader = new AgentMediaUploader({
+      relayUrl: "http://127.0.0.1:9",
+      token: "rpm_test",
+      agentId: "m1:rl",
+      redact: () => false,
+      allowedRoots: () => [root],
+      uploadFn: async ({ buf, mime, filename }) => {
+        startTimes[filename] = Date.now();
+        if (filename === "rl-0.png" && rateLimitedAt === 0) {
+          await new Promise<void>((res, rej) => resolvers.push((e) => (e ? rej(e) : res())));
+        } else if (filename === "rl-1.png") {
+          await new Promise<void>((res) => resolvers.push(() => res()));
+        }
+        return {
+          blobId: `01RL000000000000000000000${Object.keys(startTimes).length}`,
+          sha256: crypto.createHash("sha256").update(buf).digest("hex"),
+          size: buf.length,
+          mime,
+        };
+      },
+    });
+    const p0 = uploader.uploadFile(files[0]!);
+    const p1 = uploader.uploadFile(files[1]!);
+    const p2 = uploader.uploadFile(files[2]!);
+    await new Promise((r) => setTimeout(r, 10));
+    rateLimitedAt = Date.now();
+    const err429: any = new Error("demasiadas peticiones");
+    err429.status = 429;
+    err429.retryAfterMs = 150;
+    resolvers[0]!(err429);
+    resolvers[1]!();
+    await Promise.all([p0, p1, p2]);
+    expect(startTimes["rl-2.png"]! - rateLimitedAt).toBeGreaterThanOrEqual(120);
+  });
 });
