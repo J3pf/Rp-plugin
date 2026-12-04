@@ -2,7 +2,7 @@ import { createPrivateKey } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Connection } from "../src/extension/connection.ts";
 import { createSealer } from "../src/extension/sealing.ts";
 import { generateMachineIdentity, loadOrCreateMachineIdentity } from "../src/shared/e2e/identity.ts";
@@ -36,6 +36,10 @@ async function received(r: FakeRelay, t: string, timeoutMs = 5000) {
 describe("sealed content on the wire", () => {
   it("seals prompt content in order and advertises enc1 in agent.hello", async () => {
     relay = await new FakeRelay().start();
+    // Hold the welcome: `agent.hello` leaving is only a frame, while the device directory that makes
+    // sealing possible is populated by the welcome. Waiting on the frame raced a send against an empty
+    // directory, which left `prompt.open` without `push[]` and failed with a mute TypeError.
+    relay.autoWelcome = false;
     const machine = loadOrCreateMachineIdentity(path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rpwire-")), "machine.key")).identity;
     relay.welcomeBody = { serverTime: Date.now(), lastSeq: null, pendingAnswers: [], devices: [{ deviceId: "dev-1", pubkey: phone.pubkey, caps: [CAP_ENC] }] };
 
@@ -63,6 +67,13 @@ describe("sealed content on the wire", () => {
     const hello = (await received(relay, "agent.hello"))[0]!.d as Record<string, unknown>;
     expect(hello.caps).toEqual([CAP_ENC]);
 
+    // The precondition, asserted before the send: the frame is not the state. Until the welcome lands,
+    // the sealer has no target and a send cannot seal - so this is asserted, not assumed.
+    expect(sealer.target(), `sealer target present before the welcome: ${JSON.stringify(sealer.devices())}`).toBeNull();
+    relay.deliver(envelope("agent.welcome", relay.welcomeBody));
+    await waitFor(() => sealer.target()?.deviceId === "dev-1");
+    expect(sealer.devices().map(({ deviceId, caps }) => ({ deviceId, caps })), `sealer directory did not settle: devices=${JSON.stringify(sealer.devices())} issues=${JSON.stringify(sealer.issues())}`).toEqual([{ deviceId: "dev-1", caps: [CAP_ENC] }]);
+
     conn.send("prompt.open", { promptId: "P1", kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
     conn.send("prompt.settled", { promptId: "P1", preview: "Sí" });
 
@@ -77,6 +88,270 @@ describe("sealed content on the wire", () => {
     expect(relay.all.findIndex((e) => e.t === "prompt.open")).toBeLessThan(relay.all.findIndex((e) => e.t === "prompt.settled"));
     conn.stop();
   });
+
+  /**
+   * Owner decision (P5): sealing happens when the directory can answer, not when the caller called. A send
+   * issued before the welcome WAITS for the directory and leaves sealed, instead of going out in clear. This
+   * is the inverted half of the frame-versus-state race: same trigger, opposite assertion.
+   */
+  it("seals a send issued before the welcome once the directory settles", async () => {
+    relay = await new FakeRelay().start();
+    relay.autoWelcome = false;
+    const machine = loadOrCreateMachineIdentity(path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rpwirerace-")), "machine" + ".key")).identity;
+    relay.welcomeBody = { serverTime: Date.now(), lastSeq: null, pendingAnswers: [], devices: [{ deviceId: "dev-1", pubkey: phone.pubkey, caps: [CAP_ENC] }] };
+    const failures: string[] = [];
+    const sealer = createSealer({
+      identity: machine,
+      pins: [{ deviceId: "dev-1", pubkey: phone.pubkey }],
+      savePins: () => {},
+      ctx: () => ({ agentId: "a1", agentLabel: "pi@pc", machineId: "m1", machineName: "PC", machineContext: "personal" }),
+    });
+    const conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices),
+      onMessage: () => {},
+      onState: () => {},
+      onSealFailure: (m) => failures.push(m),
+    });
+    conn.start();
+    await received(relay, "agent.hello");
+    expect(sealer.target()).toBeNull();
+
+    const prompt = (id: string) => ({ promptId: id, kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
+    conn.send("prompt.open", prompt("P1"));
+    relay.deliver(envelope("agent.welcome", relay.welcomeBody));
+
+    const sealed = (await received(relay, "prompt.open"))[0]!.d as Record<string, unknown>;
+    expect((sealed.push as Array<{ deviceId: string }>)[0]?.deviceId).toBe("dev-1");
+    expect(JSON.stringify(relay.all)).not.toContain("detalle");
+    expect(failures).toHaveLength(0);
+    conn.stop();
+  });
+
+  /**
+   * The keyless v1 path must not become a wait: with no pin there is nothing to wait for, so the send goes
+   * out in clear immediately, exactly as before. "Wait when waiting helps" is the rule, not "wait always".
+   */
+  it("keeps the keyless v1 clear path without waiting for a directory", async () => {
+    relay = await new FakeRelay().start();
+    relay.autoWelcome = false;
+    const machine = loadOrCreateMachineIdentity(path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rpwirev1-")), "machine" + ".key")).identity;
+    // Keyless v1: the relay announces no device at all, so there is no directory to wait for.
+    relay.welcomeBody = { serverTime: Date.now(), lastSeq: null, pendingAnswers: [], devices: [] };
+    const failures: string[] = [];
+    // No pins: sealing is not selected for this machine.
+    const sealer = createSealer({
+      identity: machine,
+      pins: [],
+      savePins: () => {},
+      ctx: () => ({ agentId: "a1", agentLabel: "pi@pc", machineId: "m1", machineName: "PC", machineContext: "personal" }),
+    });
+    const conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      directoryWaitMs: 5_000,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices),
+      onMessage: () => {},
+      onState: () => {},
+      onSealFailure: (m) => failures.push(m),
+    });
+    conn.start();
+    await received(relay, "agent.hello");
+
+    const startedAt = Date.now();
+    conn.send("prompt.open", { promptId: "P1", kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
+    relay.deliver(envelope("agent.welcome", relay.welcomeBody));
+    const clear = (await received(relay, "prompt.open", 1_000))[0]!.d as Record<string, unknown>;
+    expect((clear.push as unknown[] | undefined) ?? []).toHaveLength(0);
+    expect(clear.title).toBe("¿Permitir?");
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(failures).toHaveLength(0);
+    conn.stop();
+  });
+
+  /**
+   * The bound, and why it is a bound: with a pin configured and no welcome ever arriving, the queue cannot
+   * stay mute forever and must never resolve the wait by sending clear. It fails visibly, naming the wait.
+   */
+  it("fails visibly, never in clear, when a pinned directory does not settle in time", async () => {
+    relay = await new FakeRelay().start();
+    relay.autoWelcome = false;
+    const machine = loadOrCreateMachineIdentity(path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rpwiredead-")), "machine" + ".key")).identity;
+    const failures: string[] = [];
+    const sealer = createSealer({
+      identity: machine,
+      pins: [{ deviceId: "dev-1", pubkey: phone.pubkey }],
+      savePins: () => {},
+      ctx: () => ({ agentId: "a1", agentLabel: "pi@pc", machineId: "m1", machineName: "PC", machineContext: "personal" }),
+    });
+    const conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      directoryWaitMs: 80,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices),
+      onMessage: () => {},
+      onState: () => {},
+      onSealFailure: (m) => failures.push(m),
+    });
+    conn.start();
+    await received(relay, "agent.hello");
+    // Controlled clock: the bound is our own timer, so it is advanced exactly instead of racing a real wait.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      conn.send("prompt.open", { promptId: "P1", kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(failures.length).toBe(1);
+      expect(failures[0]).toMatch(/80 ms|no asent/i);
+      expect(relay.all.filter((e) => e.t === "prompt.open")).toHaveLength(0);
+      expect(JSON.stringify(relay.all)).not.toContain("detalle");
+    } finally {
+      vi.useRealTimers();
+      conn.stop();
+    }
+  });
+
+  /** R4-002 regression: one sealing path. A queued pre-welcome send cannot be overtaken by a later one. */
+  it("keeps call order when a queued send and a post-welcome send meet", async () => {
+    relay = await new FakeRelay().start();
+    relay.autoWelcome = false;
+    const machine = loadOrCreateMachineIdentity(path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rpwireorder-")), "machine" + ".key")).identity;
+    relay.welcomeBody = { serverTime: Date.now(), lastSeq: null, pendingAnswers: [], devices: [{ deviceId: "dev-1", pubkey: phone.pubkey, caps: [CAP_ENC] }] };
+    const sealer = createSealer({
+      identity: machine,
+      pins: [{ deviceId: "dev-1", pubkey: phone.pubkey }],
+      savePins: () => {},
+      ctx: () => ({ agentId: "a1", agentLabel: "pi@pc", machineId: "m1", machineName: "PC", machineContext: "personal" }),
+    });
+    let conn: Connection;
+    conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      // A send issued inside onWelcome must also land after everything queued before it.
+      onWelcome: (w) => {
+        sealer.updateDevices((w as { devices?: unknown }).devices);
+        conn.send("prompt.open", { promptId: "W", kind: "confirm", category: "permission", title: "¿w?", message: "m", options: [{ id: "yes", label: "Sí" }] });
+      },
+      onMessage: () => {},
+      onState: () => {},
+    });
+    conn.start();
+    await received(relay, "agent.hello");
+    const prompt = (id: string) => ({ promptId: id, kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
+    conn.send("prompt.open", prompt("A"));
+    conn.send("prompt.settled", { promptId: "A", preview: "Sí" });
+    conn.send("prompt.open", prompt("B"));
+    relay.deliver(envelope("agent.welcome", relay.welcomeBody));
+
+    await waitFor(() => relay!.all.filter((e) => e.t === "prompt.open").length === 3, 5_000);
+    const openedIds = relay.all.filter((e) => e.t === "prompt.open").map((e) => (e.d as { promptId?: string }).promptId);
+    expect(openedIds).toEqual(["A", "B", "W"]);
+    const order = relay.all.filter((e) => e.t === "prompt.open" || e.t === "prompt.settled").map((e) => `${e.t}:${(e.d as { promptId?: string }).promptId}`);
+    expect(order).toEqual(["prompt.open:A", "prompt.settled:A", "prompt.open:B", "prompt.open:W"]);
+    for (const e of relay.all.filter((x) => x.t === "prompt.open")) expect((e.d as { push?: Array<{ deviceId: string }> }).push?.[0]?.deviceId).toBe("dev-1");
+    expect(JSON.stringify(relay.all)).not.toContain("detalle");
+    conn.stop();
+  });
+
+  /** R4-001 regression: the latch must not leave a spent deadline behind, muting the queue. */
+  it("still reports a send queued after the bound was reached, instead of going mute", async () => {
+    relay = await new FakeRelay().start();
+    relay.autoWelcome = false;
+    const machine = loadOrCreateMachineIdentity(path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rpwirelatch-")), "machine" + ".key")).identity;
+    const failures: string[] = [];
+    const sealer = createSealer({
+      identity: machine,
+      pins: [{ deviceId: "dev-1", pubkey: phone.pubkey }],
+      savePins: () => {},
+      ctx: () => ({ agentId: "a1", agentLabel: "pi@pc", machineId: "m1", machineName: "PC", machineContext: "personal" }),
+    });
+    const conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      directoryWaitMs: 60,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices),
+      onMessage: () => {},
+      onState: () => {},
+      onSealFailure: (m) => failures.push(m),
+    });
+    conn.start();
+    await received(relay, "agent.hello");
+    // Controlled clock, not a 2 s wall-clock wait: the bound is our own timer, so it is advanced exactly.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      conn.send("prompt.open", { promptId: "A", kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
+      await vi.advanceTimersByTimeAsync(70);
+      expect(failures.length).toBe(1);
+      expect(failures[0]).toMatch(/60 ms/);
+
+      // The send AFTER the bound is the one that used to go mute: the spent deadline was never cleared.
+      conn.send("prompt.open", { promptId: "B", kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
+      await vi.advanceTimersByTimeAsync(70);
+      expect(failures.length).toBe(2);
+      expect(failures[1]).toMatch(/bloqueado/);
+      expect(relay.all.filter((e) => e.t === "prompt.open")).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+      conn.stop();
+    }
+  });
+
+  /** The outbox case: a send queued while offline must not burn the bound, because no welcome can arrive yet. */
+  it("delivers a send queued offline, sealed, when the connection arrives after the bound", async () => {
+    relay = await new FakeRelay().start();
+    const machine = loadOrCreateMachineIdentity(path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rpwireoffline-")), "machine" + ".key")).identity;
+    relay.welcomeBody = { serverTime: Date.now(), lastSeq: null, pendingAnswers: [], devices: [{ deviceId: "dev-1", pubkey: phone.pubkey, caps: [CAP_ENC] }] };
+    const failures: string[] = [];
+    const sealer = createSealer({
+      identity: machine,
+      pins: [{ deviceId: "dev-1", pubkey: phone.pubkey }],
+      savePins: () => {},
+      ctx: () => ({ agentId: "a1", agentLabel: "pi@pc", machineId: "m1", machineName: "PC", machineContext: "personal" }),
+    });
+    const conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      directoryWaitMs: 60,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices),
+      onMessage: () => {},
+      onState: () => {},
+      onSealFailure: (m) => failures.push(m),
+    });
+    // Never started: the send is queued with no transport, so no welcome can arrive and no bound may run.
+    conn.send("prompt.open", { promptId: "OFF", kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
+    await new Promise((r) => setTimeout(r, 5_000));
+    conn.start();
+
+    const sealed = (await received(relay, "prompt.open", 8_000))[0]!.d as Record<string, unknown>;
+    expect((sealed.push as Array<{ deviceId: string }>)[0]?.deviceId).toBe("dev-1");
+    expect(JSON.stringify(relay.all)).not.toContain("detalle");
+    expect(failures).toHaveLength(0);
+    conn.stop();
+  }, 20_000);
 
   it("aborts the send instead of falling back to clear when sealing fails", async () => {
     relay = await new FakeRelay().start();
@@ -230,7 +505,7 @@ describe("sealed content on the wire", () => {
 
     // Only when the pinned key comes back does the latch re-arm, and the retry is sealed, not clear.
     relay.deliver(envelope("agent.welcome", keyed(pinnedKey)));
-    await waitFor(() => logs.some((m) => m.includes("re-arming")));
+    await waitFor(() => logs.some((m) => m.includes("re-arming"))).catch((e) => { throw new Error(`${e.message} [rearm-order] condition=pinned-enc1-rearm-never-logged | tests-before-in-file=seals-in-order,aborts-instead-of-clear,pinned-key-changed | welcomes=${relay!.all.filter((x) => x.t === "agent.welcome").length} issues=${JSON.stringify(sealer.issues())} failures=${failures.length} logs=${logs.length}`); });
     conn.send("prompt.open", prompt("P3"));
     await waitFor(() => relay!.all.some((e) => e.t === "prompt.open"));
     const sent = relay.all.filter((e) => e.t === "prompt.open");

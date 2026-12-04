@@ -650,7 +650,12 @@ export class RexAdapter {
             try {
                 if (currentOnData)
                     child?.stdout?.removeListener("data", currentOnData);
-                child?.kill("SIGTERM");
+                // Only signal a process that exists. A spawn whose ENOENT has not been delivered yet still holds a
+                // pid-less libuv handle, and killing it sends the signal to process group 0: rex missing killed the
+                // whole caller (test runner first, then the host) instead of a child that never started.
+                const pid = child?.pid;
+                if (typeof pid === "number" && pid > 0)
+                    child?.kill("SIGTERM");
             }
             catch {
                 /* ignore */

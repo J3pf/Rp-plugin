@@ -18,6 +18,11 @@ const LONG_POLL_FAST_POLL_THRESHOLD_MS = 500;
 const LONG_POLL_FAST_POLL_BASE_BACKOFF_MS = 100;
 const LONG_POLL_FAST_POLL_MAX_BACKOFF_MS = 5_000;
 const DEFAULT_STABILITY_WINDOW_MS = 5_000;
+/**
+ * How long a queued send waits for the device directory before failing visibly. Generous by design: the v1
+ * welcome arrives immediately after `agent.hello`, so this only fires when it never arrives at all.
+ */
+const DEFAULT_DIRECTORY_WAIT_MS = 3_000;
 const DEFAULT_MAX_QUEUE_MESSAGES = 500;
 const DEFAULT_MAX_QUEUE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_WS_FAILURES_BEFORE_LONG_POLL = 3;
@@ -482,6 +487,10 @@ export class Connection {
                 if (this.t !== t)
                     return;
                 this.sendHello();
+                // A welcome is now expectable: if sends are queued waiting for the directory, their bound starts here,
+                // not when they were queued offline.
+                if (this.queue.some((item) => item.pending))
+                    this.armDirectoryWait();
             },
             onMessage: (env) => {
                 if (this.t !== t)
@@ -494,6 +503,8 @@ export class Connection {
                 this.t = null;
                 const wasWelcomed = this.welcomed;
                 this.welcomed = false;
+                // Offline: no welcome can arrive, so the bound must not keep running out on queued sends.
+                this.suspendDirectoryWait();
                 this.onTransportClosed(info, probe, wasWelcomed);
             },
         };
@@ -684,39 +695,54 @@ export class Connection {
         }
         return min;
     }
-    /** Send now if connected, otherwise queue (bounded). Bodies are sealed in order when a sealer is set. */
+    /** Send now if connected, otherwise queue. Bodies are sealed when the connection can address the directory. */
     send(t, d, opts = {}) {
         const sealer = this.o.sealer;
         if (!sealer) {
             this.sendEnvelope(t, d, opts);
             return;
         }
-        // One chain keeps sealing order identical to call order: prompt.open never overtakes prompt.settled.
-        this.sealChain = this.sealChain.then(async () => {
-            if (this.sealFailure) {
-                // S31 / R3-002: every drop is surfaced, not just the first, and not only through onLog.
-                this.o.onLog?.(`e2e: not sending ${t}, an earlier sealing failure is latched`);
-                this.o.onSealFailure?.(`${this.sealFailure} (${t} también bloqueado)`);
-                return;
-            }
-            let body = d;
-            try {
-                body = await sealer.transform(t, d, { id: opts.id });
-            }
-            catch (err) {
-                // Fail closed. Sealing was selected, so a failure here is an unexpected state, not the documented
-                // clear-text degradation (that is sealTarget() returning null). Sending the plaintext would leak it.
-                const message = `RP: no se pudo cifrar ${t}; el envío se canceló para no mandarlo en claro (${err.message})`;
-                this.sealFailure = message;
-                this.o.onLog?.(`e2e: sealing ${t} failed, send aborted: ${err.message}`);
-                this.o.onSealFailure?.(message);
-                return;
-            }
-            this.sendEnvelope(t, body, opts);
-        });
+        const mustWait = sealer.awaitDirectory?.() === true;
+        if (this.connected && !mustWait) {
+            // Fast path: nothing to wait for, so this seals now and keeps the timing a sealed send had before the
+            // flush rework (one hop). It still rides the shared chain AFTER a drain, so a queued send is never
+            // overtaken by a later one (R4-002) and order stays call order.
+            this.sealChain = this.sealChain.then(async () => {
+                await this.startDrain();
+                if (this.sealFailure) {
+                    // S31 / R3-002: every drop is surfaced, not just the first, and not only through onLog.
+                    this.log(`e2e: not sending ${t}, an earlier sealing failure is latched`);
+                    this.o.onSealFailure?.(`${this.sealFailure} (${t} también bloqueado)`);
+                    return;
+                }
+                let body = d;
+                try {
+                    body = await sealer.transform(t, d, { id: opts.id });
+                }
+                catch (err) {
+                    // Fail closed: sealing was selected, so this is not the documented clear-text degradation.
+                    const message = `RP: no se pudo cifrar ${t}; el envío se canceló para no mandarlo en claro (${err.message})`;
+                    this.sealFailure = message;
+                    this.log(`e2e: sealing ${t} failed, send aborted: ${err.message}`);
+                    this.o.onSealFailure?.(message);
+                    return;
+                }
+                this.sendEnvelope(t, body, opts);
+            });
+            return;
+        }
+        // Otherwise the directory cannot answer yet, and sealing against it is exactly how a pinned session used to
+        // leak. Queue the RAW body and let the drain seal it, in call order, once the welcome has populated it.
+        const env = envelope(t, d, opts);
+        this.enqueue(env, CRITICAL_TYPES.has(t), false, JSON.stringify(env), undefined, { t, d, opts });
+        if (mustWait)
+            this.armDirectoryWait();
+        if (mustWait || this.connected)
+            this.flush();
     }
+    /** One ordered pipeline for sealed sends and queue drains: sealing order is call order. */
     sealChain = Promise.resolve();
-    /** Set on the first sealing failure: the chain never silently continues in clear for this session. */
+    /** Set on the first sealing failure: nothing silently continues in clear for this session. */
     sealFailure = null;
     sendEnvelope(t, d, opts = {}) {
         const env = envelope(t, d, opts);
@@ -748,10 +774,12 @@ export class Connection {
         }
         return this.t.send(env, payload);
     }
-    enqueue(env, critical, front, payload, bytes) {
+    enqueue(env, critical, front, payload, bytes, pending) {
         const serialized = payload ?? JSON.stringify(env);
         const size = bytes ?? frameByteLength(serialized);
         const item = { env, payload: serialized, critical, bytes: size };
+        if (pending)
+            item.pending = pending;
         if (front)
             this.queue.unshift(item);
         else
@@ -773,13 +801,155 @@ export class Connection {
             this.needsSnapshot = true;
         }
     }
+    drainInFlight = null;
+    drainRunning = false;
+    directoryDeadline = null;
+    directoryTimer = null;
+    /** A transport exists but the welcome that settles the directory has not arrived: a wait can still pay off. */
+    awaitingWelcome() {
+        return this.t !== null && !this.connected;
+    }
+    clearDirectoryTimer() {
+        if (this.directoryTimer) {
+            clearTimeout(this.directoryTimer);
+            this.directoryTimer = null;
+        }
+    }
+    /**
+     * Starts the one bounded wait a queued send may spend on a directory that has announced nothing yet. It is
+     * anchored to "a welcome can still arrive", never to "a send was queued": an offline prompt must not burn
+     * the bound, because the connection it is waiting for may come minutes later.
+     */
+    armDirectoryWait() {
+        if (this.directoryDeadline !== null || !this.awaitingWelcome())
+            return;
+        const waitMs = this.o.directoryWaitMs ?? DEFAULT_DIRECTORY_WAIT_MS;
+        this.directoryDeadline = Date.now() + waitMs;
+        this.clearDirectoryTimer();
+        this.directoryTimer = setTimeout(() => {
+            this.directoryTimer = null;
+            this.flush();
+        }, waitMs);
+        this.directoryTimer.unref?.();
+    }
+    /** Offline suspends the bound instead of spending it: there is no welcome to wait for yet. */
+    suspendDirectoryWait() {
+        this.clearDirectoryTimer();
+        this.directoryDeadline = null;
+    }
+    /**
+     * Starts the drain synchronously (callers and tests observe a welcome's flush without an extra tick). A caller
+     * that needs to run after the queue - the sealed fast path - awaits startDrain(), which returns the drain in
+     * flight instead of racing it, so a queued send is never overtaken.
+     */
     flush() {
-        const q = this.queue;
-        this.queue = [];
-        this.queueBytes = 0;
-        for (const item of q) {
-            if (!this.t?.send(item.env, item.payload))
-                this.enqueue(item.env, item.critical, false, item.payload, item.bytes);
+        void this.startDrain();
+    }
+    startDrain() {
+        if (this.drainInFlight)
+            return this.drainInFlight;
+        this.drainRunning = true;
+        const p = this.runDrain();
+        // A drain with nothing to await finishes synchronously; keeping its resolved promise would block the next one.
+        if (this.drainRunning)
+            this.drainInFlight = p;
+        return p;
+    }
+    /**
+     * Drains the queue in call order, sealing each pending body at flush time. A body whose sealing decision
+     * needs a directory that has not announced anything yet waits here, bounded by `directoryWaitMs`.
+     */
+    async runDrain() {
+        try {
+            while (this.queue.length) {
+                const item = this.queue[0];
+                const outcome = item.pending ? await this.sealQueued(item) : "ready";
+                if (outcome === "defer")
+                    return;
+                // The queue can be mutated while a transform is pending; never drop a different item than the sealed one.
+                if (this.queue[0] !== item)
+                    continue;
+                this.queue.shift();
+                this.queueBytes = Math.max(0, this.queueBytes - item.bytes);
+                if (outcome === "drop")
+                    continue;
+                // A refused hand-off stops the drain: re-queueing the item and continuing would spin forever on the
+                // same head while the transport is closed, freezing the event loop instead of failing a test.
+                if (!this.transmit(item.env, item.payload, item.critical))
+                    return;
+            }
+        }
+        finally {
+            this.drainRunning = false;
+            this.drainInFlight = null;
+        }
+    }
+    /** Shared by both sealed paths, so the oversized-frame guard cannot be lost by one of them again. */
+    transmit(env, payload, critical = CRITICAL_TYPES.has(env.t)) {
+        const bytes = frameByteLength(payload);
+        if (bytes > MAX_FRAME_BYTES) {
+            this.log(`dropping oversized frame ${env.t} (${bytes} bytes > MAX_FRAME_BYTES ${MAX_FRAME_BYTES})`);
+            if (env.t === "agent.event")
+                this.needsSnapshot = true;
+            return true;
+        }
+        if (this.connected && this.t?.send(env, payload))
+            return true;
+        this.enqueue(env, critical, false, payload, bytes);
+        return false;
+    }
+    async sealQueued(item) {
+        const sealer = this.o.sealer;
+        const pending = item.pending;
+        if (!sealer) {
+            item.pending = undefined;
+            return "ready";
+        }
+        if (this.sealFailure) {
+            // R4-001: the latch must not keep a spent deadline alive. A send queued after the bound was reached
+            // would otherwise never arm a fresh timer and could sit in the queue mute, which is the same defect
+            // the bound exists to prevent. Report the drop and let the next send start its own window.
+            this.clearDirectoryTimer();
+            this.directoryDeadline = null;
+            this.log(`e2e: not sending ${pending.t}, an earlier sealing failure is latched`);
+            this.o.onSealFailure?.(`${this.sealFailure} (${pending.t} también bloqueado)`);
+            return "drop";
+        }
+        // Waiting is only worth it while a pin exists and the directory has announced nothing at all: a keyless
+        // v1 pairing has nothing to wait for, and an announced-but-unusable peer is settled (it aborts or clears).
+        if (sealer.awaitDirectory?.()) {
+            const waitMs = this.o.directoryWaitMs ?? DEFAULT_DIRECTORY_WAIT_MS;
+            this.armDirectoryWait();
+            // No bound running means no welcome can arrive yet (offline): defer, and let the transport opening arm it.
+            if (this.directoryDeadline === null)
+                return "defer";
+            const left = this.directoryDeadline - Date.now();
+            if (left > 0)
+                return "defer";
+            // The bound was reached. Never resolve the wait by sending clear, and never go mute.
+            this.sealFailure = `RP: el directorio de dispositivos no asentó en ${waitMs} ms; ${this.queue.length} envío(s) no se mandaron para no salir en claro`;
+            this.clearDirectoryTimer();
+            this.directoryDeadline = null;
+            this.log(`e2e: directory did not settle within ${waitMs} ms, dropping ${this.queue.length} queued send(s)`);
+            this.o.onSealFailure?.(this.sealFailure);
+            return "drop";
+        }
+        this.directoryDeadline = null;
+        this.clearDirectoryTimer();
+        try {
+            const body = await sealer.transform(pending.t, pending.d, { id: pending.opts.id });
+            item.env = envelope(pending.t, body, pending.opts);
+            item.payload = JSON.stringify(item.env);
+            item.bytes = frameByteLength(item.payload);
+            item.pending = undefined;
+            return "ready";
+        }
+        catch (err) {
+            const message = `RP: no se pudo cifrar ${pending.t}; el envío se canceló para no mandarlo en claro (${err.message})`;
+            this.sealFailure = message;
+            this.log(`e2e: sealing ${pending.t} failed, send aborted: ${err.message}`);
+            this.o.onSealFailure?.(message);
+            return "drop";
         }
     }
 }

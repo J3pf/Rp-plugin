@@ -256,6 +256,7 @@ describe("RexAdapter CLI operations & event subscription", () => {
     let killed = false;
     const fakeChild: RexEventsChild = Object.assign(new EventEmitter(), {
       stdout,
+      pid: 4242,
       kill: () => {
         killed = true;
         return true;
@@ -288,6 +289,28 @@ describe("RexAdapter CLI operations & event subscription", () => {
     const unsubMissing = missingAdapter.subscribe(() => {});
     unsubMissing();
     await new Promise((r) => setTimeout(r, 50));
+  });
+});
+
+describe("RexAdapter teardown of a spawn that never started", () => {
+  it("does not signal a child that has no pid, because that reaches the caller's process group", () => {
+    const stdout = new PassThrough();
+    let killed = false;
+    // A spawn whose ENOENT has not been delivered yet reports no pid. Signalling it does not reach a
+    // child: libuv holds a pid-less handle and the signal goes to process group 0 (observed as the
+    // test runner dying with SIGTERM/143 while `rex` was never installed).
+    const unborn = Object.assign(new EventEmitter(), {
+      stdout,
+      pid: undefined as number | undefined,
+      kill: () => {
+        killed = true;
+        return true;
+      },
+    });
+    const adapter = new RexAdapter({ runner: fakeRun().run, spawnEvents: () => unborn });
+    const unsub = adapter.subscribe(() => {});
+    unsub();
+    expect(killed).toBe(false);
   });
 });
 
@@ -530,6 +553,7 @@ describe("RexAdapter optimizations & polish", () => {
           killed: false,
           child: Object.assign(new EventEmitter(), {
             stdout,
+            pid: 4343,
             kill: () => {
               entry.killed = true;
               return true;

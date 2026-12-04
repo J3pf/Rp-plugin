@@ -136,6 +136,9 @@ export function createSealer(o) {
         },
         devices: () => devices,
         pins: () => pins.map((pin) => ({ ...pin })),
+        // Sealing is selected (a pin exists) and the directory has announced nothing at all yet, so waiting for
+        // the welcome changes the outcome. A keyless v1 pairing returns false here and keeps the clear path.
+        awaitDirectory: () => pins.length > 0 && issues.length === 0 && announced === 0,
         issues: () => [...issues],
         rePairCandidate(deviceId) {
             const candidate = advertised.find((device) => device.deviceId === deviceId);
