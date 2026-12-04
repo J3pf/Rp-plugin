@@ -56,6 +56,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **El trabajo nuevo de esta versión sí pasa en Windows**: `e2e-sealed-for`, `e2e-sealing`, `e2e-wire` y `commands` no aparecen en el conjunto fallido, así que lo que 0.7.0 añade está probado en todas las plataformas donde puede probarse.
 - **TOFU está verificado en Linux y macOS, no en Windows**: `e2e-identity`, donde vive el almacén de pines, está en ese conjunto en rojo. Una función de seguridad con cobertura parcial de plataforma lo dice donde el lector encuentra el comportamiento, no en una lista de seguimiento.
 
+### Fixed — sellado en la cola y señal al grupo de procesos (2026-12-04)
+
+- **Una señal que se llevaba por delante al llamante**: al desmontar el adaptador de `rex` antes de que llegara el `ENOENT` del `spawn`, el hijo no tenía `pid` y la señal iba al grupo de procesos 0 —el del propio proceso—. Con `rex` ausente moría la suite primero y la terminal después; en un host podía llevarse la sesión entera. Ahora sólo se señala un proceso que existe.
+- **El sellado se decidía antes de que el directorio pudiera responder**: `Connection.send` transformaba el cuerpo en el momento de la llamada, así que un envío emitido antes del welcome se sellaba contra un directorio vacío y salía en claro. Ahora el cuerpo crudo se encola y se sella al vaciar la cola, en el orden de llamada, y un envío que no necesita espera conserva el camino rápido de siempre para no alterar la secuencia de los eventos del snapshot.
+- **La espera por el directorio tiene plazo y no se gasta sin conexión**: `directoryWaitMs` (3 s por defecto) se arma cuando puede llegar un welcome y se suspende al cerrarse la conexión, así que un prompt encolado sin conexión se entrega sellado cuando la conexión llega —aunque tarde más que el plazo— en vez de descartarse. Al agotarse el plazo el envío no se resuelve en claro: falla en voz alta, nombra la espera y deja constancia a los envíos siguientes.
+- **Un envío rechazado por el transporte ya no gira dentro del drenaje**: reencolarlo y volver a tomarlo como cabeza del bucle congelaba el event loop, y la suite entera colgaba sin que ningún `testTimeout` pudiera cortarlo. Un rechazo detiene el drenaje.
+- **El tope de tamaño vuelve a aplicarse a los envíos sellados encolados**, por un único punto compartido, y el drenaje comprueba que la cabeza de la cola sigue siendo el elemento sellado tras un `await`.
+
+### Añadido en esta misma entrega — otra autoría
+
+Estas diez entradas entran en la misma versión por trabajo de otra persona en `main`; se enuncian tal como sus commits las describen y no están verificadas en esta revisión.
+
+- Aislamiento de agentes en worktrees de git dentro de las raíces permitidas.
+- Listado de ficheros con filtro de secretos y previsualización de texto segura.
+- Instantánea e input de terminal en vivo, con guardas.
+- Túnel HTTP de previsualización de dev-server atado a loopback.
+- Tope de secretos en el `cwd`, directorios techo de git y objetivos gestionados de terminal.
+- Rollback de worktrees y plazos y cookies del túnel endurecidos, y mapeo de teclas de rex.
+- Respuestas de previsualización grandes servidas en trozos de 512 KiB hasta 10 MiB.
+- Cortocircuito `etag`/unchanged en `host.term.snapshot`.
+- Limpieza segura de `.rp-worktrees` en `host.worktree.remove`.
+- Fin del bucle de reconexión de agentes archivados, throttle de subidas con 429 y keepalive que ya no cae con actividad sólo saliente.
+
 ## [0.6.0] - 2026-12-02
 
 Superlogical Rex backend support, live dev-server port publishing, guarded PC-to-mobile file export, and `gentle-pi 5.x` test alignment.
