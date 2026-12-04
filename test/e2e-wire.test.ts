@@ -2,7 +2,7 @@ import { createPrivateKey } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Connection } from "../src/extension/connection.ts";
 import { createSealer } from "../src/extension/sealing.ts";
 import { generateMachineIdentity, loadOrCreateMachineIdentity } from "../src/shared/e2e/identity.ts";
@@ -208,13 +208,19 @@ describe("sealed content on the wire", () => {
     });
     conn.start();
     await received(relay, "agent.hello");
-    conn.send("prompt.open", { promptId: "P1", kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
-
-    await waitFor(() => failures.length >= 1, 2_000);
-    expect(failures[0]).toMatch(/80 ms|no asent/i);
-    expect(relay.all.filter((e) => e.t === "prompt.open")).toHaveLength(0);
-    expect(JSON.stringify(relay.all)).not.toContain("detalle");
-    conn.stop();
+    // Controlled clock: the bound is our own timer, so it is advanced exactly instead of racing a real wait.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      conn.send("prompt.open", { promptId: "P1", kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(failures.length).toBe(1);
+      expect(failures[0]).toMatch(/80 ms|no asent/i);
+      expect(relay.all.filter((e) => e.t === "prompt.open")).toHaveLength(0);
+      expect(JSON.stringify(relay.all)).not.toContain("detalle");
+    } finally {
+      vi.useRealTimers();
+      conn.stop();
+    }
   });
 
   /** R4-002 regression: one sealing path. A queued pre-welcome send cannot be overtaken by a later one. */
@@ -290,17 +296,62 @@ describe("sealed content on the wire", () => {
     });
     conn.start();
     await received(relay, "agent.hello");
-    conn.send("prompt.open", { promptId: "A", kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
-    await waitFor(() => failures.length >= 1, 2_000);
-    expect(failures[0]).toMatch(/60 ms/);
+    // Controlled clock, not a 2 s wall-clock wait: the bound is our own timer, so it is advanced exactly.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      conn.send("prompt.open", { promptId: "A", kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
+      await vi.advanceTimersByTimeAsync(70);
+      expect(failures.length).toBe(1);
+      expect(failures[0]).toMatch(/60 ms/);
 
-    // The send AFTER the bound is the one that used to go mute: the spent deadline was never cleared.
-    conn.send("prompt.open", { promptId: "B", kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
-    await waitFor(() => failures.length >= 2, 2_000);
-    expect(failures[1]).toMatch(/bloqueado/);
-    expect(relay.all.filter((e) => e.t === "prompt.open")).toHaveLength(0);
-    conn.stop();
+      // The send AFTER the bound is the one that used to go mute: the spent deadline was never cleared.
+      conn.send("prompt.open", { promptId: "B", kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
+      await vi.advanceTimersByTimeAsync(70);
+      expect(failures.length).toBe(2);
+      expect(failures[1]).toMatch(/bloqueado/);
+      expect(relay.all.filter((e) => e.t === "prompt.open")).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+      conn.stop();
+    }
   });
+
+  /** The outbox case: a send queued while offline must not burn the bound, because no welcome can arrive yet. */
+  it("delivers a send queued offline, sealed, when the connection arrives after the bound", async () => {
+    relay = await new FakeRelay().start();
+    const machine = loadOrCreateMachineIdentity(path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rpwireoffline-")), "machine" + ".key")).identity;
+    relay.welcomeBody = { serverTime: Date.now(), lastSeq: null, pendingAnswers: [], devices: [{ deviceId: "dev-1", pubkey: phone.pubkey, caps: [CAP_ENC] }] };
+    const failures: string[] = [];
+    const sealer = createSealer({
+      identity: machine,
+      pins: [{ deviceId: "dev-1", pubkey: phone.pubkey }],
+      savePins: () => {},
+      ctx: () => ({ agentId: "a1", agentLabel: "pi@pc", machineId: "m1", machineName: "PC", machineContext: "personal" }),
+    });
+    const conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      directoryWaitMs: 60,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices),
+      onMessage: () => {},
+      onState: () => {},
+      onSealFailure: (m) => failures.push(m),
+    });
+    // Never started: the send is queued with no transport, so no welcome can arrive and no bound may run.
+    conn.send("prompt.open", { promptId: "OFF", kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
+    await new Promise((r) => setTimeout(r, 5_000));
+    conn.start();
+
+    const sealed = (await received(relay, "prompt.open", 8_000))[0]!.d as Record<string, unknown>;
+    expect((sealed.push as Array<{ deviceId: string }>)[0]?.deviceId).toBe("dev-1");
+    expect(JSON.stringify(relay.all)).not.toContain("detalle");
+    expect(failures).toHaveLength(0);
+    conn.stop();
+  }, 20_000);
 
   it("aborts the send instead of falling back to clear when sealing fails", async () => {
     relay = await new FakeRelay().start();
