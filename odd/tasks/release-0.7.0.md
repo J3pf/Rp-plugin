@@ -266,3 +266,37 @@ existing abort path - the two things L31 warned not to confuse stay distinct.
 RED before GREEN, deterministically, with `relay.autoWelcome = false`: the inverted test failed on the clear
 send it used to assert, the keyless test could not see a send at all, and the bound test saw a clear envelope
 where it now expects a visible failure. `test/e2e-wire.test.ts` is 7 tests and ran 5/5 green five times.
+
+## Log (P5 rejected, corrected, 2026-12-04)
+
+**L33 — the orchestrator rejected P5 with three findings; the gate then found a fourth, and it was the worst.**
+Rejected at `7528fcb`: (1) a deterministic regression in `runtime.test.ts` (the initial `agent.snapshot.seq`
+became 2 instead of 0, because every sealed send went through the async drain and lost a tick); (2) the bound
+was anchored to "a send was queued", so an **offline** prompt burned its 3 s and was discarded although the
+connection would have arrived — the outbox case the queue exists for; (3) my own bound test raced the wall
+clock and failed 2 of 5 under load.
+
+**What changed.** Sends take a fast path when the connection is up and there is nothing to wait for (same
+timing as before the flush rework), and that path **awaits the drain in flight** instead of racing it, so a
+queued send is never overtaken. The bound is anchored to "a welcome can still arrive": armed when a transport
+opens with pending sends, suspended when it closes, and a drain with no bound running defers rather than
+failing. Both bound tests drive their own timer with `vi.useFakeTimers` (`setTimeout`/`clearTimeout`/`Date`)
+and `advanceTimersByTimeAsync`, so a starved worker cannot turn them red. `MAX_FRAME_BYTES` is enforced again
+for queued sealed sends through one `transmit()` shared by both paths, and the drain verifies `queue[0]`
+identity after awaiting a transform instead of shifting whatever is at the head.
+
+**L34 — the fourth finding: the full suite hung for thirty minutes, and that was a synchronous infinite loop.**
+`transmit` re-queued an item the transport refused and the drain took it straight back as the new head,
+spinning without yielding the event loop — which is why vitest's 15 s `testTimeout` never fired and the
+process had to be killed. `transmit` now reports whether it handed off, and a refused hand-off stops the drain.
+This is why a cold-clone suite result is not a formality: `562ea5e` passed 5 × 10 and 5 × 47 on two files and
+still hung the suite once.
+
+**Gate on `d3d6407` (cold clone, `/tmp/rp-cold-d3d6407`).** `typecheck` 0. Full suite twice: 41 files passed /
+3 skipped, **673 passed / 19 skipped**, 12,71 s and 11,36 s, exit 0 both times. `e2e-wire` 5/5 green five times
+(10 tests each); `runtime` 5/5 green five times (47 tests each) — all ten runs inside the cold clone.
+
+**Still open, and it is authority, not code.** `review-9ac111fa457e1a57` remains stopped (`escalated`) after its
+targeted validator rejected the earlier correction. `assess` on this range says medium / `reviewDue: false`, and
+a fresh lineage over the successor of a stopped one would route around the stop rather than review it. The
+release still waits on the owner's tag decision and on that review decision.
