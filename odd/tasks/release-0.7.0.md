@@ -311,3 +311,49 @@ The lesson worth carrying out of this unit is not the fix: it is that `562ea5e` 
 files and still hung the whole suite once. A per-file green is not a suite green, and a synchronous loop that
 freezes the event loop is invisible to `testTimeout` — the run has to be bounded from outside, and a hang must be
 counted as a defect, never as slowness.
+
+## Notas de release 0.7.0 — borrador, dos autorías (2026-12-04)
+
+Sin publicar. El tag espera a que el relay publique `v0.11.0`: los commits de la otra línea implementan RPCs
+nuevos del relay, y etiquetar antes dejaría un plugin que habla un protocolo que el relay publicado no sirve.
+
+### Lo nuestro (verificado en este documento)
+
+- **Un fallo que mataba el grupo de procesos.** Cuando `rex` no estaba instalado y el adaptador se desmontaba
+  antes de que llegara el `ENOENT`, la señal iba al grupo 0 — el del propio llamante — y se llevaba por delante
+  el proceso que fuera: la suite primero, la terminal después. Ahora solo se señala un proceso que existe.
+  (L27, L28; verificación externa en L30.)
+- **Una carrera entre «ya vi el frame» y «el estado está asentado».** El test de sellado esperaba a que saliera
+  `agent.hello`, que no dice nada del directorio de dispositivos. En una suite cargada eso terminaba en un
+  `TypeError` mudo leyendo `deviceId` de `undefined`. (L31; reproducción determinista incluida.)
+- **Sellado cuando el directorio puede responder, no cuando se llama.** Un envío emitido antes del welcome
+  esperaba al directorio y salía sellado, con un plazo acotado: al agotarse, falla en voz alta y nunca resuelve
+  la espera mandando en claro. (L32.)
+- **El plazo sobrevive al estar sin conexión.** Antes se consumía mientras no había transporte y descartaba el
+  envío que la cola existía para servir; ahora se arma cuando puede llegar un welcome y se suspende al cerrarse
+  la conexión. (L33.)
+- **Un bucle que congelaba el event loop.** Un envío rechazado por el transporte se reencolaba y el drenaje lo
+  tomaba como nueva cabeza, girando sin ceder: la suite colgó treinta minutos y ningún `testTimeout` podía
+  cortarlo. (L34.)
+
+### Lo suyo (doce commits de otra autoría; se enuncian como ellos los describen, no verificados aquí)
+
+- Aislamiento de agentes en worktrees de git dentro de las raíces permitidas.
+- Listado de ficheros con filtro de secretos y previsualización de texto segura.
+- Instantánea e input de terminal en vivo, con guardas.
+- Túnel HTTP de previsualización de dev-server atado a loopback.
+- Tope de secretos en cwd, directorios techo de git y objetivos gestionados de terminal herdr/rex.
+- Rollback de worktrees y plazos/cookies del túnel endurecidos; mapeo de teclas de rex.
+- Respuestas de previsualización grandes en trozos de 512 KiB hasta 10 MiB.
+- Cortocircuito de `etag`/unchanged en `host.term.snapshot`.
+- Limpieza segura de `.rp-worktrees` en `host.worktree.remove`.
+- Fin del bucle de reconexión de agentes archivados, throttle de subidas con 429 y keepalive que ya no cae con
+  actividad solo saliente.
+
+### Qué no promete
+
+- **Windows no está verde y no lo va a estar en esta release**: el job `windows (unit)` está rojo en trece
+  ficheros, igual antes y después de este trabajo. No es una regresión de 0.7.0 y no es «un fichero flaky».
+- **TOFU está verificado en Linux y macOS, no en Windows**: `e2e-identity` está en ese conjunto rojo, y ahí vive
+  el almacén de pines. Es cobertura parcial de una función de seguridad, y se dice donde el lector la encuentra.
+- La versión de esta máquina de Pi no se toca desde aquí: instalar el plugin es paso humano.
