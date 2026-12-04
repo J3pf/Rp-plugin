@@ -9,9 +9,9 @@ import type { HostManager } from "./manager.ts";
 import { HostError, listDirs, validateSessionId } from "./validate.ts";
 import { exportHostFile, type ExportHostFileOptions, type HostFileExportResult } from "./file-export.ts";
 import { listHostFiles, readHostFile } from "./files.ts";
-import { gitDiff, gitDiscard } from "./git.ts";
+import { cleanupHostWorktree, gitDiff, gitDiscard } from "./git.ts";
 import { sendHostTerminalInput, snapshotHostTerminal, type TerminalAdapterResolver, type TerminalPaneResolver } from "./terminal.ts";
-import { handleTunnelHttpRequest } from "./tunnel.ts";
+import { handleTunnelHttpRequest, type HostTunnelHttpChunk } from "./tunnel.ts";
 
 const MAX_CONCURRENT_RPCS = 4;
 const MAX_QUEUED_RPCS = 32;
@@ -388,6 +388,7 @@ export class HostConnection {
               paneId: String(d.paneId ?? ""),
               backend: typeof d.backend === "string" ? d.backend : undefined,
               lines: typeof d.lines === "number" ? d.lines : undefined,
+              ifNoneMatch: typeof d.ifNoneMatch === "string" ? d.ifNoneMatch : undefined,
             },
             {
               redactContent: !!this.o.redactContent,
@@ -416,6 +417,7 @@ export class HostConnection {
           return reply("host.term.input.result", res);
         }
         case "host.tunnel.http.req": {
+          let queuedChunks: HostTunnelHttpChunk[] = [];
           const res = await handleTunnelHttpRequest(
             {
               port: Number(d.port),
@@ -427,9 +429,16 @@ export class HostConnection {
             {
               redactContent: !!this.o.redactContent,
               allowedPorts: () => this.o.getActiveDevPorts?.() ?? new Set<number>(),
+              onChunks: (chunks) => {
+                queuedChunks = chunks;
+              },
             },
           );
-          return reply("host.tunnel.http.res", res);
+          reply("host.tunnel.http.res", res);
+          for (const chunk of queuedChunks) {
+            this.sendEnv(envelope("host.tunnel.http.chunk", chunk));
+          }
+          return;
         }
         case "host.herdr_layout":
           return reply("host.herdr_layout.result", await this.o.manager.herdrLayout());
@@ -466,6 +475,12 @@ export class HostConnection {
           return reply("ack", {});
         case "host.herdr_close":
           return reply("host.herdr_closed", await this.o.manager.herdrClose(d.paneId));
+        case "host.worktree.remove": {
+          const res = await cleanupHostWorktree(this.o.cfg, String(d.path ?? ""), {
+            force: d.force === true,
+          });
+          return reply("host.worktree.remove.result", res);
+        }
         default:
           return;
       }

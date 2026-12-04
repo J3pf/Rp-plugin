@@ -7,7 +7,7 @@ import { backoffDelay, errMsg } from "../shared/util.js";
 import { HostError, listDirs, validateSessionId } from "./validate.js";
 import { exportHostFile } from "./file-export.js";
 import { listHostFiles, readHostFile } from "./files.js";
-import { gitDiff, gitDiscard } from "./git.js";
+import { cleanupHostWorktree, gitDiff, gitDiscard } from "./git.js";
 import { sendHostTerminalInput, snapshotHostTerminal } from "./terminal.js";
 import { handleTunnelHttpRequest } from "./tunnel.js";
 const MAX_CONCURRENT_RPCS = 4;
@@ -364,6 +364,7 @@ export class HostConnection {
                         paneId: String(d.paneId ?? ""),
                         backend: typeof d.backend === "string" ? d.backend : undefined,
                         lines: typeof d.lines === "number" ? d.lines : undefined,
+                        ifNoneMatch: typeof d.ifNoneMatch === "string" ? d.ifNoneMatch : undefined,
                     }, {
                         redactContent: !!this.o.redactContent,
                         manager: this.o.manager,
@@ -387,6 +388,7 @@ export class HostConnection {
                     return reply("host.term.input.result", res);
                 }
                 case "host.tunnel.http.req": {
+                    let queuedChunks = [];
                     const res = await handleTunnelHttpRequest({
                         port: Number(d.port),
                         method: String(d.method ?? "GET"),
@@ -396,8 +398,15 @@ export class HostConnection {
                     }, {
                         redactContent: !!this.o.redactContent,
                         allowedPorts: () => this.o.getActiveDevPorts?.() ?? new Set(),
+                        onChunks: (chunks) => {
+                            queuedChunks = chunks;
+                        },
                     });
-                    return reply("host.tunnel.http.res", res);
+                    reply("host.tunnel.http.res", res);
+                    for (const chunk of queuedChunks) {
+                        this.sendEnv(envelope("host.tunnel.http.chunk", chunk));
+                    }
+                    return;
                 }
                 case "host.herdr_layout":
                     return reply("host.herdr_layout.result", await this.o.manager.herdrLayout());
@@ -433,6 +442,12 @@ export class HostConnection {
                     return reply("ack", {});
                 case "host.herdr_close":
                     return reply("host.herdr_closed", await this.o.manager.herdrClose(d.paneId));
+                case "host.worktree.remove": {
+                    const res = await cleanupHostWorktree(this.o.cfg, String(d.path ?? ""), {
+                        force: d.force === true,
+                    });
+                    return reply("host.worktree.remove.result", res);
+                }
                 default:
                     return;
             }

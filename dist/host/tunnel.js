@@ -1,8 +1,11 @@
+import crypto from "node:crypto";
 import http from "node:http";
 import { HostError } from "./validate.js";
 const ALLOWED_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
 const MAX_REQ_BODY_BYTES = 512 * 1024;
-const MAX_RES_BODY_BYTES = 640 * 1024;
+const INLINE_RES_BODY_BYTES = 512 * 1024;
+const STREAM_CHUNK_BYTES = 512 * 1024;
+const MAX_RES_BODY_BYTES = 10 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 15_000;
 const STRIP_REQ_HEADERS = new Set([
     "host",
@@ -70,7 +73,7 @@ function sanitizeResHeaders(headers) {
     }
     return out;
 }
-function sendLoopbackHttp(host, family, port, method, reqPath, headers, body, timeoutMs) {
+function sendLoopbackHttp(host, family, port, method, reqPath, headers, body, timeoutMs, onChunks) {
     return new Promise((resolve, reject) => {
         let settled = false;
         let activeRes = null;
@@ -119,7 +122,7 @@ function sendLoopbackHttp(host, family, port, method, reqPath, headers, body, ti
                     finish({
                         status: 413,
                         headers: { "content-type": "text/plain; charset=utf-8" },
-                        bodyBase64: Buffer.from("Preview response exceeds 640 KiB tunnel limit", "utf8").toString("base64"),
+                        bodyBase64: Buffer.from("Preview response exceeds 10 MiB tunnel limit", "utf8").toString("base64"),
                     });
                     return;
                 }
@@ -129,9 +132,40 @@ function sendLoopbackHttp(host, family, port, method, reqPath, headers, body, ti
                 if (overflowed)
                     return;
                 const buf = chunks.length > 0 ? Buffer.concat(chunks, total) : Buffer.alloc(0);
+                const safeHeaders = sanitizeResHeaders(res.headers);
+                if (buf.length > INLINE_RES_BODY_BYTES && onChunks) {
+                    const streamId = crypto.randomBytes(12).toString("hex");
+                    const frames = [];
+                    let seq = 0;
+                    for (let offset = 0; offset < buf.length; offset += STREAM_CHUNK_BYTES) {
+                        const end = Math.min(offset + STREAM_CHUNK_BYTES, buf.length);
+                        frames.push({
+                            streamId,
+                            seq,
+                            dataBase64: buf.subarray(offset, end).toString("base64"),
+                            done: end >= buf.length,
+                        });
+                        seq++;
+                    }
+                    onChunks(frames);
+                    finish({
+                        status: res.statusCode ?? 200,
+                        headers: safeHeaders,
+                        streamId,
+                    });
+                    return;
+                }
+                if (buf.length > INLINE_RES_BODY_BYTES && !onChunks) {
+                    finish({
+                        status: 413,
+                        headers: { "content-type": "text/plain; charset=utf-8" },
+                        bodyBase64: Buffer.from("Preview response exceeds 512 KiB inline tunnel limit", "utf8").toString("base64"),
+                    });
+                    return;
+                }
                 finish({
                     status: res.statusCode ?? 200,
-                    headers: sanitizeResHeaders(res.headers),
+                    headers: safeHeaders,
                     ...(buf.length > 0 ? { bodyBase64: buf.toString("base64") } : {}),
                 });
             });
@@ -188,13 +222,13 @@ export async function handleTunnelHttpRequest(req, deps) {
     const headers = sanitizeReqHeaders(req.headers, port, body.length);
     const timeoutMs = Math.max(1_000, Math.min(30_000, deps.timeoutMs ?? DEFAULT_TIMEOUT_MS));
     try {
-        return await sendLoopbackHttp("127.0.0.1", 4, port, method, reqPath, headers, body, timeoutMs);
+        return await sendLoopbackHttp("127.0.0.1", 4, port, method, reqPath, headers, body, timeoutMs, deps.onChunks);
     }
     catch (err) {
         const code = err?.code;
         if (code === "ECONNREFUSED") {
             try {
-                return await sendLoopbackHttp("::1", 6, port, method, reqPath, headers, body, timeoutMs);
+                return await sendLoopbackHttp("::1", 6, port, method, reqPath, headers, body, timeoutMs, deps.onChunks);
             }
             catch (err6) {
                 return {

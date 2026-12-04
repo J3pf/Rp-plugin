@@ -36,7 +36,11 @@ describe("host terminal snapshot and input", () => {
     };
 
     const snap = await snapshotHostTerminal({ paneId: "pane-7", lines: 80 }, deps);
-    expect(snap).toEqual({ paneId: "pane-7", content: "$ npm test\nOK\n", ok: true });
+    expect(snap).toMatchObject({ paneId: "pane-7", content: "$ npm test\nOK\n", ok: true });
+    expect(snap.etag).toMatch(/^[0-9a-f]{16}$/);
+
+    const unchangedSnap = await snapshotHostTerminal({ paneId: "pane-7", lines: 80, ifNoneMatch: snap.etag }, deps);
+    expect(unchangedSnap).toEqual({ paneId: "pane-7", content: "", ok: true, etag: snap.etag, unchanged: true });
 
     const res = await sendHostTerminalInput({ paneId: "pane-7", text: "echo hi", keys: ["Enter", "C-c"] }, deps);
     expect(res).toEqual({ ok: true });
@@ -103,10 +107,10 @@ describe("host terminal snapshot and input", () => {
     };
 
     const herdrSnap = await snapshotHostTerminal({ paneId: "hp-9" }, deps);
-    expect(herdrSnap).toEqual({ paneId: "hp-9", content: "herdr:hp-9\n", ok: true });
+    expect(herdrSnap).toMatchObject({ paneId: "hp-9", content: "herdr:hp-9\n", ok: true });
 
     const rexSnap = await snapshotHostTerminal({ paneId: "rb-4" }, deps);
-    expect(rexSnap).toEqual({ paneId: "rb-4", content: "rex:rb-4\n", ok: true });
+    expect(rexSnap).toMatchObject({ paneId: "rb-4", content: "rex:rb-4\n", ok: true });
 
     await expect(snapshotHostTerminal({ paneId: "random-pane" }, deps)).rejects.toThrow(/unmanaged/i);
   });
