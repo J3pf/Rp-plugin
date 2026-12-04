@@ -639,7 +639,8 @@ export class Connection {
     this.rescueUnsent(info.unsent);
     if (this.stopped) return;
     const { code } = info;
-    if (isFatalCloseCode(code)) {
+    const isArchivedClose = code === 1000 && info.reason === "agent archived";
+    if (isFatalCloseCode(code) || isArchivedClose) {
       this.stopped = true;
       if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
       if (this.wsRetryTimer) clearTimeout(this.wsRetryTimer);

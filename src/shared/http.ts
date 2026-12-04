@@ -191,6 +191,8 @@ export class WsKeepalive {
   private activeWs: { readyState: number; ping(): void; terminate(): void } | null = null;
   private openState = 1;
   private lastActivityAt = 0;
+  private lastInboundAt = 0;
+  private pingSentSinceInbound = false;
 
   constructor(
     private readonly watchdogMs: number,
@@ -205,13 +207,16 @@ export class WsKeepalive {
     this.schedulePing(this.pingIntervalMs);
   }
 
-  /** Record traffic/keepalive activity to defer the next client ping without resetting the inbound watchdog. */
+  /** Record traffic/keepalive activity to defer redundant client pings without starving the inbound watchdog probe. */
   markActivity(): void {
     this.lastActivityAt = Date.now();
   }
 
   arm(ws: { terminate(): void }): void {
-    this.lastActivityAt = Date.now();
+    const now = Date.now();
+    this.lastActivityAt = now;
+    this.lastInboundAt = now;
+    this.pingSentSinceInbound = false;
     if (this.watchdog) clearTimeout(this.watchdog);
     this.watchdog = setTimeout(() => {
       try {
@@ -230,12 +235,17 @@ export class WsKeepalive {
       const ws = this.activeWs;
       if (!ws) return;
       const now = Date.now();
+      const inboundElapsed = now - this.lastInboundAt;
+      const needsInboundProbe = !this.pingSentSinceInbound && inboundElapsed >= this.pingIntervalMs;
       const elapsed = now - this.lastActivityAt;
-      if (elapsed < this.pingIntervalMs) {
-        this.schedulePing(this.pingIntervalMs - elapsed);
+      if (!needsInboundProbe && elapsed < this.pingIntervalMs) {
+        const nextActivityDelay = this.pingIntervalMs - elapsed;
+        const nextProbeDelay = this.pingSentSinceInbound ? nextActivityDelay : Math.max(1, this.pingIntervalMs - inboundElapsed);
+        this.schedulePing(Math.min(nextActivityDelay, nextProbeDelay));
         return;
       }
       if (ws.readyState === this.openState) {
+        this.pingSentSinceInbound = true;
         try {
           ws.ping();
         } catch {
@@ -259,6 +269,7 @@ export class WsKeepalive {
     if (this.watchdog) clearTimeout(this.watchdog);
     this.watchdog = null;
     this.activeWs = null;
+    this.pingSentSinceInbound = false;
   }
 }
 

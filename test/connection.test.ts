@@ -221,4 +221,17 @@ describe("Connection fallback to HTTP long-poll", () => {
     const critical = relay.all.filter((e) => e.t === "prompt.open" || e.t === "prompt.resolved").map((e) => e.t);
     expect(critical).toEqual(["prompt.open", "prompt.resolved"]);
   });
+  it("stops reconnecting when relay closes with 1000 agent archived", async () => {
+    relay = await new FakeRelay().start();
+    const log = mk({ backoff: () => 50 });
+    conn!.start();
+    await waitUntil(() => conn!.connected, 5000);
+    const hellosBefore = relay.of("agent.hello").length;
+    relay.closeAll(1000, "agent archived");
+    await waitUntil(() => log.fatal.length === 1, 5000);
+    expect(log.fatal[0]).toEqual([1000, "agent archived"]);
+    expect(conn!.state).toBe("stopped");
+    await new Promise((r) => setTimeout(r, 200));
+    expect(relay.of("agent.hello").length).toBe(hellosBefore);
+  });
 });

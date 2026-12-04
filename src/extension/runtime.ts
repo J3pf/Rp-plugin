@@ -901,7 +901,9 @@ export class Runtime {
         ? "credenciales inválidas o revocadas; vuelve a emparejar con /rp pair"
         : code === CLOSE.INCOMPATIBLE
           ? "versión de protocolo incompatible; actualiza @j3pf/pi-rp o el relay"
-          : "otra instancia abrió la misma sesión";
+          : code === 1000 && reason === "agent archived"
+            ? "sesión archivada desde el relay"
+            : "otra instancia abrió la misma sesión";
     this.notify(`RP desconectado (${code}): ${why}`, "warning");
     try {
       this.lastCtx.ui.setStatus("rp", "RP ✗");

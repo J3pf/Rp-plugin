@@ -106,6 +106,36 @@ describe("PLG-PERF-04: Activity-aware WsKeepalive", () => {
     expect(pings).toBe(1);
     ka.stop();
   });
+
+  it("still sends a client ping before the watchdog fires when only outbound markActivity() occurs", () => {
+    vi.useFakeTimers();
+    let pings = 0;
+    let terminated = 0;
+    const ws = {
+      readyState: 1,
+      ping: () => {
+        pings++;
+        // Relay replies with pong -> arm(ws) resets inbound watchdog
+        ka.arm(ws);
+      },
+      terminate: () => {
+        terminated++;
+      },
+    };
+
+    const ka = new WsKeepalive(60_000, 40_000);
+    ka.start(ws, 1);
+
+    // Continuous outbound events every 15s for 120s with zero unsolicited inbound frames
+    for (let i = 0; i < 8; i++) {
+      vi.advanceTimersByTime(15_000);
+      ka.markActivity();
+    }
+
+    expect(pings).toBeGreaterThanOrEqual(2);
+    expect(terminated).toBe(0);
+    ka.stop();
+  });
 });
 
 describe("PLG-PERF-04: HostConnection semantic host.quotas diffing & hello cache freshness", () => {

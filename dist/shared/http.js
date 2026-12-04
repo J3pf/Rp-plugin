@@ -173,6 +173,8 @@ export class WsKeepalive {
     activeWs = null;
     openState = 1;
     lastActivityAt = 0;
+    lastInboundAt = 0;
+    pingSentSinceInbound = false;
     constructor(watchdogMs, pingIntervalMs = 40_000) {
         this.watchdogMs = watchdogMs;
         this.pingIntervalMs = pingIntervalMs;
@@ -184,12 +186,15 @@ export class WsKeepalive {
         this.arm(ws);
         this.schedulePing(this.pingIntervalMs);
     }
-    /** Record traffic/keepalive activity to defer the next client ping without resetting the inbound watchdog. */
+    /** Record traffic/keepalive activity to defer redundant client pings without starving the inbound watchdog probe. */
     markActivity() {
         this.lastActivityAt = Date.now();
     }
     arm(ws) {
-        this.lastActivityAt = Date.now();
+        const now = Date.now();
+        this.lastActivityAt = now;
+        this.lastInboundAt = now;
+        this.pingSentSinceInbound = false;
         if (this.watchdog)
             clearTimeout(this.watchdog);
         this.watchdog = setTimeout(() => {
@@ -211,12 +216,17 @@ export class WsKeepalive {
             if (!ws)
                 return;
             const now = Date.now();
+            const inboundElapsed = now - this.lastInboundAt;
+            const needsInboundProbe = !this.pingSentSinceInbound && inboundElapsed >= this.pingIntervalMs;
             const elapsed = now - this.lastActivityAt;
-            if (elapsed < this.pingIntervalMs) {
-                this.schedulePing(this.pingIntervalMs - elapsed);
+            if (!needsInboundProbe && elapsed < this.pingIntervalMs) {
+                const nextActivityDelay = this.pingIntervalMs - elapsed;
+                const nextProbeDelay = this.pingSentSinceInbound ? nextActivityDelay : Math.max(1, this.pingIntervalMs - inboundElapsed);
+                this.schedulePing(Math.min(nextActivityDelay, nextProbeDelay));
                 return;
             }
             if (ws.readyState === this.openState) {
+                this.pingSentSinceInbound = true;
                 try {
                     ws.ping();
                 }
@@ -243,6 +253,7 @@ export class WsKeepalive {
             clearTimeout(this.watchdog);
         this.watchdog = null;
         this.activeWs = null;
+        this.pingSentSinceInbound = false;
     }
 }
 export const DEFAULT_WS_HANDSHAKE_TIMEOUT_MS = 10_000;

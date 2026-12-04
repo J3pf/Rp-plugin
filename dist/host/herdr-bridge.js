@@ -222,6 +222,9 @@ export class BridgedAgentSession {
     get discoveredInfo() {
         return { ...this.info };
     }
+    get terminalAdapter() {
+        return this.adapter;
+    }
     hasOpenGatePrompts() {
         return this.broker.openCount > 0;
     }
@@ -1828,6 +1831,30 @@ export class HerdrAgentBridge {
             key: serverKey,
             signal,
         });
+    }
+    getAdapter(name) {
+        return this.adapterByName.get(name) ?? null;
+    }
+    resolveTerminalPane(paneId, backend) {
+        for (const session of this.sessionsByKey.values()) {
+            if (session.paneId !== paneId)
+                continue;
+            if (backend && session.terminalAdapter.name !== backend)
+                continue;
+            return { adapter: session.terminalAdapter, paneId: session.paneId };
+        }
+        return null;
+    }
+    getActiveDevPorts() {
+        const ports = new Set();
+        for (const session of this.sessionsByKey.values()) {
+            for (const entry of session.discoveredInfo.devPorts ?? []) {
+                if (Number.isInteger(entry.port) && entry.port >= 1 && entry.port <= 65535) {
+                    ports.add(entry.port);
+                }
+            }
+        }
+        return ports;
     }
 }
 function collectSnapshotToolCallIds(entries) {
