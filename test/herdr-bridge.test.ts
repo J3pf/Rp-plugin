@@ -674,6 +674,268 @@ describe("agy-transcript", () => {
     expect(reader.hasRunningSubagents()).toBe(false);
   });
 
+  it("stops running subagents on manage_subagents kill and kill_all without overwriting completed ones", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rp-agy-sub-kill-"));
+    tmpDirs.push(dir);
+    const parentDir = path.join(dir, "parent");
+    const c1Dir = path.join(dir, "child-f1");
+    const c2Dir = path.join(dir, "child-f2");
+    const c3Dir = path.join(dir, "child-f3");
+    for (const d of [parentDir, c1Dir, c2Dir, c3Dir]) fs.mkdirSync(d, { recursive: true });
+
+    const parentPath = path.join(parentDir, "transcript.jsonl");
+    const c1Path = path.join(c1Dir, "transcript.jsonl");
+    const c2Path = path.join(c2Dir, "transcript.jsonl");
+    const c3Path = path.join(c3Dir, "transcript.jsonl");
+    fs.writeFileSync(c1Path, "");
+    fs.writeFileSync(
+      c2Path,
+      JSON.stringify({
+        step_index: 0,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-05T03:30:20Z",
+        input_tokens: 1000,
+        output_tokens: 200,
+        tool_calls: [{ name: "read_file", args: { Path: "/tmp/a.ts" } }],
+      }) + "\n",
+    );
+    fs.writeFileSync(c3Path, "");
+
+    const steps = [
+      {
+        step_index: 0,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-05T03:30:00Z",
+        tool_calls: [
+          { id: "call-f1", name: "invoke_subagent", args: { Role: "Unit F1", TypeName: "jd-fix-agent", Prompt: "Fix F1" } },
+          { id: "call-f2", name: "invoke_subagent", args: { Role: "Unit F2", TypeName: "jd-fix-agent", Prompt: "Fix F2" } },
+          { id: "call-f3", name: "invoke_subagent", args: { Role: "Unit F3", TypeName: "jd-fix-agent", Prompt: "Fix F3" } },
+        ],
+      },
+      {
+        step_index: 1,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-05T03:30:02Z",
+        content: JSON.stringify({ conversationId: "child-f1", logAbsoluteUri: `file://${c1Path}` }),
+      },
+      {
+        step_index: 2,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-05T03:30:03Z",
+        content: JSON.stringify({ conversationId: "child-f2", logAbsoluteUri: `file://${c2Path}` }),
+      },
+      {
+        step_index: 3,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-05T03:30:04Z",
+        content: JSON.stringify({ conversationId: "child-f3", logAbsoluteUri: `file://${c3Path}` }),
+      },
+      // F1 finishes via SYSTEM_MESSAGE before kill
+      {
+        step_index: 4,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        created_at: "2026-12-05T03:30:57Z",
+        content: "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-05T03:30:57Z sender=child-f1 priority=MESSAGE_PRIORITY_HIGH content=BLOCKED: missing write tools\n</SYSTEM_MESSAGE>",
+      },
+      // Parent kills all 3 conversationIds via manage_subagents (exact agy JSON-in-string args format)
+      {
+        step_index: 5,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-05T03:30:58Z",
+        tool_calls: [
+          {
+            id: "call-kill",
+            name: "manage_subagents",
+            args: { Action: '"kill"', ConversationIds: '["child-f1", "child-f2", "child-f3"]' },
+          },
+        ],
+      },
+      {
+        step_index: 6,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-05T03:31:05Z",
+        content: "Successfully killed 3 subagent(s) and their descendants.",
+      },
+    ];
+    fs.writeFileSync(parentPath, steps.map((s) => JSON.stringify(s)).join("\n") + "\n");
+
+    const reader = new AgyTranscriptReader(parentPath);
+    reader.readSnapshot();
+
+    const byId = new Map(reader.getSubagents().map((s) => [s.taskId, s]));
+    expect(byId.get("call-f1")).toMatchObject({ status: "completed", result: "BLOCKED: missing write tools" });
+    expect(byId.get("call-f2")).toMatchObject({ status: "stopped", turns: 1, toolCalls: 1 });
+    expect(byId.get("call-f3")).toMatchObject({ status: "stopped" });
+    expect(reader.hasRunningSubagents()).toBe(false);
+
+    // Spawn another subagent and stop it via manage_subagents kill_all
+    const c4Dir = path.join(dir, "child-f4");
+    fs.mkdirSync(c4Dir, { recursive: true });
+    const c4Path = path.join(c4Dir, "transcript.jsonl");
+    fs.writeFileSync(c4Path, "");
+    fs.appendFileSync(
+      parentPath,
+      [
+        {
+          step_index: 7,
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-05T03:31:10Z",
+          tool_calls: [{ id: "call-f4", name: "invoke_subagent", args: { Role: "Unit F4", TypeName: "worker", Prompt: "Go" } }],
+        },
+        {
+          step_index: 8,
+          type: "GENERIC",
+          status: "DONE",
+          created_at: "2026-12-05T03:31:11Z",
+          content: JSON.stringify({ conversationId: "child-f4", logAbsoluteUri: `file://${c4Path}` }),
+        },
+        {
+          step_index: 9,
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-05T03:31:20Z",
+          tool_calls: [{ id: "call-kill-all", name: "manage_subagents", args: { Action: '"kill_all"' } }],
+        },
+        {
+          step_index: 10,
+          type: "GENERIC",
+          status: "DONE",
+          created_at: "2026-12-05T03:31:21Z",
+          content: "Successfully killed all subagents.",
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join("\n") + "\n",
+    );
+
+    const killAllEvents = reader.pollNewEvents();
+    expect(killAllEvents.some((e) => e.type === "subagent_update" && e.taskId === "call-f4" && e.status === "stopped")).toBe(true);
+    expect(reader.hasRunningSubagents()).toBe(false);
+  });
+
+  it("stops running subagents and background tasks on server restart SYSTEM_MESSAGE notice", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rp-agy-sub-restart-"));
+    tmpDirs.push(dir);
+    const parentDir = path.join(dir, "parent");
+    const childDir = path.join(dir, "child-r");
+    fs.mkdirSync(parentDir, { recursive: true });
+    fs.mkdirSync(childDir, { recursive: true });
+    const parentPath = path.join(parentDir, "transcript.jsonl");
+    const childPath = path.join(childDir, "transcript.jsonl");
+    fs.writeFileSync(childPath, "");
+
+    const steps = [
+      {
+        step_index: 0,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-06T18:10:00Z",
+        tool_calls: [
+          { id: "call-sub", name: "invoke_subagent", args: { Role: "Worker", TypeName: "worker", Prompt: "Work" } },
+          { id: "call-cmd", name: "run_command", args: { CommandLine: "sleep 60" } },
+        ],
+      },
+      {
+        step_index: 1,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-06T18:10:01Z",
+        content: JSON.stringify({ conversationId: "child-r", logAbsoluteUri: `file://${childPath}` }),
+      },
+      {
+        step_index: 2,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-12-06T18:10:02Z",
+        content: "Tool is running as a background task with task id: parent/task-99\n",
+      },
+    ];
+    fs.writeFileSync(parentPath, steps.map((s) => JSON.stringify(s)).join("\n") + "\n");
+
+    const reader = new AgyTranscriptReader(parentPath);
+    reader.readSnapshot();
+    expect(reader.hasRunningSubagents()).toBe(true);
+    expect(reader.hasRunningBackgroundTasks()).toBe(true);
+
+    fs.appendFileSync(
+      parentPath,
+      JSON.stringify({
+        step_index: 3,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        created_at: "2026-12-06T18:12:41Z",
+        content:
+          "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-06T18:12:41Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, you must invoke a new one.\n</SYSTEM_MESSAGE>",
+      }) + "\n",
+    );
+
+    const events = reader.pollNewEvents();
+    expect(events.some((e) => e.type === "subagent_update" && e.taskId === "call-sub" && e.status === "stopped")).toBe(true);
+    expect(events.some((e) => e.type === "tool_execution_end" && e.toolCallId === "call-cmd")).toBe(true);
+    expect(reader.hasRunningSubagents()).toBe(false);
+    expect(reader.hasRunningBackgroundTasks()).toBe(false);
+  });
+
+  it("completes all subagents when multiple [Message] wakeups are batched in a single SYSTEM_MESSAGE", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rp-agy-sub-batch-"));
+    tmpDirs.push(dir);
+    const parentDir = path.join(dir, "parent");
+    const c1Dir = path.join(dir, "child-a");
+    const c2Dir = path.join(dir, "child-b");
+    for (const d of [parentDir, c1Dir, c2Dir]) fs.mkdirSync(d, { recursive: true });
+    const parentPath = path.join(parentDir, "transcript.jsonl");
+    const c1Path = path.join(c1Dir, "transcript.jsonl");
+    const c2Path = path.join(c2Dir, "transcript.jsonl");
+    fs.writeFileSync(c1Path, "");
+    fs.writeFileSync(c2Path, "");
+
+    const steps = [
+      {
+        step_index: 0,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-06T18:00:00Z",
+        tool_calls: [
+          { id: "call-a", name: "invoke_subagent", args: { Role: "Worker A", TypeName: "worker", Prompt: "A" } },
+          { id: "call-b", name: "invoke_subagent", args: { Role: "Worker B", TypeName: "worker", Prompt: "B" } },
+        ],
+      },
+      {
+        step_index: 1,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-06T18:00:01Z",
+        content: JSON.stringify({ conversationId: "child-a", logAbsoluteUri: `file://${c1Path}` }),
+      },
+      {
+        step_index: 2,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-06T18:00:02Z",
+        content: JSON.stringify({ conversationId: "child-b", logAbsoluteUri: `file://${c2Path}` }),
+      },
+      {
+        step_index: 3,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        created_at: "2026-12-06T18:01:00Z",
+        content:
+          "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-06T18:00:58Z sender=child-a priority=MESSAGE_PRIORITY_HIGH content=Result from A\n[Message] timestamp=2026-12-06T18:01:00Z sender=child-b priority=MESSAGE_PRIORITY_HIGH content=Result from B\n</SYSTEM_MESSAGE>",
+      },
+    ];
+    fs.writeFileSync(parentPath, steps.map((s) => JSON.stringify(s)).join("\n") + "\n");
+
+    const reader = new AgyTranscriptReader(parentPath);
+    reader.readSnapshot();
+
+    const byId = new Map(reader.getSubagents().map((s) => [s.taskId, s]));
+    expect(byId.get("call-a")).toMatchObject({ status: "completed", result: "Result from A" });
+    expect(byId.get("call-b")).toMatchObject({ status: "completed", result: "Result from B" });
+    expect(reader.hasRunningSubagents()).toBe(false);
+  });
+
   it("masks subagent label, thinking, result, and error when redactContent is enabled, and marks GENERIC error cleanly", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rp-agy-sub-redact-"));
     tmpDirs.push(dir);

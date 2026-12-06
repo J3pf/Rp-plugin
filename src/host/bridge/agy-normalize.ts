@@ -68,6 +68,7 @@ export interface NormalizedAgyTool {
   args: Record<string, unknown>;
   isDaemon?: boolean;
   killTaskSender?: string;
+  killSubagents?: { all: true } | { all: false; conversationIds: string[] };
   subagentSpec?: {
     role: string;
     typeName: string;
@@ -350,6 +351,45 @@ export function normalizeAgyToolCall(
         ...(killTaskSender ? { killTaskSender } : {}),
       };
     }
+    case "manage_subagents": {
+      const safeArgs: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        safeArgs[k] = typeof v === "string" ? truncateBytes(v, 2048).text : v;
+      }
+      const rawAction =
+        typeof parsed.Action === "string"
+          ? parsed.Action.trim().toLowerCase()
+          : typeof parsed.action === "string"
+            ? parsed.action.trim().toLowerCase()
+            : "";
+      let killSubagents: NormalizedAgyTool["killSubagents"];
+      if (rawAction === "kill_all") {
+        killSubagents = { all: true };
+      } else if (rawAction === "kill") {
+        const rawIds = Array.isArray(parsed.ConversationIds)
+          ? parsed.ConversationIds
+          : Array.isArray(parsed.conversationIds)
+            ? parsed.conversationIds
+            : [];
+        const conversationIds = Array.from(
+          new Set(
+            rawIds
+              .filter((id): id is string => typeof id === "string")
+              .map((id) => id.trim())
+              .filter((id) => SAFE_CONV_ID_RE.test(id)),
+          ),
+        );
+        if (conversationIds.length > 0) {
+          killSubagents = { all: false, conversationIds };
+        }
+      }
+      return {
+        toolCallId,
+        name: rawName,
+        args: safeArgs,
+        ...(killSubagents ? { killSubagents } : {}),
+      };
+    }
     default: {
       const safeArgs: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(parsed)) {
@@ -584,20 +624,55 @@ export function parseSpawnedSubagentRefs(rawOut: string): Array<SpawnedSubagentR
   return refs;
 }
 
-export function parseSystemWakeup(raw: string): { sender: string; content: string } | null {
-  if (!raw) return null;
-  const senderMatch = /\bsender=([^\s\]\n<>]+)/.exec(raw);
+function parseSingleSystemWakeupChunk(chunk: string): { sender: string; content: string } | null {
+  const senderMatch = /\bsender=([^\s\]\n<>]+)/.exec(chunk);
   const sender = senderMatch?.[1]?.trim();
   if (!sender || !isSafeSystemSender(sender)) return null;
   let content = "";
-  const contentIdx = raw.search(/\bcontent=/);
+  const contentIdx = chunk.search(/\bcontent=/);
   if (contentIdx >= 0) {
-    let rest = raw.slice(contentIdx + "content=".length);
-    const closeIdx = rest.lastIndexOf("</SYSTEM_MESSAGE>");
-    if (closeIdx >= 0) rest = rest.slice(0, closeIdx);
-    content = rest.trim();
+    content = chunk.slice(contentIdx + "content=".length).trim();
   }
   return { sender, content };
+}
+
+export function parseSystemWakeups(raw: string): Array<{ sender: string; content: string }> {
+  if (!raw) return [];
+  let body = raw;
+  const closeIdx = body.lastIndexOf("</SYSTEM_MESSAGE>");
+  if (closeIdx >= 0) body = body.slice(0, closeIdx);
+  const openIdx = body.lastIndexOf("<SYSTEM_MESSAGE>");
+  if (openIdx >= 0) body = body.slice(openIdx + "<SYSTEM_MESSAGE>".length);
+
+  const msgRe = /(?:^|\r?\n)\[Message\]\s+/g;
+  const starts: number[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = msgRe.exec(body)) !== null) {
+    starts.push(m.index + m[0].length);
+  }
+  if (starts.length === 0) {
+    const single = parseSingleSystemWakeupChunk(body);
+    return single ? [single] : [];
+  }
+  const out: Array<{ sender: string; content: string }> = [];
+  for (let i = 0; i < starts.length; i++) {
+    const start = starts[i]!;
+    const end = i + 1 < starts.length ? body.lastIndexOf("[Message]", starts[i + 1]!) : body.length;
+    const parsed = parseSingleSystemWakeupChunk(body.slice(start, end >= start ? end : body.length));
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
+export function parseSystemWakeup(raw: string): { sender: string; content: string } | null {
+  return parseSystemWakeups(raw)[0] ?? null;
+}
+
+export function isServerRestartStopNotice(sender: string, content: string): boolean {
+  return (
+    sender.toLowerCase() === "system" &&
+    /\ball your subagents and background tasks have been stopped\b/i.test(content)
+  );
 }
 
 export function parseBackgroundTaskAck(rawOut: string): BackgroundTaskAck | null {

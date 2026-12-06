@@ -20,12 +20,13 @@ import {
   isBackgroundTaskError,
   isFinalBackgroundWakeup,
   isSafeSystemSender,
+  isServerRestartStopNotice,
   normalizeAgyToolCall,
   normalizeAgyToolCalls,
   parseAgyArgs,
   parseBackgroundTaskAck,
   parseSpawnedSubagentRefs,
-  parseSystemWakeup,
+  parseSystemWakeups,
   readFullStepsMap,
   readLogTail,
   readTranscriptChunk,
@@ -124,6 +125,7 @@ interface PendingTool {
   at: number;
   isDaemon?: boolean;
   killTaskSender?: string;
+  killSubagents?: { all: true } | { all: false; conversationIds: string[] };
   subagentSpec?: { role: string; typeName: string; prompt: string; model?: string };
   subagentIds?: string[];
   askQuestionSpec?: AgyAskQuestionSpec;
@@ -971,6 +973,55 @@ export class AgyTranscriptReader {
     }
   }
 
+  private stopSubagent(
+    taskId: string,
+    convId: string | null,
+    at: number,
+    isRedacted: boolean,
+    outEvents: Record<string, unknown>[],
+  ): void {
+    if (convId) {
+      this.pollChildCursor(convId, outEvents, false);
+      this.convToTaskId.delete(convId);
+      this.childCursors.delete(convId);
+    } else {
+      for (const [mappedConvId, mappedTaskId] of Array.from(this.convToTaskId.entries())) {
+        if (mappedTaskId !== taskId) continue;
+        this.pollChildCursor(mappedConvId, outEvents, false);
+        this.convToTaskId.delete(mappedConvId);
+        this.childCursors.delete(mappedConvId);
+      }
+    }
+    const sub = this.subagents.get(taskId);
+    if (!sub || sub.status !== "running") return;
+    const stopped: SubagentUpdateEvent = {
+      ...sub,
+      label: isRedacted ? "[redacted]" : sub.label,
+      status: "stopped",
+      endedAt: at,
+      durationMs: Math.max(0, at - (sub.startedAt ?? at)),
+    };
+    if (isRedacted) {
+      delete stopped.thinking;
+      delete stopped.result;
+      delete stopped.error;
+    }
+    this.setSubagent(taskId, stopped);
+    outEvents.push(this.cloneSubagent(stopped, isRedacted) as unknown as Record<string, unknown>);
+  }
+
+  private stopAllRunningSubagents(at: number, isRedacted: boolean, outEvents: Record<string, unknown>[]): void {
+    const runningTaskIds: string[] = [];
+    for (const [taskId, sub] of this.subagents.entries()) {
+      if (sub.status === "running") runningTaskIds.push(taskId);
+    }
+    for (const taskId of runningTaskIds) {
+      this.stopSubagent(taskId, null, at, isRedacted, outEvents);
+    }
+    this.convToTaskId.clear();
+    this.childCursors.clear();
+  }
+
   private handleSystemMessageStep(
     step: AgyStepRaw,
     eid: string,
@@ -978,59 +1029,84 @@ export class AgyTranscriptReader {
     isRedacted: boolean,
     outEvents: Record<string, unknown>[],
   ): void {
-    const parsed = parseSystemWakeup(typeof step.content === "string" ? step.content : "");
-    if (!parsed) return;
+    const wakeups = parseSystemWakeups(typeof step.content === "string" ? step.content : "");
+    if (wakeups.length === 0) return;
 
-    const bg = this.bgTasks.get(parsed.sender);
-    if (bg) {
-      if (!isFinalBackgroundWakeup(parsed.content)) {
-        this.pollBackgroundTaskCursor(bg, outEvents, isRedacted);
-        const snippet = !isRedacted && parsed.content ? truncateBytes(parsed.content, LIMITS.resultMaxBytes).text : "";
-        if (snippet && snippet !== bg.lastTail) {
-          bg.lastTail = snippet;
-          bg.lastActivityAt = Date.now();
-          outEvents.push({
-            type: "tool_execution_update",
-            toolCallId: bg.toolCallId,
-            toolName: bg.name,
-            partialResult: { content: [{ type: "text", text: snippet }] },
-          });
+    for (let wi = 0; wi < wakeups.length; wi++) {
+      const parsed = wakeups[wi]!;
+      const wakeupEid = wi === 0 ? eid : `${eid}:${wi}`;
+
+      if (isServerRestartStopNotice(parsed.sender, parsed.content)) {
+        this.stopAllRunningSubagents(at, isRedacted, outEvents);
+        let bi = 0;
+        for (const [taskSender, bg] of Array.from(this.bgTasks.entries())) {
+          this.bgTasks.delete(taskSender);
+          this.finalizeToolResult(
+            `${wakeupEid}:restart:${bi++}`,
+            bg.toolCallId,
+            bg.name,
+            bg.startedAt,
+            at,
+            false,
+            parsed.content || bg.lastTail || "",
+            isRedacted,
+            outEvents,
+          );
         }
-        return;
+        continue;
       }
-      const bgIsError = isBackgroundTaskError(parsed.content);
-      const finalOut = parsed.content || bg.lastTail || "";
-      this.bgTasks.delete(parsed.sender);
-      this.finalizeToolResult(eid, bg.toolCallId, bg.name, bg.startedAt, at, bgIsError, finalOut, isRedacted, outEvents);
-      return;
-    }
 
-    const taskId = this.convToTaskId.get(parsed.sender);
-    if (!taskId) return;
-
-    this.pollChildCursor(parsed.sender, outEvents, false);
-    this.convToTaskId.delete(parsed.sender);
-    this.childCursors.delete(parsed.sender);
-
-    const sub = this.subagents.get(taskId);
-    if (sub) {
-      const completed: SubagentUpdateEvent = {
-        ...sub,
-        label: isRedacted ? "[redacted]" : sub.label,
-        status: "completed",
-        endedAt: at,
-        durationMs: Math.max(0, at - (sub.startedAt ?? at)),
-        ...(!isRedacted && parsed.content
-          ? { result: truncateBytes(parsed.content, MAX_SUBAGENT_RESULT_BYTES).text }
-          : {}),
-      };
-      if (isRedacted) {
-        delete completed.thinking;
-        delete completed.result;
-        delete completed.error;
+      const bg = this.bgTasks.get(parsed.sender);
+      if (bg) {
+        if (!isFinalBackgroundWakeup(parsed.content)) {
+          this.pollBackgroundTaskCursor(bg, outEvents, isRedacted);
+          const snippet = !isRedacted && parsed.content ? truncateBytes(parsed.content, LIMITS.resultMaxBytes).text : "";
+          if (snippet && snippet !== bg.lastTail) {
+            bg.lastTail = snippet;
+            bg.lastActivityAt = Date.now();
+            outEvents.push({
+              type: "tool_execution_update",
+              toolCallId: bg.toolCallId,
+              toolName: bg.name,
+              partialResult: { content: [{ type: "text", text: snippet }] },
+            });
+          }
+          continue;
+        }
+        const bgIsError = isBackgroundTaskError(parsed.content);
+        const finalOut = parsed.content || bg.lastTail || "";
+        this.bgTasks.delete(parsed.sender);
+        this.finalizeToolResult(wakeupEid, bg.toolCallId, bg.name, bg.startedAt, at, bgIsError, finalOut, isRedacted, outEvents);
+        continue;
       }
-      this.setSubagent(taskId, completed);
-      outEvents.push(this.cloneSubagent(completed, isRedacted) as unknown as Record<string, unknown>);
+
+      const taskId = this.convToTaskId.get(parsed.sender);
+      if (!taskId) continue;
+
+      this.pollChildCursor(parsed.sender, outEvents, false);
+      this.convToTaskId.delete(parsed.sender);
+      this.childCursors.delete(parsed.sender);
+
+      const sub = this.subagents.get(taskId);
+      if (sub) {
+        const completed: SubagentUpdateEvent = {
+          ...sub,
+          label: isRedacted ? "[redacted]" : sub.label,
+          status: "completed",
+          endedAt: at,
+          durationMs: Math.max(0, at - (sub.startedAt ?? at)),
+          ...(!isRedacted && parsed.content
+            ? { result: truncateBytes(parsed.content, MAX_SUBAGENT_RESULT_BYTES).text }
+            : {}),
+        };
+        if (isRedacted) {
+          delete completed.thinking;
+          delete completed.result;
+          delete completed.error;
+        }
+        this.setSubagent(taskId, completed);
+        outEvents.push(this.cloneSubagent(completed, isRedacted) as unknown as Record<string, unknown>);
+      }
     }
   }
 
@@ -1149,6 +1225,7 @@ export class AgyTranscriptReader {
         at,
         ...(first.isDaemon ? { isDaemon: true } : {}),
         ...(first.killTaskSender ? { killTaskSender: first.killTaskSender } : {}),
+        ...(first.killSubagents ? { killSubagents: first.killSubagents } : {}),
         subagentSpec: first.subagentSpec,
         ...(subagentIds.length > 0 ? { subagentIds } : {}),
         ...(askQuestionSpec ? { askQuestionSpec } : {}),
@@ -1204,6 +1281,19 @@ export class AgyTranscriptReader {
           isRedacted,
           outEvents,
         );
+      }
+    }
+
+    if (pending.killSubagents && !isError) {
+      if (pending.killSubagents.all) {
+        this.stopAllRunningSubagents(at, isRedacted, outEvents);
+      } else {
+        for (const convId of pending.killSubagents.conversationIds) {
+          const taskId = this.convToTaskId.get(convId);
+          if (taskId) {
+            this.stopSubagent(taskId, convId, at, isRedacted, outEvents);
+          }
+        }
       }
     }
 
