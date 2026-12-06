@@ -188,6 +188,7 @@ export class Runtime {
       onAgentStart: () => this.statuses.working(),
       onAgentSettled: (aborted) => {
         this.comm.onAgentSettled(aborted);
+        this.subagents.onAgentSettled(aborted);
         this.statuses.idle();
         this.syncContextUsage();
         void this.refreshGit();
@@ -591,6 +592,18 @@ export class Runtime {
     } else {
       this.conn.send("agent.snapshot", { epoch: this.epoch, seq: this.seq, entries, truncated });
     }
+    this.replaySubagentsAfterSnapshot(entries);
+  }
+
+  private replaySubagentsAfterSnapshot(entries: { kind: string; msg?: unknown }[]): void {
+    const subs = this.subagents.getSnapshot();
+    if (subs.length === 0) return;
+    const snapshotToolIds = collectSnapshotToolCallIds(entries);
+    for (const sub of subs) {
+      if (sub.status === "running" || snapshotToolIds.has(sub.taskId)) {
+        this.emitEvent(sub);
+      }
+    }
   }
 
   private filterStatuses(items: Record<string, string>): Record<string, string> {
@@ -945,6 +958,32 @@ export class Runtime {
       preview: preview(this.sessionId),
     };
   }
+}
+
+function collectSnapshotToolCallIds(entries: { kind: string; msg?: unknown }[]): Set<string> {
+  const ids = new Set<string>();
+  for (const entry of entries) {
+    if (!entry.msg || typeof entry.msg !== "object") continue;
+    const msg = entry.msg as Record<string, unknown>;
+    if (entry.kind === "tool_result" && typeof msg.toolCallId === "string" && msg.toolCallId) {
+      ids.add(msg.toolCallId);
+      continue;
+    }
+    if (entry.kind === "assistant" && Array.isArray(msg.content)) {
+      for (const block of msg.content) {
+        if (
+          block &&
+          typeof block === "object" &&
+          (block as Record<string, unknown>).type === "toolCall" &&
+          typeof (block as Record<string, unknown>).id === "string"
+        ) {
+          const id = (block as Record<string, unknown>).id as string;
+          if (id) ids.add(id);
+        }
+      }
+    }
+  }
+  return ids;
 }
 
 export function toolDetail(name: string, args: any): string {

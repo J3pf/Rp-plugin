@@ -59,6 +59,24 @@ export class SubagentTracker {
     }
   }
 
+  onAgentSettled(aborted = false): void {
+    const endedAt = toEpochMs(this.now(), this.now());
+    const settledStatus = aborted ? "aborted" : "completed";
+    for (const [taskId, task] of this.tasks.entries()) {
+      if (task.status !== "running") continue;
+      this.clearChildTimer(taskId);
+      for (const [callId, mappedId] of Array.from(this.callToTaskId.entries())) {
+        if (mappedId === taskId || callId === taskId) {
+          this.callToTaskId.delete(callId);
+        }
+      }
+      task.status = settledStatus;
+      task.endedAt = endedAt;
+      task.durationMs = safeDurationMs(task.startedAt, endedAt);
+      this.deps.emit(this.sanitizeTask(task));
+    }
+  }
+
   private isRedacted(): boolean {
     return !!this.deps.isRedacted?.();
   }

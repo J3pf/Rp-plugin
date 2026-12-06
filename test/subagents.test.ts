@@ -392,4 +392,87 @@ describe("Runtime Subagent integration", () => {
       vi.useRealTimers();
     }
   });
+
+  it("settles running subagents on agent_settled (aborted or completed) and replays active/in-snapshot subagents on resync", async () => {
+    const relay = await new FakeRelay().start();
+    const branch: any[] = [
+      {
+        id: "e1",
+        type: "message",
+        timestamp: 1000,
+        message: {
+          role: "assistant",
+          timestamp: 1000,
+          content: [{ type: "toolCall", id: "sub_in_snap", name: "subagent_run", arguments: { agent: "sdd-verify" } }],
+        },
+      },
+    ];
+    const ctx = makeCtx({ branch });
+    const { pi } = makePi();
+    const rt = new Runtime(pi, ctx, baseConfig(relay.url), detectStaticEnv(), "startup");
+    rt.start();
+    await waitUntil(() => relay.of("agent.snapshot").length === 1);
+
+    // Subagent 1 starts and completes cleanly (its toolCall is inside the snapshot)
+    rt.forward("tool_execution_start", {
+      toolCallId: "sub_in_snap",
+      toolName: "subagent_run",
+      args: { agent: "sdd-verify", label: "in snapshot" },
+    }, ctx);
+    rt.forward("tool_execution_end", {
+      toolCallId: "sub_in_snap",
+      toolName: "subagent_run",
+      isError: false,
+      durationMs: 200,
+      result: "ok",
+    }, ctx);
+
+    // Subagent 2 starts and is still running when agent_settled(aborted=true) arrives
+    rt.forward("tool_execution_start", {
+      toolCallId: "sub_aborted",
+      toolName: "subagent_run",
+      args: { agent: "sdd-apply", label: "aborted worker" },
+    }, ctx);
+    rt.forward("agent_settled", { aborted: true }, ctx);
+
+    await waitUntil(() =>
+      relay.of("agent.event").some((e) => e.d.e?.type === "subagent_update" && e.d.e?.taskId === "sub_aborted" && e.d.e?.status === "aborted"),
+    );
+    expect(rt.subagents.getTask("sub_aborted")?.status).toBe("aborted");
+    expect(rt.subagents.getTask("sub_in_snap")?.status).toBe("completed");
+    expect(rt.makeHello().subagents?.find((s) => s.taskId === "sub_aborted")?.status).toBe("aborted");
+
+    // Start a 3rd subagent (still running) and trigger a resync snapshot
+    rt.forward("tool_execution_start", {
+      toolCallId: "sub_running_now",
+      toolName: "subagent_run",
+      args: { agent: "research", label: "live worker" },
+    }, ctx);
+    await waitUntil(() =>
+      relay.of("agent.event").some((e) => e.d.e?.type === "subagent_update" && e.d.e?.taskId === "sub_running_now"),
+    );
+
+    const eventsBeforeResync = relay.of("agent.event").length;
+    relay.push("agent.resync", {});
+    await waitUntil(() => relay.of("agent.snapshot").length === 2);
+    await waitUntil(() =>
+      relay
+        .of("agent.event")
+        .slice(eventsBeforeResync)
+        .some((e) => e.d.e?.type === "subagent_update" && e.d.e?.taskId === "sub_in_snap"),
+    );
+
+    const replayed = relay
+      .of("agent.event")
+      .slice(eventsBeforeResync)
+      .map((e) => e.d.e)
+      .filter((e: any) => e?.type === "subagent_update");
+    const replayedIds = replayed.map((e: any) => e.taskId);
+    expect(replayedIds).toContain("sub_in_snap");
+    expect(replayedIds).toContain("sub_running_now");
+    expect(replayedIds).not.toContain("sub_aborted");
+
+    await rt.dispose();
+    await relay.stop();
+  });
 });

@@ -147,6 +147,7 @@ export class Runtime {
             onAgentStart: () => this.statuses.working(),
             onAgentSettled: (aborted) => {
                 this.comm.onAgentSettled(aborted);
+                this.subagents.onAgentSettled(aborted);
                 this.statuses.idle();
                 this.syncContextUsage();
                 void this.refreshGit();
@@ -562,6 +563,18 @@ export class Runtime {
         else {
             this.conn.send("agent.snapshot", { epoch: this.epoch, seq: this.seq, entries, truncated });
         }
+        this.replaySubagentsAfterSnapshot(entries);
+    }
+    replaySubagentsAfterSnapshot(entries) {
+        const subs = this.subagents.getSnapshot();
+        if (subs.length === 0)
+            return;
+        const snapshotToolIds = collectSnapshotToolCallIds(entries);
+        for (const sub of subs) {
+            if (sub.status === "running" || snapshotToolIds.has(sub.taskId)) {
+                this.emitEvent(sub);
+            }
+        }
     }
     filterStatuses(items) {
         if (!this.cfg.redactContent)
@@ -916,6 +929,31 @@ export class Runtime {
             preview: preview(this.sessionId),
         };
     }
+}
+function collectSnapshotToolCallIds(entries) {
+    const ids = new Set();
+    for (const entry of entries) {
+        if (!entry.msg || typeof entry.msg !== "object")
+            continue;
+        const msg = entry.msg;
+        if (entry.kind === "tool_result" && typeof msg.toolCallId === "string" && msg.toolCallId) {
+            ids.add(msg.toolCallId);
+            continue;
+        }
+        if (entry.kind === "assistant" && Array.isArray(msg.content)) {
+            for (const block of msg.content) {
+                if (block &&
+                    typeof block === "object" &&
+                    block.type === "toolCall" &&
+                    typeof block.id === "string") {
+                    const id = block.id;
+                    if (id)
+                        ids.add(id);
+                }
+            }
+        }
+    }
+    return ids;
 }
 export function toolDetail(name, args) {
     if (!args || typeof args !== "object")
