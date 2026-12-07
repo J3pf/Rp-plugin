@@ -1,0 +1,743 @@
+// Claude Code stateful JSONL transcript reader for RemotePi.
+import fs from "node:fs";
+import { LIMITS, truncateJsonValue } from "../extension/forwarder.ts";
+import { MAX_SNAPSHOT_BYTES, SNAPSHOT_LIMIT, type SnapshotEntry } from "../extension/snapshot.ts";
+import type { SubagentUpdateEvent } from "../shared/protocol.ts";
+import { LruSet, safeDurationMs, truncateBytes } from "../shared/util.ts";
+import {
+  extractSessionTopic,
+  readTranscriptChunk,
+  summarizeAgyToolTask,
+  toNonNegInt,
+} from "./bridge/agy-normalize.ts";
+import type { ContextUsageInfo } from "./bridge/agy-paths.ts";
+import { resolveClaudeContextWindow } from "./bridge/external-metadata.ts";
+import type { AgentTranscriptReader, TranscriptReaderSnapshot } from "./bridge/transcript-reader.ts";
+
+const MAX_SUBAGENTS = 100;
+const MAX_SUBAGENT_RESULT_BYTES = 4096;
+const MAX_PENDING_TOOLS = 200;
+const MAX_SEEN_IDS = 8192;
+
+const IGNORED_ENTRY_TYPES = new Set([
+  "queue-operation",
+  "last-prompt",
+  "attachment",
+  "atis-latch",
+  "progress",
+  "system",
+  "file-history-snapshot",
+]);
+
+const CLAUDE_CMD_TAG_RE =
+  /<(?:command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>[\s\S]*?<\/(?:command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>/gi;
+
+interface ClaudeMessageRaw {
+  role?: string;
+  model?: unknown;
+  usage?: Record<string, unknown>;
+  content?: unknown;
+}
+
+interface ClaudeEntryRaw {
+  type?: string;
+  uuid?: string;
+  timestamp?: string | number;
+  isMeta?: boolean;
+  model?: unknown;
+  usage?: Record<string, unknown>;
+  message?: ClaudeMessageRaw;
+}
+
+export interface NormalizedClaudeTool {
+  toolCallId: string;
+  name: string;
+  args: Record<string, unknown>;
+  subagentSpec?: {
+    agent: string;
+    label: string;
+    model?: string;
+  };
+}
+
+interface PendingClaudeTool {
+  toolCallId: string;
+  name: string;
+  args: Record<string, unknown>;
+  at: number;
+  isSubagent: boolean;
+}
+
+function isClaudeCommandNoise(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  if (/^<(?:command-name|local-command-stdout|local-command-stderr|local-command-caveat)\b/i.test(trimmed)) {
+    const stripped = trimmed.replace(CLAUDE_CMD_TAG_RE, "").trim();
+    if (!stripped) return true;
+  }
+  return false;
+}
+
+function extractToolResultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const item of content) {
+      if (typeof item === "string") {
+        parts.push(item);
+      } else if (item && typeof item === "object") {
+        const rec = item as Record<string, unknown>;
+        if (rec.type === "text" && typeof rec.text === "string") {
+          parts.push(rec.text);
+        }
+      }
+    }
+    return parts.join("\n");
+  }
+  return "";
+}
+
+function compactSnapshotEntry(entry: SnapshotEntry, isRecent: boolean): SnapshotEntry {
+  if (isRecent || entry.kind !== "tool_result" || !entry.msg || typeof entry.msg !== "object") return entry;
+  const msg = entry.msg as Record<string, unknown>;
+  const content = Array.isArray(msg.content) ? msg.content : null;
+  if (!content || content.length === 0) return entry;
+  const first = content[0] as Record<string, unknown> | undefined;
+  if (!first || first.type !== "text" || typeof first.text !== "string" || first.text.length <= 1024) return entry;
+  return {
+    ...entry,
+    msg: {
+      ...msg,
+      content: [{ type: "text", text: truncateBytes(first.text, 1024).text }],
+    },
+  };
+}
+
+/** Normalize a Claude Code `tool_use` content block into RemotePi's canonical tool card format. */
+export function normalizeClaudeToolUse(
+  toolCallId: string,
+  rawName: string,
+  rawInput: unknown,
+): NormalizedClaudeTool {
+  const input: Record<string, unknown> =
+    rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)
+      ? (rawInput as Record<string, unknown>)
+      : {};
+
+  switch (rawName) {
+    case "Read":
+      return {
+        toolCallId,
+        name: "read",
+        args: {
+          path: String(input.file_path ?? input.path ?? ""),
+          ...(input.offset !== undefined ? { offset: input.offset } : {}),
+          ...(input.limit !== undefined ? { limit: input.limit } : {}),
+        },
+      };
+    case "Edit":
+      return {
+        toolCallId,
+        name: "edit",
+        args: {
+          path: String(input.file_path ?? input.path ?? ""),
+          oldText: truncateBytes(String(input.old_string ?? input.oldText ?? ""), 4096).text,
+          newText: truncateBytes(String(input.new_string ?? input.newText ?? ""), 4096).text,
+        },
+      };
+    case "MultiEdit": {
+      const rawEdits = Array.isArray(input.edits) ? input.edits : [];
+      const first =
+        rawEdits[0] && typeof rawEdits[0] === "object" ? (rawEdits[0] as Record<string, unknown>) : null;
+      return {
+        toolCallId,
+        name: "edit",
+        args: {
+          path: String(input.file_path ?? input.path ?? ""),
+          ...(first
+            ? {
+                oldText: truncateBytes(String(first.old_string ?? first.oldText ?? ""), 4096).text,
+                newText: truncateBytes(String(first.new_string ?? first.newText ?? ""), 4096).text,
+              }
+            : {}),
+          edits: rawEdits.slice(0, 10).map((e) => {
+            const rec = e && typeof e === "object" ? (e as Record<string, unknown>) : {};
+            return {
+              oldText: truncateBytes(String(rec.old_string ?? rec.oldText ?? ""), 2048).text,
+              newText: truncateBytes(String(rec.new_string ?? rec.newText ?? ""), 2048).text,
+            };
+          }),
+        },
+      };
+    }
+    case "Write":
+      return {
+        toolCallId,
+        name: "write",
+        args: {
+          path: String(input.file_path ?? input.path ?? ""),
+        },
+      };
+    case "Bash":
+      return {
+        toolCallId,
+        name: "bash",
+        args: {
+          command: String(input.command ?? ""),
+          ...(typeof input.description === "string" && input.description.trim()
+            ? { toolSummary: input.description.trim() }
+            : {}),
+        },
+      };
+    case "Grep":
+      return {
+        toolCallId,
+        name: "grep",
+        args: {
+          pattern: String(input.pattern ?? ""),
+          ...(input.path ? { path: input.path } : {}),
+        },
+      };
+    case "Glob":
+      return {
+        toolCallId,
+        name: "find",
+        args: {
+          pattern: String(input.pattern ?? ""),
+          ...(input.path ? { path: input.path } : {}),
+        },
+      };
+    case "Agent":
+    case "Task": {
+      const agent =
+        typeof input.subagent_type === "string" && input.subagent_type.trim()
+          ? input.subagent_type.trim()
+          : "subagent";
+      const label =
+        typeof input.description === "string" && input.description.trim()
+          ? input.description.trim()
+          : "Subagent";
+      const prompt = String(input.prompt ?? "");
+      const rawModel =
+        typeof input.model === "string" && input.model.trim() ? input.model.trim() : undefined;
+      return {
+        toolCallId,
+        name: "subagent_run",
+        args: {
+          agent,
+          label,
+          task: truncateBytes(prompt, 500).text,
+          ...(rawModel ? { model: rawModel } : {}),
+        },
+        subagentSpec: {
+          agent,
+          label,
+          ...(rawModel ? { model: rawModel } : {}),
+        },
+      };
+    }
+    default: {
+      const safeArgs: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(input)) {
+        safeArgs[k] = typeof v === "string" ? truncateBytes(v, 2048).text : truncateJsonValue(v, 2048).value;
+      }
+      return {
+        toolCallId,
+        name: rawName,
+        args: safeArgs,
+      };
+    }
+  }
+}
+
+/**
+ * Stateful incremental reader for a Claude Code `~/.claude/projects/<slug>/<sessionId>.jsonl` transcript.
+ * Produces SnapshotEntries for initial history and live AgentEventPayloads on new lines.
+ */
+export class ClaudeTranscriptReader implements AgentTranscriptReader {
+  private offset = 0;
+  private remainder = "";
+  private lineSeq = 0;
+  private lastEntryAt = 0;
+  private seenIds = new LruSet<string>(MAX_SEEN_IDS);
+  private entries: SnapshotEntry[] = [];
+  private pendingTools = new Map<string, PendingClaudeTool>();
+  private subagents = new Map<string, SubagentUpdateEvent>();
+  private lastTopic: string | null = null;
+  private lastModel: string | null = null;
+  private lastContextUsage: ContextUsageInfo | null = null;
+
+  constructor(
+    readonly transcriptPath: string,
+    private redact: () => boolean = () => false,
+  ) {}
+
+  get byteOffset(): number {
+    return this.offset;
+  }
+
+  getSessionTopic(): string | null {
+    if (this.redact()) return null;
+    return this.lastTopic;
+  }
+
+  getLastModel(): string | null {
+    return this.lastModel;
+  }
+
+  getContextUsage(): ContextUsageInfo | null {
+    if (!this.lastContextUsage) return null;
+    const contextWindow = resolveClaudeContextWindow(this.lastModel);
+    const tokens = this.lastContextUsage.tokens;
+    const percent = Math.min(100, Math.max(0, Math.round((tokens / contextWindow) * 100)));
+    return { tokens, contextWindow, percent };
+  }
+
+  getActiveTask(): string | null {
+    if (this.redact() || this.pendingTools.size === 0) return null;
+    let last: PendingClaudeTool | undefined;
+    for (const pending of this.pendingTools.values()) {
+      last = pending;
+    }
+    return last ? summarizeAgyToolTask(last.name, last.args) : null;
+  }
+
+  getSubagents(): SubagentUpdateEvent[] {
+    const isRedacted = this.redact();
+    return Array.from(this.subagents.values(), (sub) => this.cloneSubagent(sub, isRedacted));
+  }
+
+  hasRunningSubagents(): boolean {
+    for (const sub of this.subagents.values()) {
+      if (sub.status === "running") return true;
+    }
+    return false;
+  }
+
+  hasRunningBackgroundTasks(): boolean {
+    return false;
+  }
+
+  hasRunningWork(): boolean {
+    return this.hasRunningSubagents();
+  }
+
+  getRunningBackgroundUpdates(): Record<string, unknown>[] {
+    return [];
+  }
+
+  getLastActivityAt(): number | null {
+    if (this.entries.length > 0) {
+      let maxAt = 0;
+      for (const e of this.entries) {
+        if (typeof e.at === "number" && Number.isFinite(e.at) && e.at > maxAt) {
+          maxAt = e.at;
+        }
+      }
+      if (maxAt > 0) return maxAt;
+    }
+    try {
+      const st = fs.statSync(this.transcriptPath);
+      if (Number.isFinite(st.mtimeMs) && st.mtimeMs > 0) return Math.floor(st.mtimeMs);
+    } catch {
+      /* ignore */
+    }
+    return null;
+  }
+
+  readSnapshot(): TranscriptReaderSnapshot {
+    const events = this.pollNewEvents();
+    const picked: SnapshotEntry[] = [];
+    let bytesUsed = 0;
+    let truncated = false;
+    const recentThreshold = Math.max(0, this.entries.length - 12);
+    for (let i = this.entries.length - 1; i >= 0; i--) {
+      const entry = compactSnapshotEntry(this.entries[i]!, i >= recentThreshold);
+      const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 2;
+      if (picked.length >= SNAPSHOT_LIMIT || (picked.length > 0 && bytesUsed + entryBytes > MAX_SNAPSHOT_BYTES)) {
+        truncated = true;
+        break;
+      }
+      picked.push(entry);
+      bytesUsed += entryBytes;
+    }
+    picked.reverse();
+    return { entries: picked, truncated, events };
+  }
+
+  pollNewEvents(): Record<string, unknown>[] {
+    const liveEvents: Record<string, unknown>[] = [];
+    const chunk = readTranscriptChunk(this.transcriptPath, this.offset, this.remainder);
+    if (!chunk) return liveEvents;
+
+    if (chunk.reset) {
+      this.resetState();
+    }
+    this.offset = chunk.nextOffset;
+    this.remainder = chunk.nextRemainder;
+
+    if (chunk.lines.length > 0) {
+      for (const rawLine of chunk.lines) {
+        const line = rawLine.trim();
+        if (!line.startsWith("{")) continue;
+        let entry: ClaudeEntryRaw;
+        try {
+          entry = JSON.parse(line) as ClaudeEntryRaw;
+        } catch {
+          continue;
+        }
+        if (!entry || typeof entry !== "object") continue;
+        const entryType = entry.type;
+        if (!entryType || IGNORED_ENTRY_TYPES.has(entryType)) continue;
+        if (entryType !== "user" && entryType !== "assistant") continue;
+        if (entryType === "user" && entry.isMeta === true) continue;
+
+        const seq = this.lineSeq++;
+        const rawUuid = typeof entry.uuid === "string" ? entry.uuid.trim() : "";
+        const dedupeKey = rawUuid || `line:${seq}`;
+        if (this.seenIds.has(dedupeKey)) continue;
+        this.seenIds.add(dedupeKey);
+
+        this.processEntry(entry, dedupeKey, liveEvents);
+      }
+
+      if (this.entries.length > SNAPSHOT_LIMIT * 2) {
+        this.entries = this.entries.slice(this.entries.length - SNAPSHOT_LIMIT - 20);
+      }
+    }
+
+    return liveEvents;
+  }
+
+  private resetState(): void {
+    this.offset = 0;
+    this.remainder = "";
+    this.lineSeq = 0;
+    this.lastEntryAt = 0;
+    this.seenIds.clear();
+    this.entries = [];
+    this.pendingTools.clear();
+    this.subagents.clear();
+    this.lastTopic = null;
+    this.lastModel = null;
+    this.lastContextUsage = null;
+  }
+
+  private nextTimestamp(rawTs: unknown): number {
+    let ms = NaN;
+    if (typeof rawTs === "number" && Number.isFinite(rawTs)) {
+      ms = Math.floor(rawTs);
+    } else if (typeof rawTs === "string" && rawTs.trim()) {
+      const parsed = Date.parse(rawTs);
+      if (Number.isFinite(parsed)) ms = Math.floor(parsed);
+    }
+    if (!Number.isFinite(ms) || ms <= 0) {
+      ms = Date.now();
+    }
+    if (ms <= this.lastEntryAt) {
+      ms = this.lastEntryAt + 1;
+    }
+    this.lastEntryAt = ms;
+    return ms;
+  }
+
+  private processEntry(entry: ClaudeEntryRaw, baseId: string, outEvents: Record<string, unknown>[]): void {
+    const isRedacted = this.redact();
+    if (entry.type === "user") {
+      this.handleUserEntry(entry, baseId, isRedacted, outEvents);
+    } else if (entry.type === "assistant") {
+      this.handleAssistantEntry(entry, baseId, isRedacted, outEvents);
+    }
+  }
+
+  private emitUserText(
+    rawText: string,
+    eid: string,
+    rawTs: unknown,
+    isRedacted: boolean,
+    outEvents: Record<string, unknown>[],
+  ): void {
+    if (isClaudeCommandNoise(rawText)) return;
+    const trimmed = rawText.trim();
+    if (!this.lastTopic) {
+      this.lastTopic = extractSessionTopic(trimmed);
+    }
+    const at = this.nextTimestamp(rawTs);
+    const text = truncateBytes(trimmed, LIMITS.resultMaxBytes).text;
+    const msg = isRedacted
+      ? { role: "user", timestamp: at }
+      : { role: "user", timestamp: at, content: [{ type: "text", text }] };
+    this.entries.push({ eid, kind: "user", at, msg });
+    if (!isRedacted) {
+      outEvents.push({ type: "message_end", message: msg });
+    }
+  }
+
+  private handleUserEntry(
+    entry: ClaudeEntryRaw,
+    baseId: string,
+    isRedacted: boolean,
+    outEvents: Record<string, unknown>[],
+  ): void {
+    const content = entry.message?.content;
+    if (typeof content === "string") {
+      this.emitUserText(content, `claude:${baseId}`, entry.timestamp, isRedacted, outEvents);
+      return;
+    }
+    if (!Array.isArray(content)) return;
+
+    for (let bi = 0; bi < content.length; bi++) {
+      const rawBlock = content[bi];
+      if (!rawBlock || typeof rawBlock !== "object") continue;
+      const block = rawBlock as Record<string, unknown>;
+
+      if (block.type === "tool_result") {
+        const toolCallId = typeof block.tool_use_id === "string" ? block.tool_use_id.trim() : "";
+        if (!toolCallId) continue;
+
+        const pending = this.pendingTools.get(toolCallId);
+        if (pending) {
+          this.pendingTools.delete(toolCallId);
+        }
+        const toolName = pending?.name ?? "tool";
+        const isError = block.is_error === true;
+        const rawText = extractToolResultText(block.content);
+        const { text, truncated } = truncateBytes(rawText, LIMITS.resultMaxBytes);
+        const resultObj = {
+          content: [{ type: "text", text }],
+          ...(truncated ? { truncated: true } : {}),
+        };
+        const at = this.nextTimestamp(entry.timestamp);
+        const durationMs = safeDurationMs(pending?.at, at);
+        const entryMsg = {
+          role: "toolResult",
+          toolCallId,
+          toolName,
+          isError,
+          ...(isRedacted ? {} : { content: resultObj.content }),
+        };
+        this.entries.push({ eid: `claude:${baseId}:tr:${bi}`, kind: "tool_result", at, msg: entryMsg });
+        outEvents.push({
+          type: "tool_execution_end",
+          toolCallId,
+          toolName,
+          isError,
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(isRedacted ? {} : { result: resultObj, ...(truncated ? { truncated: true } : {}) }),
+        });
+
+        const sub = this.subagents.get(toolCallId);
+        if (sub && sub.status === "running") {
+          const subDuration = safeDurationMs(sub.startedAt, at);
+          const trimmedOut = rawText.trim();
+          const nextSub: SubagentUpdateEvent = {
+            ...sub,
+            label: isRedacted ? "[redacted]" : sub.label,
+            status: isError ? "error" : "completed",
+            endedAt: at,
+            ...(subDuration !== undefined ? { durationMs: subDuration } : {}),
+            ...(isRedacted || !trimmedOut
+              ? {}
+              : isError
+                ? { error: truncateBytes(trimmedOut, MAX_SUBAGENT_RESULT_BYTES).text }
+                : { result: truncateBytes(trimmedOut, MAX_SUBAGENT_RESULT_BYTES).text }),
+          };
+          if (isRedacted) {
+            delete nextSub.thinking;
+            delete nextSub.result;
+            delete nextSub.error;
+          }
+          this.setSubagent(toolCallId, nextSub);
+          outEvents.push(this.cloneSubagent(nextSub, isRedacted) as unknown as Record<string, unknown>);
+        }
+      } else if (block.type === "text" && typeof block.text === "string") {
+        this.emitUserText(block.text, `claude:${baseId}:txt:${bi}`, entry.timestamp, isRedacted, outEvents);
+      }
+    }
+  }
+
+  private handleAssistantEntry(
+    entry: ClaudeEntryRaw,
+    baseId: string,
+    isRedacted: boolean,
+    outEvents: Record<string, unknown>[],
+  ): void {
+    const msgObj = entry.message;
+
+    const rawModel = msgObj?.model ?? entry.model;
+    if (typeof rawModel === "string") {
+      const trimmedModel = rawModel.trim();
+      if (trimmedModel && trimmedModel.toLowerCase() !== "<synthetic>") {
+        this.lastModel = trimmedModel;
+      }
+    }
+
+    const rawUsage = msgObj?.usage ?? entry.usage;
+    let stepUsage: Record<string, number> | undefined;
+    if (rawUsage && typeof rawUsage === "object") {
+      const u = rawUsage as Record<string, unknown>;
+      const inTok = toNonNegInt(u.input_tokens);
+      const cacheCreateTok = toNonNegInt(u.cache_creation_input_tokens);
+      const cacheReadTok = toNonNegInt(u.cache_read_input_tokens);
+      const outTok = toNonNegInt(u.output_tokens);
+      const total = inTok + cacheCreateTok + cacheReadTok + outTok;
+      if (total > 0) {
+        const contextWindow = resolveClaudeContextWindow(this.lastModel);
+        const percent = Math.min(100, Math.max(0, Math.round((total / contextWindow) * 100)));
+        this.lastContextUsage = { tokens: total, contextWindow, percent };
+        stepUsage = {
+          input: inTok,
+          output: outTok,
+          cacheRead: cacheReadTok,
+          cacheWrite: cacheCreateTok,
+          totalTokens: total,
+          contextWindow,
+          contextPercent: percent,
+        };
+      }
+    }
+
+    const blocks: unknown[] = [];
+    const normalizedTools: NormalizedClaudeTool[] = [];
+    let hasRawContent = false;
+
+    const rawContent = msgObj?.content;
+    if (typeof rawContent === "string") {
+      const trimmed = rawContent.trim();
+      if (trimmed) {
+        hasRawContent = true;
+        if (!isRedacted) {
+          blocks.push({ type: "text", text: truncateBytes(trimmed, LIMITS.resultMaxBytes).text });
+        }
+      }
+    } else if (Array.isArray(rawContent)) {
+      for (let bi = 0; bi < rawContent.length; bi++) {
+        const rawBlock = rawContent[bi];
+        if (!rawBlock || typeof rawBlock !== "object") continue;
+        const block = rawBlock as Record<string, unknown>;
+
+        if (block.type === "thinking" && typeof block.thinking === "string") {
+          const trimmed = block.thinking.trim();
+          if (trimmed) {
+            hasRawContent = true;
+            if (!isRedacted) {
+              blocks.push({
+                type: "thinking",
+                thinking: truncateBytes(trimmed, LIMITS.resultMaxBytes).text,
+              });
+            }
+          }
+        } else if (block.type === "text" && typeof block.text === "string") {
+          const trimmed = block.text.trim();
+          if (trimmed) {
+            hasRawContent = true;
+            if (!isRedacted) {
+              blocks.push({
+                type: "text",
+                text: truncateBytes(trimmed, LIMITS.resultMaxBytes).text,
+              });
+            }
+          }
+        } else if (block.type === "tool_use") {
+          hasRawContent = true;
+          const toolCallId =
+            typeof block.id === "string" && block.id.trim()
+              ? block.id.trim()
+              : `claude:${baseId}:tc:${bi}`;
+          const rawName =
+            typeof block.name === "string" && block.name.trim() ? block.name.trim() : "tool";
+          const norm = normalizeClaudeToolUse(toolCallId, rawName, block.input);
+          normalizedTools.push(norm);
+          blocks.push({
+            type: "toolCall",
+            id: norm.toolCallId,
+            name: norm.name,
+            arguments: isRedacted ? {} : norm.args,
+          });
+        }
+      }
+    }
+
+    if (blocks.length === 0 && !(isRedacted && hasRawContent)) return;
+
+    const at = this.nextTimestamp(entry.timestamp);
+    const msg = isRedacted
+      ? { role: "assistant", timestamp: at, ...(stepUsage ? { usage: stepUsage } : {}) }
+      : { role: "assistant", timestamp: at, content: blocks, ...(stepUsage ? { usage: stepUsage } : {}) };
+    this.entries.push({ eid: `claude:${baseId}`, kind: "assistant", at, msg });
+    if (!isRedacted) {
+      outEvents.push({ type: "message_end", message: msg });
+    }
+
+    for (const norm of normalizedTools) {
+      this.trackPendingTool({
+        toolCallId: norm.toolCallId,
+        name: norm.name,
+        args: norm.args,
+        at,
+        isSubagent: Boolean(norm.subagentSpec),
+      });
+      outEvents.push({
+        type: "tool_execution_start",
+        toolCallId: norm.toolCallId,
+        toolName: norm.name,
+        ...(isRedacted ? {} : { args: norm.args }),
+      });
+      if (norm.subagentSpec) {
+        const sub: SubagentUpdateEvent = {
+          type: "subagent_update",
+          taskId: norm.toolCallId,
+          agent: norm.subagentSpec.agent,
+          label: isRedacted ? "[redacted]" : norm.subagentSpec.label,
+          status: "running",
+          startedAt: at,
+          ...(norm.subagentSpec.model ? { model: norm.subagentSpec.model } : {}),
+          tools: [],
+        };
+        this.setSubagent(norm.toolCallId, sub);
+        outEvents.push(this.cloneSubagent(sub, isRedacted) as unknown as Record<string, unknown>);
+      }
+    }
+  }
+
+  private trackPendingTool(pending: PendingClaudeTool): void {
+    this.pendingTools.delete(pending.toolCallId);
+    this.pendingTools.set(pending.toolCallId, pending);
+    while (this.pendingTools.size > MAX_PENDING_TOOLS) {
+      const oldest = this.pendingTools.keys().next().value;
+      if (!oldest) break;
+      this.pendingTools.delete(oldest);
+    }
+  }
+
+  private cloneSubagent(sub: SubagentUpdateEvent, isRedacted = this.redact()): SubagentUpdateEvent {
+    const copy: SubagentUpdateEvent = {
+      ...sub,
+      ...(sub.tools ? { tools: [...sub.tools] } : {}),
+      ...(sub.tokens ? { tokens: { ...sub.tokens } } : {}),
+    };
+    if (isRedacted) {
+      copy.label = "[redacted]";
+      delete copy.thinking;
+      delete copy.result;
+      delete copy.error;
+    }
+    return copy;
+  }
+
+  private setSubagent(taskId: string, sub: SubagentUpdateEvent): void {
+    this.subagents.set(taskId, sub);
+    while (this.subagents.size > MAX_SUBAGENTS) {
+      let victim: string | undefined;
+      for (const [id, s] of this.subagents) {
+        if (s.status !== "running") {
+          victim = id;
+          break;
+        }
+      }
+      if (!victim) victim = this.subagents.keys().next().value;
+      if (!victim) break;
+      this.subagents.delete(victim);
+    }
+  }
+}
