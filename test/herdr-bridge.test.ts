@@ -30,6 +30,7 @@ import {
   readExternalAgentModel,
   runAgyHook,
 } from "../src/host/herdr-bridge.ts";
+import { readExternalAgentMetadata } from "../src/host/bridge/external-metadata.ts";
 import { Connection, type Transport, type TransportHandlers, type TransportName } from "../src/extension/connection.ts";
 import type { Envelope } from "../src/shared/protocol.ts";
 
@@ -1179,6 +1180,41 @@ describe("agy-transcript", () => {
       provider: "openai",
       id: "gpt-5.3-codex",
     });
+
+    // Codex session JSONL turn_context.model overrides config.toml
+    fs.writeFileSync(
+      path.join(codexDir, "rollout-sess-codex-model.jsonl"),
+      [
+        JSON.stringify({ type: "session_meta", payload: { cwd } }),
+        JSON.stringify({ type: "turn_context", payload: { model: "gpt-5.6-luna" } }),
+        JSON.stringify({ type: "turn_context", payload: { model: "gpt-5.6-sol" } }),
+      ].join("\n") + "\n",
+    );
+    expect(readExternalAgentModel("codex", cwd, "sess-codex-model", home)).toEqual({
+      provider: "openai",
+      id: "gpt-5.6-sol",
+    });
+
+    // Claude 1M context window + ignores <synthetic> model records
+    fs.writeFileSync(
+      path.join(claudeDir, "sess-claude-1m.jsonl"),
+      [
+        JSON.stringify({
+          type: "assistant",
+          message: {
+            model: "claude-opus-4-6[1m]",
+            usage: { input_tokens: 200_000, output_tokens: 50_000 },
+          },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          message: { model: "<synthetic>", content: [{ type: "text", text: "error" }] },
+        }),
+      ].join("\n") + "\n",
+    );
+    const claude1m = readExternalAgentMetadata("claude", cwd, "sess-claude-1m", "", home);
+    expect(claude1m.model).toEqual({ provider: "anthropic", id: "claude-opus-4-6[1m]" });
+    expect(claude1m.usage).toEqual({ tokens: 250_000, contextWindow: 1_000_000, percent: 25 });
   });
 
   it("getSessionTopic skips short confirmations and locks onto the first substantive prompt", () => {

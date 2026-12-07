@@ -7,7 +7,13 @@ import { MODEL_CHANGE_RE, readTailBuffer, resolveAgyTranscriptPath } from "./agy
 import { LruMap, SAFE_CONV_ID_RE } from "../../shared/util.js";
 export { MODEL_CHANGE_RE };
 const CLAUDE_DEFAULT_WINDOW = 200_000;
+const CLAUDE_1M_WINDOW = 1_000_000;
 const CODEX_DEFAULT_WINDOW = 258_400;
+function resolveClaudeContextWindow(model) {
+    if (!model)
+        return CLAUDE_DEFAULT_WINDOW;
+    return /\[1m\]|\b1m\b/i.test(model) ? CLAUDE_1M_WINDOW : CLAUDE_DEFAULT_WINDOW;
+}
 const AGY_MODEL_CACHE_THROTTLE_MS = 10_000;
 const AGY_MODEL_DB_TIMEOUT_MS = 25;
 const EXTERNAL_DIR_SCAN_TTL_MS = 12_000;
@@ -150,7 +156,7 @@ function readClaudeJsonlMetadata(cwd, sessionId, home) {
         return { usage: cached.usage, model: cached.model };
     }
     const lines = readJsonlTailLines(targetFile);
-    let usageInfo = null;
+    let rawTokens = null;
     let modelId = null;
     for (let i = lines.length - 1; i >= 0; i--) {
         const line = lines[i].trim();
@@ -158,7 +164,16 @@ function readClaudeJsonlMetadata(cwd, sessionId, home) {
             continue;
         try {
             const obj = JSON.parse(line);
-            if (!usageInfo) {
+            if (!modelId) {
+                const model = obj?.message?.model ?? obj?.model;
+                if (typeof model === "string") {
+                    const trimmed = model.trim();
+                    if (trimmed && trimmed.toLowerCase() !== "<synthetic>") {
+                        modelId = trimmed;
+                    }
+                }
+            }
+            if (rawTokens === null) {
                 const usage = obj?.message?.usage ?? obj?.usage;
                 if (usage && typeof usage === "object") {
                     const inTok = Number(usage.input_tokens ?? 0) || 0;
@@ -167,23 +182,22 @@ function readClaudeJsonlMetadata(cwd, sessionId, home) {
                     const outTok = Number(usage.output_tokens ?? 0) || 0;
                     const total = Math.max(0, Math.floor(inTok + cacheCreate + cacheRead + outTok));
                     if (total > 0) {
-                        const pct = Math.min(100, Math.max(0, Math.round((total / CLAUDE_DEFAULT_WINDOW) * 100)));
-                        usageInfo = { tokens: total, contextWindow: CLAUDE_DEFAULT_WINDOW, percent: pct };
+                        rawTokens = total;
                     }
                 }
             }
-            if (!modelId) {
-                const model = obj?.message?.model ?? obj?.model;
-                if (typeof model === "string" && model.trim()) {
-                    modelId = model.trim();
-                }
-            }
-            if (usageInfo && modelId)
+            if (rawTokens !== null && modelId)
                 break;
         }
         catch {
             /* ignore malformed line */
         }
+    }
+    let usageInfo = null;
+    if (rawTokens !== null) {
+        const contextWindow = resolveClaudeContextWindow(modelId);
+        const pct = Math.min(100, Math.max(0, Math.round((rawTokens / contextWindow) * 100)));
+        usageInfo = { tokens: rawTokens, contextWindow, percent: pct };
     }
     claudeFileMetaCache.set(targetFile, {
         mtimeMs: st.mtimeMs,
@@ -235,6 +249,17 @@ function collectRecentCodexSessionFiles(home) {
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
     return candidates.slice(0, 8).map((c) => c.full);
 }
+function canonicalizePathForCompare(p) {
+    const resolved = path.resolve(p);
+    let real = resolved;
+    try {
+        real = fs.realpathSync(resolved);
+    }
+    catch {
+        /* keep resolved lexical path */
+    }
+    return process.platform === "win32" ? real.toLowerCase() : real;
+}
 function matchesCodexCwd(filePath, cwd) {
     const firstLine = readJsonlHeadLine(filePath);
     if (!firstLine?.startsWith("{"))
@@ -242,7 +267,7 @@ function matchesCodexCwd(filePath, cwd) {
     try {
         const meta = JSON.parse(firstLine);
         if (meta?.type === "session_meta" && meta?.payload?.cwd) {
-            return path.resolve(meta.payload.cwd) === path.resolve(cwd);
+            return canonicalizePathForCompare(meta.payload.cwd) === canonicalizePathForCompare(cwd);
         }
     }
     catch {
@@ -250,17 +275,18 @@ function matchesCodexCwd(filePath, cwd) {
     }
     return true;
 }
-function readCodexFileUsage(filePath) {
+function readCodexFileMetadata(filePath) {
     const st = statFileMeta(filePath);
     if (!st) {
         codexFileMetaCache.delete(filePath);
-        return null;
+        return { usage: null, model: null };
     }
     const cached = codexFileMetaCache.get(filePath);
     if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-        return cached.usage;
+        return { usage: cached.usage, model: cached.model };
     }
     let usage = null;
+    let model = null;
     const lines = readJsonlTailLines(filePath);
     for (let i = lines.length - 1; i >= 0; i--) {
         const line = lines[i].trim();
@@ -268,24 +294,35 @@ function readCodexFileUsage(filePath) {
             continue;
         try {
             const obj = JSON.parse(line);
-            if (obj?.payload?.type === "token_count" && obj?.payload?.info?.last_token_usage) {
+            if (!usage && obj?.payload?.type === "token_count" && obj?.payload?.info?.last_token_usage) {
                 const total = Math.max(0, Math.floor(Number(obj.payload.info.last_token_usage.total_tokens ?? 0)));
                 const win = Math.max(1, Math.floor(Number(obj.payload.info.model_context_window ?? CODEX_DEFAULT_WINDOW)));
                 if (total > 0) {
                     const pct = Math.min(100, Math.max(0, Math.round((total / win) * 100)));
                     usage = { tokens: total, contextWindow: win, percent: pct };
-                    break;
                 }
             }
+            if (!model) {
+                const candidate = obj?.type === "turn_context" && typeof obj?.payload?.model === "string"
+                    ? obj.payload.model
+                    : typeof obj?.payload?.info?.model === "string"
+                        ? obj.payload.info.model
+                        : null;
+                if (candidate && candidate.trim()) {
+                    model = candidate.trim();
+                }
+            }
+            if (usage && model)
+                break;
         }
         catch {
             /* ignore */
         }
     }
-    codexFileMetaCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, usage });
-    return usage;
+    codexFileMetaCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, usage, model });
+    return { usage, model };
 }
-function readCodexContextUsage(cwd, sessionId, home) {
+function readCodexJsonlMetadata(cwd, sessionId, home) {
     try {
         const cacheKey = `${home}\0${cwd ? path.resolve(cwd) : ""}\0${sessionId ?? ""}`;
         const now = Date.now();
@@ -293,11 +330,11 @@ function readCodexContextUsage(cwd, sessionId, home) {
         if (cachedDir && now - cachedDir.checkedAt < EXTERNAL_DIR_SCAN_TTL_MS) {
             if (cachedDir.filePath !== null) {
                 if (statFileMeta(cachedDir.filePath)) {
-                    return readCodexFileUsage(cachedDir.filePath);
+                    return readCodexFileMetadata(cachedDir.filePath);
                 }
             }
             else {
-                return null;
+                return { usage: null, model: null };
             }
         }
         let firstMatchedFile = null;
@@ -308,10 +345,10 @@ function readCodexContextUsage(cwd, sessionId, home) {
                 continue;
             if (!firstMatchedFile)
                 firstMatchedFile = full;
-            const usage = readCodexFileUsage(full);
-            if (usage) {
+            const meta = readCodexFileMetadata(full);
+            if (meta.usage || meta.model) {
                 codexDirCache.set(cacheKey, { filePath: full, checkedAt: now });
-                return usage;
+                return meta;
             }
         }
         codexDirCache.set(cacheKey, { filePath: firstMatchedFile, checkedAt: now });
@@ -319,7 +356,10 @@ function readCodexContextUsage(cwd, sessionId, home) {
     catch {
         /* ignore */
     }
-    return null;
+    return { usage: null, model: null };
+}
+function readCodexContextUsage(cwd, sessionId, home) {
+    return readCodexJsonlMetadata(cwd, sessionId, home).usage;
 }
 export function parseTerminalContextUsage(terminalText, defaultWindow = CLAUDE_DEFAULT_WINDOW) {
     if (!terminalText)
@@ -584,8 +624,9 @@ export function readExternalAgentMetadata(agent, cwd, sessionId, terminalText = 
         return { usage, model: { provider: "anthropic", id: modelId }, uncertain: false };
     }
     if (agent === "codex") {
-        const usage = readCodexContextUsage(cwd, sessionId, home) ?? parseTerminalContextUsage(terminalText, CODEX_DEFAULT_WINDOW);
-        const modelId = readCodexConfigModel(home) ?? "codex";
+        const { usage: fileUsage, model: fileModel } = readCodexJsonlMetadata(cwd, sessionId, home);
+        const usage = fileUsage ?? parseTerminalContextUsage(terminalText, CODEX_DEFAULT_WINDOW);
+        const modelId = fileModel ?? readCodexConfigModel(home) ?? "codex";
         return { usage, model: { provider: "openai", id: modelId }, uncertain: false };
     }
     if (agent === "agy") {
@@ -617,7 +658,8 @@ export function readExternalAgentModelWithState(agent, cwd, sessionId, home = os
         return { model: { provider: "anthropic", id: fileModel ?? readClaudeFallbackModel(home) ?? "claude" }, uncertain: false };
     }
     if (agent === "codex") {
-        return { model: { provider: "openai", id: readCodexConfigModel(home) ?? "codex" }, uncertain: false };
+        const { model: fileModel } = readCodexJsonlMetadata(cwd, sessionId, home);
+        return { model: { provider: "openai", id: fileModel ?? readCodexConfigModel(home) ?? "codex" }, uncertain: false };
     }
     return { model: { provider: agent, id: "default" }, uncertain: false };
 }
