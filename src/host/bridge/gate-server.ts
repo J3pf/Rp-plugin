@@ -20,6 +20,7 @@ export interface GateSocketRequest {
   danger?: unknown;
   workspacePaths?: unknown;
   transcriptPath?: unknown;
+  agent?: "agy" | "claude";
   nonce: string;
 }
 
@@ -218,7 +219,15 @@ export class AgyGateServer {
     const conversationId = typeof req?.conversationId === "string" ? req.conversationId : "";
     const command = typeof req?.command === "string" ? req.command : "";
     const rawPaneId = typeof req?.paneId === "string" ? req.paneId : "";
-    if (!verifyGateSignature(this.opts.token, ["req", conversationId, rawPaneId, command, nonce], req?.sig)) {
+    const hasAgent = req?.agent !== undefined;
+    if (hasAgent && req.agent !== "agy" && req.agent !== "claude") {
+      return { decision: "ask", reason: "RP: solicitud de gate no autenticada; confirmar en terminal" };
+    }
+    const agent: "agy" | "claude" | undefined = hasAgent ? req.agent : undefined;
+    const sigParts = agent
+      ? ["req", conversationId, rawPaneId, command, nonce, agent]
+      : ["req", conversationId, rawPaneId, command, nonce];
+    if (!verifyGateSignature(this.opts.token, sigParts, req?.sig)) {
       return { decision: "ask", reason: "RP: solicitud de gate no autenticada; confirmar en terminal" };
     }
     let paneId = "";
@@ -242,6 +251,7 @@ export class AgyGateServer {
           danger: req.danger,
           workspacePaths: req.workspacePaths,
           transcriptPath: req.transcriptPath,
+          ...(agent ? { agent } : {}),
           nonce,
         },
         signal,

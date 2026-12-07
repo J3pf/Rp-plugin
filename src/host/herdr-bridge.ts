@@ -1215,6 +1215,7 @@ export class BridgedAgentSession {
       return { decision: "ask", reason: "RP: sin conexión al relay; confirmar en terminal" };
     }
 
+    const gateToolSource = this.info.agent === "claude" ? "claude-gate" : "agy-gate";
     const displayCmd = this.d.cfg.redactContent ? "[redacted]" : req.command;
     const summary = displayCmd.length > 120 ? displayCmd.slice(0, 119) + "…" : displayCmd;
     const title = `⚠ ${req.toolName}: ${summary}`;
@@ -1225,7 +1226,7 @@ export class BridgedAgentSession {
           danger: req.danger,
           tool: { name: req.toolName, args: this.d.cfg.redactContent ? { redacted: true } : { command: req.command } },
           message: displayCmd,
-          source: { extension: "rp", tool: "agy-gate" },
+          source: { extension: "rp", tool: gateToolSource },
         },
         () =>
           this.broker.race<string | undefined>(
@@ -1246,7 +1247,7 @@ export class BridgedAgentSession {
       }
       if (choice === DENY_REASON) {
         const reason = await promptContext.run(
-          { category: "question", danger: "low", source: { extension: "rp", tool: "agy-gate" } },
+          { category: "question", danger: "low", source: { extension: "rp", tool: gateToolSource } },
           () =>
             this.broker.race<string | undefined>(
               {
@@ -1999,7 +2000,7 @@ export class HerdrAgentBridge {
           : process.cwd();
       session = new BridgedAgentSession(
         {
-          agent: "agy",
+          agent: req.agent === "claude" ? "claude" : "agy",
           sessionId: conversationId,
           status: "working",
           cwd,

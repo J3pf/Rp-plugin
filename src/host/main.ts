@@ -1,6 +1,7 @@
-// rp-host CLI: run | serve | install | uninstall | status | doctor | roots | init | agy-hook
+// rp-host CLI: run | serve | install | uninstall | status | doctor | roots | init | agy-hook | claude-hook
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig, resolveInboxDir } from "../extension/config.ts";
@@ -25,6 +26,7 @@ Usage: rp-host <command>
   roots       List / add <path> / remove <path> project folders the phone may browse
   init        Write a default ~/.config/rp/host.json if missing
   agy-hook    Antigravity CLI PreToolUse hook entrypoint
+  claude-hook Claude Code PreToolUse hook entrypoint
 
 Requires the PC to be paired first (/rp pair inside Pi). Config: host.json next to RP's config.json.`;
 
@@ -220,6 +222,16 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
       process.stdout.write(JSON.stringify(decision) + "\n");
       return;
     }
+    case "claude-hook": {
+      const [{ runClaudeHook }, stdinText] = await Promise.all([
+        import("./bridge/claude-hooks.ts"),
+        readStdinText(),
+      ]);
+      const { cfg } = loadConfig();
+      const output = await runClaudeHook(cfg, stdinText);
+      process.stdout.write(JSON.stringify(output) + "\n");
+      return;
+    }
     case "init": {
       const { loadHostConfig, writeDefaultHostConfig } = await import("./config.ts");
       const { path: p, exists } = loadHostConfig();
@@ -250,13 +262,21 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
       throw new Error("usage: rp-host roots [list | add <path> | remove <path>]");
     }
     case "install": {
-      const [{ installService, resolveStableNodePath }, { installAgyHooks }] = await Promise.all([
+      const [{ installService, resolveStableNodePath }, { installAgyHooks }, { installClaudeHooks }] = await Promise.all([
         import("./service.ts"),
         import("./bridge/agy-hooks.ts"),
+        import("./bridge/claude-hooks.ts"),
       ]);
       const stableNode = resolveStableNodePath(process.env, process.platform);
       try {
         installAgyHooks(stableNode, scriptPath);
+      } catch {
+        /* best effort */
+      }
+      try {
+        if (fs.existsSync(path.join(os.homedir(), ".claude"))) {
+          installClaudeHooks(stableNode, scriptPath);
+        }
       } catch {
         /* best effort */
       }

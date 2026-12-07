@@ -1087,6 +1087,7 @@ export class BridgedAgentSession {
         if (!this.conn.connected && !(await this.conn.whenConnected(this.d.cfg.gate.approverWaitMs))) {
             return { decision: "ask", reason: "RP: sin conexión al relay; confirmar en terminal" };
         }
+        const gateToolSource = this.info.agent === "claude" ? "claude-gate" : "agy-gate";
         const displayCmd = this.d.cfg.redactContent ? "[redacted]" : req.command;
         const summary = displayCmd.length > 120 ? displayCmd.slice(0, 119) + "…" : displayCmd;
         const title = `⚠ ${req.toolName}: ${summary}`;
@@ -1096,7 +1097,7 @@ export class BridgedAgentSession {
                 danger: req.danger,
                 tool: { name: req.toolName, args: this.d.cfg.redactContent ? { redacted: true } : { command: req.command } },
                 message: displayCmd,
-                source: { extension: "rp", tool: "agy-gate" },
+                source: { extension: "rp", tool: gateToolSource },
             }, () => this.broker.race({
                 kind: "select",
                 title,
@@ -1110,7 +1111,7 @@ export class BridgedAgentSession {
                 return { decision: "allow" };
             }
             if (choice === DENY_REASON) {
-                const reason = await promptContext.run({ category: "question", danger: "low", source: { extension: "rp", tool: "agy-gate" } }, () => this.broker.race({
+                const reason = await promptContext.run({ category: "question", danger: "low", source: { extension: "rp", tool: gateToolSource } }, () => this.broker.race({
                     kind: "input",
                     title: "Motivo de la denegación",
                     placeholder: "Explica por qué se deniega",
@@ -1827,7 +1828,7 @@ export class HerdrAgentBridge {
                 ? req.workspacePaths[0]
                 : process.cwd();
             session = new BridgedAgentSession({
-                agent: "agy",
+                agent: req.agent === "claude" ? "claude" : "agy",
                 sessionId: conversationId,
                 status: "working",
                 cwd,

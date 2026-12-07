@@ -69,6 +69,90 @@ export function probeUnixSocketAlive(sockPath, timeoutMs = 150) {
         probe.on("error", () => done(false));
     });
 }
+export function formatHookCommand(nodePath, scriptPath, subcommand, platform = process.platform) {
+    return platform === "win32"
+        ? `"${nodePath.replace(/"/g, '""')}" "${scriptPath.replace(/"/g, '""')}" ${subcommand} PreToolUse`
+        : `'${nodePath.replace(/'/g, "'\\''")}' '${scriptPath.replace(/'/g, "'\\''")}' ${subcommand} PreToolUse`;
+}
+export function requestGateSocketDecision(token, payload, sockPath = gateSocketPath()) {
+    const nonce = randomBytes(16).toString("hex");
+    const sigParts = payload.agent
+        ? ["req", payload.conversationId, payload.paneId, payload.command, nonce, payload.agent]
+        : ["req", payload.conversationId, payload.paneId, payload.command, nonce];
+    const sig = signGatePayload(token, sigParts);
+    return new Promise((resolve) => {
+        const client = net.createConnection(sockPath);
+        client.setEncoding("utf8");
+        let settled = false;
+        const finish = (res) => {
+            if (settled)
+                return;
+            settled = true;
+            try {
+                client.destroy();
+            }
+            catch {
+                /* ignore */
+            }
+            resolve(res);
+        };
+        const timer = setTimeout(() => finish({ decision: "ask", reason: "RP: tiempo de espera agotado; confirmar en terminal" }), AGY_HOOK_CLIENT_TIMEOUT_MS);
+        timer.unref?.();
+        client.on("error", () => {
+            clearTimeout(timer);
+            finish({ decision: "ask", reason: "RP: comando peligroso detectado (rp-host inactivo)" });
+        });
+        client.on("connect", () => {
+            const req = {
+                conversationId: payload.conversationId,
+                workspacePaths: payload.workspacePaths,
+                transcriptPath: payload.transcriptPath,
+                paneId: payload.paneId,
+                command: payload.command,
+                danger: payload.danger,
+                allowKey: payload.allowKey,
+                ...(payload.agent ? { agent: payload.agent } : {}),
+                nonce,
+                ...(sig ? { sig } : {}),
+            };
+            client.write(JSON.stringify(req) + "\n");
+        });
+        let buf = "";
+        client.on("data", (chunk) => {
+            if (buf.length + chunk.length > GATE_MAX_LINE_BYTES) {
+                clearTimeout(timer);
+                finish({ decision: "ask", reason: "RP: respuesta de gate demasiado grande" });
+                return;
+            }
+            buf += chunk;
+            const nl = buf.indexOf("\n");
+            if (nl < 0)
+                return;
+            clearTimeout(timer);
+            try {
+                const parsed = JSON.parse(buf.slice(0, nl).trim());
+                const decision = parsed?.decision;
+                const reason = typeof parsed?.reason === "string" ? parsed.reason : undefined;
+                if (decision === "allow" || decision === "deny" || decision === "ask") {
+                    if (!verifyGateSignature(token, ["res", decision, reason ?? "", nonce], parsed?.sig)) {
+                        finish({ decision: "ask", reason: "RP: respuesta de gate no autenticada" });
+                        return;
+                    }
+                    finish(reason !== undefined ? { decision, reason } : { decision });
+                    return;
+                }
+            }
+            catch {
+                /* fallthrough */
+            }
+            finish({ decision: "ask", reason: "RP: comando peligroso detectado" });
+        });
+        client.on("close", () => {
+            clearTimeout(timer);
+            finish({ decision: "ask", reason: "RP: comando peligroso detectado" });
+        });
+    });
+}
 /**
  * Executed by Antigravity CLI on `PreToolUse` (`rp-host agy-hook PreToolUse`).
  * MUST write exactly one JSON object to stdout and exit 0.
@@ -100,80 +184,16 @@ export async function runAgyHook(cfg, stdinText, sockPath = gateSocketPath()) {
     const conversationId = typeof payload?.conversationId === "string" ? payload.conversationId : "";
     if (!conversationId)
         return { decision: "ask", reason: "RP: comando peligroso detectado" };
-    const nonce = randomBytes(16).toString("hex");
     const paneId = process.env.HERDR_PANE_ID || process.env.REX_BLOCK || "";
-    const sig = signGatePayload(cfg.machineToken, ["req", conversationId, paneId, command, nonce]);
-    return new Promise((resolve) => {
-        const client = net.createConnection(sockPath);
-        client.setEncoding("utf8");
-        let settled = false;
-        const finish = (res) => {
-            if (settled)
-                return;
-            settled = true;
-            try {
-                client.destroy();
-            }
-            catch {
-                /* ignore */
-            }
-            resolve(res);
-        };
-        const timer = setTimeout(() => finish({ decision: "ask", reason: "RP: tiempo de espera agotado; confirmar en terminal" }), AGY_HOOK_CLIENT_TIMEOUT_MS);
-        timer.unref?.();
-        client.on("error", () => {
-            clearTimeout(timer);
-            finish({ decision: "ask", reason: "RP: comando peligroso detectado (rp-host inactivo)" });
-        });
-        client.on("connect", () => {
-            const req = {
-                conversationId,
-                workspacePaths: payload?.workspacePaths,
-                transcriptPath: payload?.transcriptPath,
-                paneId,
-                command,
-                danger: dec.danger,
-                allowKey: dec.key,
-                nonce,
-                ...(sig ? { sig } : {}),
-            };
-            client.write(JSON.stringify(req) + "\n");
-        });
-        let buf = "";
-        client.on("data", (chunk) => {
-            if (buf.length + chunk.length > GATE_MAX_LINE_BYTES) {
-                clearTimeout(timer);
-                finish({ decision: "ask", reason: "RP: respuesta de gate demasiado grande" });
-                return;
-            }
-            buf += chunk;
-            const nl = buf.indexOf("\n");
-            if (nl < 0)
-                return;
-            clearTimeout(timer);
-            try {
-                const parsed = JSON.parse(buf.slice(0, nl).trim());
-                const decision = parsed?.decision;
-                const reason = typeof parsed?.reason === "string" ? parsed.reason : undefined;
-                if (decision === "allow" || decision === "deny" || decision === "ask") {
-                    if (!verifyGateSignature(cfg.machineToken, ["res", decision, reason ?? "", nonce], parsed?.sig)) {
-                        finish({ decision: "ask", reason: "RP: respuesta de gate no autenticada" });
-                        return;
-                    }
-                    finish(reason !== undefined ? { decision, reason } : { decision });
-                    return;
-                }
-            }
-            catch {
-                /* fallthrough */
-            }
-            finish({ decision: "ask", reason: "RP: comando peligroso detectado" });
-        });
-        client.on("close", () => {
-            clearTimeout(timer);
-            finish({ decision: "ask", reason: "RP: comando peligroso detectado" });
-        });
-    });
+    return requestGateSocketDecision(cfg.machineToken, {
+        conversationId,
+        paneId,
+        command,
+        danger: dec.danger,
+        allowKey: dec.key,
+        workspacePaths: payload?.workspacePaths,
+        transcriptPath: payload?.transcriptPath,
+    }, sockPath);
 }
 /** Install or update the rp-gate PreToolUse hook inside ~/.gemini/config/hooks.json without touching other hooks. */
 export function installAgyHooks(nodePath, scriptPath, home = os.homedir(), platform = process.platform) {
@@ -187,9 +207,7 @@ export function installAgyHooks(nodePath, scriptPath, home = os.homedir(), platf
     catch {
         current = {};
     }
-    const hookCommand = platform === "win32"
-        ? `"${nodePath.replace(/"/g, '""')}" "${scriptPath.replace(/"/g, '""')}" agy-hook PreToolUse`
-        : `'${nodePath.replace(/'/g, "'\\''")}' '${scriptPath.replace(/'/g, "'\\''")}' agy-hook PreToolUse`;
+    const hookCommand = formatHookCommand(nodePath, scriptPath, "agy-hook", platform);
     current["rp-gate"] = {
         enabled: true,
         PreToolUse: [
