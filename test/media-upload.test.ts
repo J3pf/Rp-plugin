@@ -15,6 +15,7 @@ import {
   AgentMediaUploader,
   COMPRESS_THRESHOLD_BYTES,
   extractLocalImagePathsFromMarkdown,
+  isInsideRoot,
   MAX_UPLOAD_IMAGE_BYTES,
   sniffRasterImage,
 } from "../src/shared/media-upload.ts";
@@ -69,6 +70,14 @@ describe("media-upload", () => {
     expect(sniffRasterImage(Buffer.from("<html><body>nope</body></html>"))).toBeNull();
     expect(sniffRasterImage(Buffer.from("plain text"))).toBeNull();
     expect(sniffRasterImage(Buffer.alloc(0))).toBeNull();
+  });
+
+  it("treats Windows drive-letter and path casing consistently in isInsideRoot", () => {
+    expect(isInsideRoot("c:\\Users\\Dev\\Project", "C:\\users\\dev\\project\\out\\img.png", "win32")).toBe(true);
+    expect(isInsideRoot("C:\\Users\\Dev\\Project", "D:\\Users\\Dev\\Project\\img.png", "win32")).toBe(false);
+    expect(isInsideRoot("C:\\Users\\Dev\\Project", "C:\\Users\\Dev\\Project\\..\\secret.png", "win32")).toBe(false);
+    expect(isInsideRoot("/home/dev/project", "/home/dev/project/img.png", "linux")).toBe(true);
+    expect(isInsideRoot("/home/dev/project", "/home/dev/Project/img.png", "linux")).toBe(false);
   });
 
   it("enforces path & symlink confinement, secret denylist, and redactContent guard", async () => {

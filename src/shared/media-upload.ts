@@ -191,9 +191,16 @@ export function extractLocalImagePathsFromMarkdown(markdown: string, cwd?: strin
   return out;
 }
 
-function isInsideRoot(rootReal: string, targetReal: string): boolean {
-  const rel = path.relative(rootReal, targetReal);
-  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+export function isInsideRoot(
+  rootReal: string,
+  targetReal: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const p = platform === "win32" ? path.win32 : path.posix;
+  const r = platform === "win32" ? rootReal.toLowerCase() : rootReal;
+  const t = platform === "win32" ? targetReal.toLowerCase() : targetReal;
+  const rel = p.relative(r, t);
+  return rel !== "" && !rel.startsWith("..") && !p.isAbsolute(rel);
 }
 
 function readConfinedImageFile(
@@ -287,7 +294,11 @@ export async function defaultCompressImage(buf: Buffer, mime: RasterImageMime): 
   const inFile = path.join(tmpDir, `in.${ext}`);
   const outFile = path.join(tmpDir, "out.webp");
   try {
-    await fs.promises.chmod(tmpDir, 0o700);
+    try {
+      await fs.promises.chmod(tmpDir, 0o700);
+    } catch {
+      /* ignore on platforms/filesystems without POSIX chmod */
+    }
     await fs.promises.writeFile(inFile, buf, { mode: 0o600 });
 
     const attempts: Array<{ cmd: string; args: string[] }> = [
