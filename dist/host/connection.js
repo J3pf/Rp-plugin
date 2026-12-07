@@ -8,6 +8,7 @@ import { HostError, listDirs, validateSessionId } from "./validate.js";
 import { exportHostFile } from "./file-export.js";
 import { listHostFiles, readHostFile } from "./files.js";
 import { queryHostMemory } from "./memory.js";
+import { createWorkspaceDiscoverer } from "./workspaces.js";
 import { cleanupHostWorktree, gitDiff, gitDiscard } from "./git.js";
 import { sendHostTerminalInput, snapshotHostTerminal } from "./terminal.js";
 import { handleTunnelHttpRequest } from "./tunnel.js";
@@ -46,6 +47,7 @@ export class HostConnection {
     /** The relay pings every 25 s; client pings only after 40 s of silence, watchdog terminates at 70 s. */
     keepalive = new WsKeepalive(70_000);
     quotaTimer = null;
+    discoverWorkspaces = createWorkspaceDiscoverer();
     quotaPolling = false;
     lastQuotaSignature = null;
     lastQuotaSentAt = 0;
@@ -323,8 +325,13 @@ export class HostConnection {
             if (d.machineId && d.machineId !== this.o.machineId)
                 throw new HostError("bad_request", "machineId mismatch");
             switch (env.t) {
-                case "host.list_dirs":
-                    return reply("host.dirs", listDirs(this.o.cfg, String(d.path ?? "")));
+                case "host.list_dirs": {
+                    const listing = listDirs(this.o.cfg, String(d.path ?? ""));
+                    const workspaces = await this.discoverWorkspaces(this.o.cfg, {
+                        redactContent: !!this.o.redactContent,
+                    });
+                    return reply("host.dirs", workspaces.length > 0 ? { ...listing, workspaces } : listing);
+                }
                 case "host.git_diff": {
                     const res = await gitDiff(this.o.cfg, String(d.cwd ?? ""), typeof d.path === "string" ? d.path : undefined, { redactContent: !!this.o.redactContent });
                     return reply("host.git_diff.result", res);

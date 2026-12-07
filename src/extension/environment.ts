@@ -90,10 +90,10 @@ export function isEphemeralRpcPrewarm(
   return (opts.isNullFd ?? defaultIsNullStdinFd)();
 }
 
-/** Parse the footer status gentle-pi publishes: "Permissions: AUTO|NORMAL|YOLO" (COMPATIBILIDAD P5). */
+/** Parse the footer status gentle-pi publishes: "Permissions: AUTO|NORMAL|YOLO|SUPER-YOLO" (COMPATIBILIDAD P5). */
 export function parseGentleMode(text: string | undefined): GentleMode {
   if (!text) return "unknown";
-  const m = /permissions:\s*(auto|normal|yolo)/i.exec(text);
+  const m = /permissions:\s*(super-yolo|auto|normal|yolo)/i.exec(text);
   return m ? (m[1]!.toLowerCase() as GentleMode) : "unknown";
 }
 

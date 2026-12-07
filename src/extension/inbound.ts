@@ -1,8 +1,9 @@
 // Relay → plugin message routing (PLAN §9).
-import type { Envelope, UserMessageBody, WelcomeBody, Answer } from "../shared/protocol.ts";
+import type { AgentControlRequestBody, Envelope, UserMessageBody, WelcomeBody, Answer } from "../shared/protocol.ts";
 
 export interface InboundHandlers {
   userMessage(body: UserMessageBody): void;
+  agentControl?(body: AgentControlRequestBody): void;
   abort(): void;
   promptAnswer(promptId: string, answer: Answer, deviceId?: string): void;
   promptCancel(promptId: string): void;
@@ -16,6 +17,10 @@ export function routeInbound(env: Envelope, h: InboundHandlers): boolean {
     case "user.message":
       if (typeof d.clientMsgId !== "string" || typeof d.text !== "string") return false;
       h.userMessage(d as UserMessageBody);
+      return true;
+    case "agent.control":
+      if (typeof d.reqId !== "string" || typeof d.action !== "string") return false;
+      h.agentControl?.(d as AgentControlRequestBody);
       return true;
     case "agent.abort":
       h.abort();

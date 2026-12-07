@@ -1,7 +1,7 @@
 // Per-session state: created in session_start, destroyed in session_shutdown (PLAN §5).
 import os from "node:os";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { CLOSE, newId, type AgentEventPayload, type AgentHelloBody, type AgentStatus, type Envelope, type GentleMode, type TodoTask, type WelcomeBody } from "../shared/protocol.ts";
+import { CLOSE, newId, type AgentControlRequestBody, type AgentEventPayload, type AgentHelloBody, type AgentStatus, type Envelope, type GentleMode, type TodoTask, type WelcomeBody } from "../shared/protocol.ts";
 import { parseTodoTasks, redactTodoTasks, replayTodoBranch } from "./todos.ts";
 import { LruSet, errMsg, preview, safeUser, sha256 } from "../shared/util.ts";
 import { AgentMediaUploader, MAX_RAW_IMAGE_BYTES, type ImageRef } from "../shared/media-upload.ts";
@@ -33,6 +33,7 @@ import { routeInbound, pendingAnswers } from "./inbound.ts";
 import { pluginVersion } from "./version.ts";
 import { SubagentTracker } from "./subagents.ts";
 import { CommTracker } from "./comm.ts";
+import { handleGentleControl } from "./gentle-control.ts";
 
 interface Waiter<T> {
   resolve: (v: T) => void;
@@ -526,6 +527,7 @@ export class Runtime {
   private onRelayMessage(env: Envelope): void {
     routeInbound(env, {
       userMessage: (b) => void this.deliverer.handle(b),
+      agentControl: (b) => void this.handleControl(b),
       abort: () => {
         try {
           this.lastCtx.abort();
@@ -538,6 +540,24 @@ export class Runtime {
       resync: () => this.sendSnapshot(false),
       error: (code, message) => this.log(`relay error ${code}: ${message}`),
     });
+  }
+
+  private async handleControl(req: AgentControlRequestBody): Promise<void> {
+    if (this.disposed) return;
+    const res = await handleGentleControl(this.pi, this.lastCtx, req, {
+      redactContent: this.cfg.redactContent,
+    });
+    if (this.disposed) return;
+    if (req.action === "set_permission_mode" && res.ok && res.permissions?.mode) {
+      this.statuses.gentleMode = res.permissions.mode;
+      this.statuses.sawGentleStatus = true;
+      if (this.conn?.connected) {
+        this.conn.sendDirect("agent.hello", this.makeHello());
+      }
+    }
+    if (this.conn?.connected) {
+      this.conn.sendDirect("agent.control.result", res);
+    }
   }
 
   private onWelcome(w: WelcomeBody): void {
@@ -737,6 +757,7 @@ export class Runtime {
     if (this.info.mode === "tui" && this.cfg.delivery.interactive) f.push("deliver_terminal");
     if (this.env.herdr) f.push("deliver_herdr");
     if (this.isGentleDesktop()) f.push("host:gentle-desktop");
+    if (this.gentleInfo()) f.push("gentle_control");
     return f;
   }
 

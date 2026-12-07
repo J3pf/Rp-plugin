@@ -76,7 +76,85 @@ export interface CommEvent {
   at: number;
 }
 export type AgentEventPayload = CommEvent | SubagentUpdateEvent | TodoUpdateEvent | Record<string, unknown>;
-export type GentleMode = "normal" | "auto" | "yolo" | "unknown";
+export type GentleMode = "normal" | "auto" | "yolo" | "super-yolo" | "unknown";
+export type GentlePermissionMode = "normal" | "auto" | "yolo" | "super-yolo";
+export type GentleReviewScope = "clone" | "global";
+export type GentleReviewWireScope = "enabled" | "disabled" | "unset" | "unknown";
+export type AgentControlAction = "get_state" | "set_permission_mode" | "set_review_mode" | "cancel_subagent";
+
+export interface AgentControlRequestBody {
+  reqId: string;
+  deviceId: string;
+  action: AgentControlAction;
+  mode?: GentlePermissionMode;
+  enabled?: boolean;
+  scope?: GentleReviewScope;
+  taskId?: string;
+}
+
+export interface GentlePermissionsState {
+  available: boolean;
+  mode?: GentlePermissionMode;
+  defaultMode?: GentlePermissionMode;
+  yolo?: boolean;
+}
+
+export interface GentleReviewState {
+  available: boolean;
+  effective: "enabled" | "disabled" | "unknown";
+  source: "default" | "global" | "clone" | "unknown";
+  scopes: {
+    global: GentleReviewWireScope;
+    clone: GentleReviewWireScope;
+  };
+}
+
+export interface GentleSubagentUsage {
+  total: number;
+  cost: number;
+  input?: number;
+  output?: number;
+  cache?: number;
+  reasoning?: number;
+}
+
+export interface GentleSubagentItem {
+  id: string;
+  agent: string;
+  status: string;
+  model: string;
+  modelSource?: string;
+  fallbackFrom?: string;
+  thinking?: string;
+  lastStep: string;
+  usage: GentleSubagentUsage;
+  turns?: number;
+  toolCalls?: number;
+  activeTool?: string;
+}
+
+export interface GentleSubagentsState {
+  available: boolean;
+  items: GentleSubagentItem[];
+}
+
+export interface GentleSubagentCancelResult {
+  taskId: string;
+  requested: boolean;
+  changed: boolean;
+}
+
+export interface AgentControlResultBody {
+  reqId: string;
+  agentId?: string;
+  ok: boolean;
+  action: AgentControlAction;
+  permissions?: GentlePermissionsState;
+  review?: GentleReviewState;
+  subagents?: GentleSubagentsState;
+  cancelled?: GentleSubagentCancelResult;
+  error?: string;
+}
 export type PromptKind = "confirm" | "select" | "input" | "questionnaire";
 export type PromptCategory = "permission" | "question" | "dialog";
 export type Danger = "low" | "medium" | "high";

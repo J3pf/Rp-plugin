@@ -6,6 +6,11 @@ export function routeInbound(env, h) {
                 return false;
             h.userMessage(d);
             return true;
+        case "agent.control":
+            if (typeof d.reqId !== "string" || typeof d.action !== "string")
+                return false;
+            h.agentControl?.(d);
+            return true;
         case "agent.abort":
             h.abort();
             return true;

@@ -58,11 +58,11 @@ export function isEphemeralRpcPrewarm(ctx, opts = {}) {
         return false;
     return (opts.isNullFd ?? defaultIsNullStdinFd)();
 }
-/** Parse the footer status gentle-pi publishes: "Permissions: AUTO|NORMAL|YOLO" (COMPATIBILIDAD P5). */
+/** Parse the footer status gentle-pi publishes: "Permissions: AUTO|NORMAL|YOLO|SUPER-YOLO" (COMPATIBILIDAD P5). */
 export function parseGentleMode(text) {
     if (!text)
         return "unknown";
-    const m = /permissions:\s*(auto|normal|yolo)/i.exec(text);
+    const m = /permissions:\s*(super-yolo|auto|normal|yolo)/i.exec(text);
     return m ? m[1].toLowerCase() : "unknown";
 }
 export const GENTLE_ASK_TOOLS = ["ask_user_choice", "ask_user_question"];

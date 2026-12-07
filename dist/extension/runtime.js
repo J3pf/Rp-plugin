@@ -30,6 +30,7 @@ import { routeInbound, pendingAnswers } from "./inbound.js";
 import { pluginVersion } from "./version.js";
 import { SubagentTracker } from "./subagents.js";
 import { CommTracker } from "./comm.js";
+import { handleGentleControl } from "./gentle-control.js";
 export class Runtime {
     pi;
     cfg;
@@ -491,6 +492,7 @@ export class Runtime {
     onRelayMessage(env) {
         routeInbound(env, {
             userMessage: (b) => void this.deliverer.handle(b),
+            agentControl: (b) => void this.handleControl(b),
             abort: () => {
                 try {
                     this.lastCtx.abort();
@@ -504,6 +506,25 @@ export class Runtime {
             resync: () => this.sendSnapshot(false),
             error: (code, message) => this.log(`relay error ${code}: ${message}`),
         });
+    }
+    async handleControl(req) {
+        if (this.disposed)
+            return;
+        const res = await handleGentleControl(this.pi, this.lastCtx, req, {
+            redactContent: this.cfg.redactContent,
+        });
+        if (this.disposed)
+            return;
+        if (req.action === "set_permission_mode" && res.ok && res.permissions?.mode) {
+            this.statuses.gentleMode = res.permissions.mode;
+            this.statuses.sawGentleStatus = true;
+            if (this.conn?.connected) {
+                this.conn.sendDirect("agent.hello", this.makeHello());
+            }
+        }
+        if (this.conn?.connected) {
+            this.conn.sendDirect("agent.control.result", res);
+        }
     }
     onWelcome(w) {
         try {
@@ -709,6 +730,8 @@ export class Runtime {
             f.push("deliver_herdr");
         if (this.isGentleDesktop())
             f.push("host:gentle-desktop");
+        if (this.gentleInfo())
+            f.push("gentle_control");
         return f;
     }
     makeHello() {
