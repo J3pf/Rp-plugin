@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 /** Everything detectable from the process environment alone (no Pi API needed). */
 export function detectStaticEnv(env = process.env, platform = process.platform) {
@@ -9,6 +10,7 @@ export function detectStaticEnv(env = process.env, platform = process.platform) 
     return {
         isGentleChild: env.GENTLE_PI_AGENTS_CHILD === "1",
         launcher: viaGentleShell ? "gentle-shell" : "pi",
+        gentleDesktopHost: env.GENTLE_SHELL_INTERACTIVE_HOST === "1",
         herdr: inHerdr
             ? {
                 paneId: env.HERDR_PANE_ID,
@@ -21,6 +23,40 @@ export function detectStaticEnv(env = process.env, platform = process.platform) 
         spawnId: env.RP_SPAWN_ID || null,
         platform,
     };
+}
+function defaultIsNullStdinFd() {
+    try {
+        return fs.fstatSync(0).isCharacterDevice();
+    }
+    catch {
+        return false;
+    }
+}
+/**
+ * Detects ephemeral `--mode rpc --no-session` prewarm runs (such as Gentle Shell Desktop's
+ * `LaunchSpec::prewarm`, which closes stdin via `Stdio::null()` to warm extension caches).
+ * Real RPC sessions use a piped stdin (`isFIFO`), so they are never skipped.
+ */
+export function isEphemeralRpcPrewarm(ctx, opts = {}) {
+    if (ctx.mode !== "rpc")
+        return false;
+    let sessionFile;
+    try {
+        sessionFile = ctx.sessionManager?.getSessionFile?.() ?? null;
+    }
+    catch {
+        sessionFile = null;
+    }
+    if (sessionFile)
+        return false;
+    const stdin = opts.stdin ?? process.stdin;
+    if (!stdin)
+        return true;
+    if (stdin.readableEnded || stdin.destroyed)
+        return true;
+    if (stdin.isTTY)
+        return false;
+    return (opts.isNullFd ?? defaultIsNullStdinFd)();
 }
 /** Parse the footer status gentle-pi publishes: "Permissions: AUTO|NORMAL|YOLO" (COMPATIBILIDAD P5). */
 export function parseGentleMode(text) {

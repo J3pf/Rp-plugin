@@ -119,6 +119,11 @@ export class Runtime {
             herdr: this.herdrBlocker,
             redact: () => this.cfg.redactContent,
             onChange: () => this.updateWaiting(),
+            onRemoteWin: () => {
+                if (this.isGentleDesktop()) {
+                    this.notify("Answered from phone", "info");
+                }
+            },
         });
         this.adapters = new AdapterRegistry(this.broker);
         this.subagents = new SubagentTracker({
@@ -295,8 +300,15 @@ export class Runtime {
         this.adapters.enabled = this.adaptersAllowed();
         // gentle-pi 5.0.0 flipped the ask_user_choice free-text default; the mobile prompt must mirror it.
         this.adapters.caps = { freeTextByDefault: gentleFreeTextByDefault(this.cachedGentleVer()) };
-        // always installed (setStatus is observed for agent.statuses); dialogs are patched only when mirrorDialogs is on
-        this.mirror = installMirror(ctx, this.broker, this.adapters, this.statuses, { dialogs: this.cfg.mirrorDialogs });
+        // always installed (setStatus/setWidget are observed); dialogs are patched only when mirrorDialogs is on
+        this.mirror = installMirror(ctx, this.broker, this.adapters, this.statuses, {
+            dialogs: this.cfg.mirrorDialogs,
+            onWidget: (key, lines) => {
+                if (key === "gentle-agents") {
+                    this.subagents.onGentleAgentsWidget(lines);
+                }
+            },
+        });
         this.maybeRegisterAskUser();
         this.model = ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : null;
         this.thinking = ctx.thinkingLevel ?? null;
@@ -678,6 +690,9 @@ export class Runtime {
             return null;
         return { version: this.cachedGentleVer(), mode: this.statuses.gentleMode ?? "unknown" };
     }
+    isGentleDesktop() {
+        return this.env.launcher === "gentle-shell" && this.env.gentleDesktopHost && this.info.mode === "rpc";
+    }
     features() {
         const f = ["attachments", "statuses", "comm"];
         if (this.mirror.dialogs)
@@ -692,6 +707,8 @@ export class Runtime {
             f.push("deliver_terminal");
         if (this.env.herdr)
             f.push("deliver_herdr");
+        if (this.isGentleDesktop())
+            f.push("host:gentle-desktop");
         return f;
     }
     makeHello() {
@@ -707,7 +724,7 @@ export class Runtime {
             plugin: { version: pluginVersion(), features: this.features() },
             session: { id: this.sessionId, file: sessionFile, name: this.cfg.redactContent ? null : sessionName },
             host: { hostname: os.hostname(), user: safeUser(), pid: process.pid, os: process.platform },
-            launcher: this.env.launcher,
+            launcher: this.isGentleDesktop() ? "gentle-shell-desktop" : this.env.launcher,
             herdr: herdrHello(this.env.herdr),
             gentle: gentle ? { version: gentle.version, mode: gentle.mode } : null,
             transport: this.conn?.transportName ?? "ws",
@@ -920,7 +937,7 @@ export class Runtime {
             transport: this.conn.transportName,
             queued: this.conn.queued,
             openPrompts: this.broker.openCount,
-            launcher: this.env.launcher,
+            launcher: this.isGentleDesktop() ? "gentle-shell-desktop" : this.env.launcher,
             herdr: this.env.herdr,
             gentle: this.gentleInfo(),
             features: this.features(),

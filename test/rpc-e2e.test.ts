@@ -88,4 +88,35 @@ describe("pi --mode rpc", () => {
     await waitUntil(() => lines.find((l) => l.type === "agent_settled"), 20000);
     await waitUntil(() => relay.of("agent.event").some((e) => e.d.e.type === "agent_settled"), 10000);
   }, 60000);
+
+  it("skips connecting during ephemeral --no-session prewarm with null stdin (Gentle Shell Desktop prewarm)", async () => {
+    fs.writeFileSync(path.join(tmp, "script.json"), JSON.stringify([]));
+    fs.writeFileSync(path.join(tmp, "rp.json"), JSON.stringify(baseConfig(relay.url, { delivery: { method: "api", interactive: false } })));
+    const prewarm = spawn(
+      "node",
+      [CLI, "--mode", "rpc", "--no-extensions", "-e", path.join(root, "src/extension/index.ts"), "--model", "faux/faux-1", "--api-key", "k", "--no-session", "--no-skills", "--no-themes", "--no-prompt-templates", "--no-context-files", "--no-mcp", "--tools", "bash"],
+      {
+        cwd: path.join(tmp, "cwd"),
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          PI_CODING_AGENT_DIR: path.join(tmp, "agent"),
+          GENTLE_SHELL_INTERACTIVE_HOST: "1",
+          RP_CONFIG: path.join(tmp, "rp.json"),
+          PI_OFFLINE: "1",
+        },
+      },
+    );
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => {
+        prewarm.kill("SIGKILL");
+        reject(new Error("prewarm did not exit in time"));
+      }, 15000);
+      prewarm.once("exit", () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+    expect(relay.of("agent.hello")).toHaveLength(0);
+  }, 30000);
 });

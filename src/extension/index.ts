@@ -1,7 +1,7 @@
 // Entry point of the Pi package. The factory only registers handlers/commands/flags: no sockets, no timers here.
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { loadConfig } from "./config.ts";
-import { detectStaticEnv } from "./environment.ts";
+import { detectStaticEnv, isEphemeralRpcPrewarm } from "./environment.ts";
 import { FORWARDED_EVENTS } from "./forwarder.ts";
 import { Runtime } from "./runtime.ts";
 import { registerCommands } from "./commands.ts";
@@ -32,7 +32,7 @@ export default function rp(pi: ExtensionAPI): void {
   const canRun = () => cfg.enabled && !!cfg.machineToken && !!cfg.relayUrl && !pi.getFlag("rp-off");
 
   const start = (ctx: ExtensionContext, reason = lastReason) => {
-    if (rt || shuttingDown || !canRun()) return;
+    if (rt || shuttingDown || !canRun() || isEphemeralRpcPrewarm(ctx)) return;
     rt = new Runtime(pi, ctx, cfg, env, reason);
     rt.start();
   };
@@ -60,7 +60,7 @@ export default function rp(pi: ExtensionAPI): void {
     shuttingDown = false;
     lastReason = ev.reason;
     await enqueueLifecycle(async () => {
-      if (shuttingDown) return;
+      if (shuttingDown || isEphemeralRpcPrewarm(ctx)) return;
       void ensureHostAutostart({ cfg, pi });
       let nextSid: string | undefined;
       try {

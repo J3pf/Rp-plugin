@@ -296,4 +296,132 @@ export class SubagentTracker {
         this.clearChildTimer(ev.taskId);
         this.deps.emit(this.sanitizeTask(task));
     }
+    /**
+     * Observe `gentle-agents.activity/v1` payloads pushed via `ctx.ui.setWidget("gentle-agents", [json])`
+     * when running inside an interactive RPC host (e.g., Gentle Shell Desktop).
+     */
+    onGentleAgentsWidget(lines) {
+        if (!lines || lines.length === 0)
+            return;
+        const raw = lines.join("\n").trim();
+        if (!raw || !raw.startsWith("{"))
+            return;
+        let parsed;
+        try {
+            parsed = JSON.parse(raw);
+        }
+        catch {
+            return;
+        }
+        if (!parsed || typeof parsed !== "object")
+            return;
+        const tasks = parsed.tasks;
+        if (!Array.isArray(tasks) || tasks.length === 0)
+            return;
+        const nowMs = this.now();
+        for (const item of tasks) {
+            if (!item || typeof item !== "object")
+                continue;
+            const entry = item;
+            const summary = entry.summary && typeof entry.summary === "object"
+                ? entry.summary
+                : entry;
+            const id = typeof summary.id === "string" ? summary.id.trim() : "";
+            if (!id)
+                continue;
+            const existing = this.tasks.get(id);
+            const rawStatus = typeof summary.status === "string" ? summary.status.trim().toLowerCase() : "";
+            const status = rawStatus === "done" || rawStatus === "completed"
+                ? "completed"
+                : rawStatus === "error" || rawStatus === "failed"
+                    ? "failed"
+                    : rawStatus === "cancelled" || rawStatus === "canceled" || rawStatus === "aborted"
+                        ? "cancelled"
+                        : rawStatus === "timed_out" || rawStatus === "timeout"
+                            ? "timed_out"
+                            : rawStatus === "stopped"
+                                ? "stopped"
+                                : rawStatus === "running" || rawStatus === "queued" || rawStatus === "waiting"
+                                    ? "running"
+                                    : existing?.status ?? "running";
+            const agent = typeof summary.agent === "string" && summary.agent.trim()
+                ? summary.agent.trim()
+                : existing?.agent ?? "subagent";
+            const labelSource = (typeof summary.label === "string" && summary.label.trim()) ||
+                (typeof summary.prompt === "string" && summary.prompt.trim()) ||
+                (typeof summary.lastStep === "string" && summary.lastStep.trim()) ||
+                existing?.label ||
+                id;
+            const label = truncateBytes(labelSource, 200).text;
+            const startedAt = existing?.startedAt ??
+                toEpochMs(summary.startedAt ?? summary.createdAt, nowMs);
+            const isFinished = status === "completed" ||
+                status === "failed" ||
+                status === "cancelled" ||
+                status === "timed_out" ||
+                status === "stopped";
+            const endedAt = typeof summary.endedAt === "number" && Number.isFinite(summary.endedAt)
+                ? toEpochMs(summary.endedAt, nowMs)
+                : isFinished
+                    ? existing?.endedAt ?? nowMs
+                    : existing?.endedAt;
+            const durationMs = endedAt !== undefined ? safeDurationMs(startedAt, endedAt) : existing?.durationMs;
+            const turns = typeof summary.turns === "number" && Number.isFinite(summary.turns) && summary.turns >= 0
+                ? summary.turns
+                : existing?.turns;
+            const toolCalls = typeof summary.toolCalls === "number" && Number.isFinite(summary.toolCalls) && summary.toolCalls >= 0
+                ? summary.toolCalls
+                : existing?.toolCalls;
+            const error = typeof summary.error === "string" && summary.error.trim()
+                ? truncateBytes(summary.error.trim(), 512).text
+                : existing?.error;
+            let nextTools = existing?.tools ? [...existing.tools] : [];
+            const thread = entry.thread;
+            if (thread && Array.isArray(thread.items)) {
+                const extracted = [];
+                for (const ti of thread.items) {
+                    if (!ti || typeof ti !== "object")
+                        continue;
+                    const rec = ti;
+                    if (rec.kind === "tool" && typeof rec.name === "string" && rec.name.trim()) {
+                        extracted.push(rec.name.trim());
+                        if (extracted.length >= MAX_SUBAGENT_TOOLS)
+                            break;
+                    }
+                }
+                if (extracted.length > 0) {
+                    nextTools = extracted;
+                }
+            }
+            const changed = !existing ||
+                existing.status !== status ||
+                existing.agent !== agent ||
+                existing.label !== label ||
+                existing.endedAt !== endedAt ||
+                existing.turns !== turns ||
+                existing.toolCalls !== toolCalls ||
+                existing.error !== error ||
+                !toolsEqual(existing.tools, nextTools);
+            if (!changed)
+                continue;
+            const nextTask = {
+                ...(existing ?? { type: "subagent_update", taskId: id }),
+                type: "subagent_update",
+                taskId: id,
+                agent,
+                label,
+                status,
+                startedAt,
+                ...(endedAt !== undefined ? { endedAt } : {}),
+                ...(durationMs !== undefined ? { durationMs } : {}),
+                ...(turns !== undefined ? { turns } : {}),
+                ...(toolCalls !== undefined ? { toolCalls } : {}),
+                ...(error !== undefined ? { error } : {}),
+                tools: nextTools,
+            };
+            this.clearChildTimer(id);
+            this.setTask(id, nextTask);
+            this.deps.emit(this.sanitizeTask(nextTask));
+        }
+    }
 }

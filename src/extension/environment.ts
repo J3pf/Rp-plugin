@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import type { GentleMode } from "../shared/protocol.ts";
 
@@ -18,6 +19,8 @@ export interface RexLocation {
 export interface StaticEnv {
   isGentleChild: boolean;
   launcher: Launcher;
+  /** True when launched by an interactive RPC host such as Gentle Shell Desktop (`GENTLE_SHELL_INTERACTIVE_HOST=1`). */
+  gentleDesktopHost: boolean;
   herdr: HerdrLocation | null;
   rex?: RexLocation | null;
   spawnId: string | null;
@@ -35,6 +38,7 @@ export function detectStaticEnv(env: NodeJS.ProcessEnv = process.env, platform: 
   return {
     isGentleChild: env.GENTLE_PI_AGENTS_CHILD === "1",
     launcher: viaGentleShell ? "gentle-shell" : "pi",
+    gentleDesktopHost: env.GENTLE_SHELL_INTERACTIVE_HOST === "1",
     herdr: inHerdr
       ? {
           paneId: env.HERDR_PANE_ID!,
@@ -47,6 +51,43 @@ export function detectStaticEnv(env: NodeJS.ProcessEnv = process.env, platform: 
     spawnId: env.RP_SPAWN_ID || null,
     platform,
   };
+}
+
+export interface PrewarmCheckOpts {
+  stdin?: Pick<NodeJS.ReadStream, "isTTY" | "readableEnded" | "destroyed">;
+  isNullFd?: () => boolean;
+}
+
+function defaultIsNullStdinFd(): boolean {
+  try {
+    return fs.fstatSync(0).isCharacterDevice();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Detects ephemeral `--mode rpc --no-session` prewarm runs (such as Gentle Shell Desktop's
+ * `LaunchSpec::prewarm`, which closes stdin via `Stdio::null()` to warm extension caches).
+ * Real RPC sessions use a piped stdin (`isFIFO`), so they are never skipped.
+ */
+export function isEphemeralRpcPrewarm(
+  ctx: { mode?: string; sessionManager?: { getSessionFile?: () => string | null | undefined } },
+  opts: PrewarmCheckOpts = {},
+): boolean {
+  if (ctx.mode !== "rpc") return false;
+  let sessionFile: string | null | undefined;
+  try {
+    sessionFile = ctx.sessionManager?.getSessionFile?.() ?? null;
+  } catch {
+    sessionFile = null;
+  }
+  if (sessionFile) return false;
+  const stdin = opts.stdin ?? process.stdin;
+  if (!stdin) return true;
+  if (stdin.readableEnded || stdin.destroyed) return true;
+  if (stdin.isTTY) return false;
+  return (opts.isNullFd ?? defaultIsNullStdinFd)();
 }
 
 /** Parse the footer status gentle-pi publishes: "Permissions: AUTO|NORMAL|YOLO" (COMPATIBILIDAD P5). */

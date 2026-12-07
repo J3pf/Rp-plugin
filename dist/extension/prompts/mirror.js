@@ -10,13 +10,22 @@ export function installMirror(ctx, broker, custom, statuses, opts) {
         select: ui.select,
         confirm: ui.confirm,
         input: ui.input,
+        editor: ui.editor,
         custom: ui.custom,
         setStatus: ui.setStatus,
+        setWidget: ui.setWidget,
     };
+    const hasEditor = typeof orig.editor === "function";
+    const hasSetWidget = typeof orig.setWidget === "function";
+    let editorWrapper;
     if (opts.dialogs) {
         ui.select = (title, options, o) => broker.race({ kind: "select", title, options, opts: o }, (s) => orig.select.call(ui, title, options, withSignal(o, s)));
         ui.confirm = (title, message, o) => broker.race({ kind: "confirm", title, message, opts: o }, (s) => orig.confirm.call(ui, title, message, withSignal(o, s)));
         ui.input = (title, placeholder, o) => broker.race({ kind: "input", title, placeholder, opts: o }, (s) => orig.input.call(ui, title, placeholder, withSignal(o, s)));
+        if (hasEditor) {
+            editorWrapper = (title, prefill, o) => broker.race({ kind: "input", title, prefill, opts: o }, (s) => orig.editor.call(ui, title, prefill, withSignal(o, s)));
+            ui.editor = editorWrapper;
+        }
         if (custom) {
             ui.custom = (factory, o) => custom.active()
                 ? custom.customMirror
@@ -29,6 +38,19 @@ export function installMirror(ctx, broker, custom, statuses, opts) {
         statuses.observe(k, v);
         return orig.setStatus.call(ui, k, v);
     };
+    let widgetWrapper;
+    if (hasSetWidget) {
+        widgetWrapper = (k, lines, widgetOpts) => {
+            try {
+                opts.onWidget?.(k, Array.isArray(lines) ? lines : undefined);
+            }
+            catch {
+                /* widget observation must never break Pi */
+            }
+            return orig.setWidget.call(ui, k, lines, widgetOpts);
+        };
+        ui.setWidget = widgetWrapper;
+    }
     ui.__rp = true;
     const wrapper = ui.setStatus;
     const uninstall = () => {
@@ -39,17 +61,22 @@ export function installMirror(ctx, broker, custom, statuses, opts) {
             ui.select = orig.select;
             ui.confirm = orig.confirm;
             ui.input = orig.input;
+            if (editorWrapper && ui.editor === editorWrapper)
+                ui.editor = orig.editor;
             ui.custom = orig.custom;
         }
         if (ui.setStatus === wrapper)
             ui.setStatus = orig.setStatus;
+        if (widgetWrapper && ui.setWidget === widgetWrapper)
+            ui.setWidget = orig.setWidget;
         delete ui.__rp;
     };
     // compat check (R1): the wrapper must be what callers see
     if (opts.dialogs &&
         (!mirrorTookEffect(ctx, ui.select) ||
             ctx.ui?.confirm !== ui.confirm ||
-            ctx.ui?.input !== ui.input)) {
+            ctx.ui?.input !== ui.input ||
+            (hasEditor && ctx.ui?.editor !== ui.editor))) {
         uninstall();
         warnOnce(ctx, "mirror", "RP: no se pudo interceptar los diálogos de Pi (versión incompatible); se desactiva el espejo.");
         return { uninstall: () => { }, installed: false, dialogs: false };

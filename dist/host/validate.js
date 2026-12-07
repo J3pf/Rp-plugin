@@ -91,9 +91,15 @@ export function isExternalCliLauncher(parts) {
 }
 /** The phone sends a launcher *key*, never a command. */
 export function resolveLauncher(cfg, key) {
-    const k = key ?? cfg.defaultLauncher;
-    if (!Object.prototype.hasOwnProperty.call(cfg.launchers, k))
-        throw new HostError("bad_request", `unknown launcher "${k}"`);
+    let k = key ?? cfg.defaultLauncher;
+    if (!Object.prototype.hasOwnProperty.call(cfg.launchers, k)) {
+        if (k === "gentle-shell-desktop" && Object.prototype.hasOwnProperty.call(cfg.launchers, "gentle-shell")) {
+            k = "gentle-shell";
+        }
+        else {
+            throw new HostError("bad_request", `unknown launcher "${k}"`);
+        }
+    }
     return { key: k, command: cfg.launchers[k] };
 }
 function cleanLabelValue(value) {

@@ -1,5 +1,5 @@
 import { loadConfig } from "./config.js";
-import { detectStaticEnv } from "./environment.js";
+import { detectStaticEnv, isEphemeralRpcPrewarm } from "./environment.js";
 import { FORWARDED_EVENTS } from "./forwarder.js";
 import { Runtime } from "./runtime.js";
 import { registerCommands } from "./commands.js";
@@ -24,7 +24,7 @@ export default function rp(pi) {
     };
     const canRun = () => cfg.enabled && !!cfg.machineToken && !!cfg.relayUrl && !pi.getFlag("rp-off");
     const start = (ctx, reason = lastReason) => {
-        if (rt || shuttingDown || !canRun())
+        if (rt || shuttingDown || !canRun() || isEphemeralRpcPrewarm(ctx))
             return;
         rt = new Runtime(pi, ctx, cfg, env, reason);
         rt.start();
@@ -51,7 +51,7 @@ export default function rp(pi) {
         shuttingDown = false;
         lastReason = ev.reason;
         await enqueueLifecycle(async () => {
-            if (shuttingDown)
+            if (shuttingDown || isEphemeralRpcPrewarm(ctx))
                 return;
             void ensureHostAutostart({ cfg, pi });
             let nextSid;

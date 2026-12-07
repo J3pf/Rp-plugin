@@ -25,7 +25,7 @@ export class Broker {
         return false;
     }
     build(req) {
-        const message = req.kind === "confirm" ? req.message : undefined;
+        const message = req.kind === "confirm" ? req.message : req.kind === "input" ? req.prefill : undefined;
         const cls = this.d.classifier.classifyDialog(req.kind, req.title, message);
         const redact = !!this.d.redact?.();
         let options;
@@ -233,6 +233,14 @@ export class Broker {
             if (!p.cancelledBySystem)
                 this.ack(p.id, true);
             this.close(p);
+            if (p.hasLocalUi && !p.cancelledBySystem) {
+                try {
+                    this.d.onRemoteWin?.(p);
+                }
+                catch {
+                    /* notification must never break prompt resolution */
+                }
+            }
             return toLocalValue(req, w.a);
         }
         if (w.src === "timeout") {

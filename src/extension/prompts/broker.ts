@@ -11,7 +11,7 @@ export interface DialogOpts {
 export type DialogRequest =
   | { kind: "select"; title: string; options: string[]; opts?: DialogOpts; allowFreeText?: boolean }
   | { kind: "confirm"; title: string; message: string; opts?: DialogOpts }
-  | { kind: "input"; title: string; placeholder?: string; opts?: DialogOpts };
+  | { kind: "input"; title: string; placeholder?: string; prefill?: string; opts?: DialogOpts };
 
 /** Request coming from an adapter (custom() dialogs): fully described already. */
 export interface AdapterPromptSpec {
@@ -51,6 +51,8 @@ export interface BrokerDeps {
   herdr: HerdrBlocker | null;
   redact?: () => boolean;
   onChange?: (openCount: number) => void;
+  /** Optional hook fired when the phone resolves a prompt that also had an active local UI dialog. */
+  onRemoteWin?: (p: OpenPrompt) => void;
   now?: () => number;
 }
 
@@ -80,7 +82,7 @@ export class Broker {
   }
 
   private build(req: DialogRequest): { body: Omit<PromptOpen, "promptId" | "agentId">; cls: Classification } {
-    const message = req.kind === "confirm" ? req.message : undefined;
+    const message = req.kind === "confirm" ? req.message : req.kind === "input" ? req.prefill : undefined;
     const cls = this.d.classifier.classifyDialog(req.kind, req.title, message);
     const redact = !!this.d.redact?.();
     let options: PromptOption[] | undefined;
@@ -299,6 +301,13 @@ export class Broker {
       ac.abort();
       if (!p.cancelledBySystem) this.ack(p.id, true);
       this.close(p);
+      if (p.hasLocalUi && !p.cancelledBySystem) {
+        try {
+          this.d.onRemoteWin?.(p);
+        } catch {
+          /* notification must never break prompt resolution */
+        }
+      }
       return toLocalValue(req, w.a) as T;
     }
     if (w.src === "timeout") {
