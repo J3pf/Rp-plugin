@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import { LIMITS } from "../extension/forwarder.ts";
 import { MAX_SNAPSHOT_BYTES, SNAPSHOT_LIMIT, type SnapshotEntry } from "../extension/snapshot.ts";
+import type { ImageRef } from "../shared/media-upload.ts";
 import type { SubagentUpdateEvent } from "../shared/protocol.ts";
 import { truncateBytes } from "../shared/util.ts";
 import {
@@ -13,7 +14,15 @@ import {
 } from "./bridge/agy-normalize.ts";
 import type { ContextUsageInfo } from "./bridge/agy-paths.ts";
 import { CODEX_DEFAULT_WINDOW } from "./bridge/external-metadata.ts";
-import type { AgentTranscriptReader, TranscriptReaderSnapshot } from "./bridge/transcript-reader.ts";
+import {
+  attachUploadedMediaToEntries,
+  buildBoundedTranscriptSnapshot,
+  collectMarkdownImageBlocks,
+  collectMobileAttachmentImageBlocks,
+  type AgentTranscriptReader,
+  type TranscriptMediaOptions,
+  type TranscriptReaderSnapshot,
+} from "./bridge/transcript-reader.ts";
 
 interface CodexTranscriptRecord {
   timestamp?: string | number;
@@ -50,22 +59,6 @@ export interface NormalizedCodexTool {
 }
 
 const CODEX_ERROR_EXIT_RE = /(?:Process exited with code|exit code:)\s*[1-9]\d*\b|"exit_code"\s*:\s*[1-9]\d*\b/i;
-
-function compactSnapshotEntry(entry: SnapshotEntry, isRecent: boolean): SnapshotEntry {
-  if (isRecent || entry.kind !== "tool_result" || !entry.msg || typeof entry.msg !== "object") return entry;
-  const msg = entry.msg as Record<string, unknown>;
-  const content = Array.isArray(msg.content) ? msg.content : null;
-  if (!content || content.length === 0) return entry;
-  const first = content[0] as Record<string, unknown> | undefined;
-  if (!first || first.type !== "text" || typeof first.text !== "string" || first.text.length <= 1024) return entry;
-  return {
-    ...entry,
-    msg: {
-      ...msg,
-      content: [{ type: "text", text: truncateBytes(first.text, 1024).text }],
-    },
-  };
-}
 
 /** Extract the first file path referenced in a Codex V4A or unified diff patch. */
 export function extractCodexPatchPath(rawPatch: string): string {
@@ -272,10 +265,19 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
   private lastUserEmit: LastMessageEmit | null = null;
   private lastAssistantEmit: LastMessageEmit | null = null;
 
+  private readonly mediaOpts: TranscriptMediaOptions;
+
   constructor(
     readonly transcriptPath: string,
     private redact: () => boolean = () => false,
-  ) {}
+    mediaOpts: TranscriptMediaOptions = {},
+  ) {
+    this.mediaOpts = mediaOpts;
+  }
+
+  attachUploadedMedia(eid: string, filePath: string, ref: ImageRef): Record<string, unknown> | null {
+    return attachUploadedMediaToEntries(this.entries, eid, filePath, ref, this.redact());
+  }
 
   get byteOffset(): number {
     return this.offset;
@@ -344,22 +346,8 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
 
   readSnapshot(): TranscriptReaderSnapshot {
     const events = this.pollNewEvents();
-    const picked: SnapshotEntry[] = [];
-    let bytesUsed = 0;
-    let truncated = false;
-    const recentThreshold = Math.max(0, this.entries.length - 12);
-    for (let i = this.entries.length - 1; i >= 0; i--) {
-      const entry = compactSnapshotEntry(this.entries[i]!, i >= recentThreshold);
-      const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 2;
-      if (picked.length >= SNAPSHOT_LIMIT || (picked.length > 0 && bytesUsed + entryBytes > MAX_SNAPSHOT_BYTES)) {
-        truncated = true;
-        break;
-      }
-      picked.push(entry);
-      bytesUsed += entryBytes;
-    }
-    picked.reverse();
-    return { entries: picked, truncated, events };
+    const { entries, truncated } = buildBoundedTranscriptSnapshot(this.entries, SNAPSHOT_LIMIT, MAX_SNAPSHOT_BYTES);
+    return { entries, truncated, events };
   }
 
   pollNewEvents(): Record<string, unknown>[] {
@@ -670,12 +658,16 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
     const at = this.nextTimestamp(rawTs);
     const eid = `codex:${lineIdx}`;
     const isRedacted = this.redact();
+    const contentBlocks: unknown[] = [{ type: "text", text: truncateBytes(text, LIMITS.resultMaxBytes).text }];
+    if (!isRedacted) {
+      contentBlocks.push(...collectMobileAttachmentImageBlocks(text, eid, this.mediaOpts));
+    }
     const msg = isRedacted
       ? { role: "user", timestamp: at }
       : {
           role: "user",
           timestamp: at,
-          content: [{ type: "text", text: truncateBytes(text, LIMITS.resultMaxBytes).text }],
+          content: contentBlocks,
         };
     this.entries.push({ eid, kind: "user", at, msg });
     if (!isRedacted) {
@@ -701,12 +693,16 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
     const eid = `codex:${lineIdx}`;
     const isRedacted = this.redact();
     const usageField = this.lastUsage ? { usage: { ...this.lastUsage } } : {};
+    const contentBlocks: unknown[] = [{ type: "text", text: truncateBytes(text, LIMITS.resultMaxBytes).text }];
+    if (!isRedacted) {
+      contentBlocks.push(...collectMarkdownImageBlocks(text, eid, this.mediaOpts));
+    }
     const msg = isRedacted
       ? { role: "assistant", timestamp: at, ...usageField }
       : {
           role: "assistant",
           timestamp: at,
-          content: [{ type: "text", text: truncateBytes(text, LIMITS.resultMaxBytes).text }],
+          content: contentBlocks,
           ...usageField,
         };
     this.entries.push({ eid, kind: "assistant", at, msg });

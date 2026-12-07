@@ -160,39 +160,74 @@ export class BridgedAgentSession {
     get conversationId() {
         return this.info.sessionId;
     }
-    createTranscriptReaderForInfo(info) {
+    buildTranscriptMediaOptions() {
+        return {
+            inboxDir: resolveInboxDir(this.d.cfg),
+            cwd: () => this.info.cwd || null,
+            resolveCachedMedia: (filePath) => this.mediaUploader.getCachedByPath(filePath),
+            onMediaCandidate: (eid, filePath) => this.enqueueMediaUpload(eid, filePath),
+        };
+    }
+    resolveTranscriptPathForInfo(info) {
         const home = this.d.homeDir ?? os.homedir();
         if (info.agent === "agy" && info.sessionId) {
             try {
-                const canonical = resolveAgyTranscriptPath(info.sessionId, home);
-                return this.createAgyTranscriptReader(canonical);
+                return resolveAgyTranscriptPath(info.sessionId, home);
             }
             catch {
                 return null;
             }
         }
         if (info.agent === "claude" && info.cwd) {
-            const target = findClaudeProjectJsonl(info.cwd, info.sessionId, home);
-            if (target) {
-                return new ClaudeTranscriptReader(target, () => this.d.cfg.redactContent);
-            }
-            return null;
+            return findClaudeProjectJsonl(info.cwd, info.sessionId, home);
         }
         if (info.agent === "codex" && (info.cwd || info.sessionId)) {
-            const target = findCodexSessionJsonl(info.cwd, info.sessionId, home);
-            if (target) {
-                return new CodexTranscriptReader(target, () => this.d.cfg.redactContent);
-            }
-            return null;
+            return findCodexSessionJsonl(info.cwd, info.sessionId, home);
         }
         return null;
     }
-    tryAttachTranscriptReader(info = this.info) {
-        if (this.transcriptReader || this.d.retireOnly)
+    createTranscriptReaderForInfo(info) {
+        const target = this.resolveTranscriptPathForInfo(info);
+        if (!target)
+            return null;
+        if (info.agent === "agy") {
+            return this.createAgyTranscriptReader(target);
+        }
+        if (info.agent === "claude") {
+            return new ClaudeTranscriptReader(target, () => this.d.cfg.redactContent, this.buildTranscriptMediaOptions());
+        }
+        if (info.agent === "codex") {
+            return new CodexTranscriptReader(target, () => this.d.cfg.redactContent, this.buildTranscriptMediaOptions());
+        }
+        return null;
+    }
+    resetTranscriptWatcher() {
+        if (this.watchDebounce) {
+            clearTimeout(this.watchDebounce);
+            this.watchDebounce = null;
+        }
+        if (this.watcher) {
+            try {
+                this.watcher.close();
+            }
+            catch {
+                /* ignore */
+            }
+            this.watcher = null;
+        }
+    }
+    syncTranscriptReader(info = this.info) {
+        if (this.d.retireOnly)
+            return false;
+        const target = this.resolveTranscriptPathForInfo(info);
+        if (!target)
+            return false;
+        if (this.transcriptReader && this.transcriptReader.transcriptPath === target)
             return false;
         const reader = this.createTranscriptReaderForInfo(info);
         if (!reader)
             return false;
+        this.resetTranscriptWatcher();
         this.transcriptReader = reader;
         this.setupFileWatcher();
         if (this.conn.connected && this.initialSnapshotSent) {
@@ -201,12 +236,7 @@ export class BridgedAgentSession {
         return true;
     }
     createAgyTranscriptReader(transcriptPath) {
-        return new AgyTranscriptReader(transcriptPath, () => this.d.cfg.redactContent, () => this.activeAgyModelId(), {
-            inboxDir: resolveInboxDir(this.d.cfg),
-            cwd: () => this.info.cwd || null,
-            resolveCachedMedia: (filePath) => this.mediaUploader.getCachedByPath(filePath),
-            onMediaCandidate: (eid, filePath) => this.enqueueMediaUpload(eid, filePath),
-        });
+        return new AgyTranscriptReader(transcriptPath, () => this.d.cfg.redactContent, () => this.activeAgyModelId(), this.buildTranscriptMediaOptions());
     }
     enqueueMediaUpload(eid, filePath) {
         if (this.disposed || this.d.cfg.redactContent || this.d.retireOnly)
@@ -434,11 +464,12 @@ export class BridgedAgentSession {
         const prevPane = this.info.paneId;
         const seqChanged = next.stateChangeSeq !== this.lastStateSeq;
         this.lastStateSeq = next.stateChangeSeq;
-        if (!this.info.sessionId && next.sessionId) {
+        const prevSessionId = this.info.sessionId;
+        if (next.sessionId) {
             this.info.sessionId = next.sessionId;
         }
-        if (!this.transcriptReader) {
-            this.tryAttachTranscriptReader({ ...this.info, ...next });
+        if (!this.transcriptReader || next.sessionId !== prevSessionId || next.cwd !== prevCwd) {
+            this.syncTranscriptReader({ ...this.info, ...next });
         }
         if (next.status !== "idle" && next.status !== "done") {
             this.clearOptimisticWorking();
@@ -799,8 +830,9 @@ export class BridgedAgentSession {
             return this.pollInFlight;
         const p = (async () => {
             try {
-                if (!this.transcriptReader && (this.info.agent === "claude" || this.info.agent === "codex")) {
-                    if (this.tryAttachTranscriptReader()) {
+                if ((this.info.agent === "claude" || this.info.agent === "codex") &&
+                    (!this.transcriptReader || !this.info.sessionId)) {
+                    if (this.syncTranscriptReader()) {
                         return;
                     }
                 }

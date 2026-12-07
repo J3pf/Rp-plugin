@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import { LIMITS, truncateJsonValue } from "../extension/forwarder.ts";
 import { MAX_SNAPSHOT_BYTES, SNAPSHOT_LIMIT, type SnapshotEntry } from "../extension/snapshot.ts";
+import type { ImageRef } from "../shared/media-upload.ts";
 import type { SubagentUpdateEvent } from "../shared/protocol.ts";
 import { LruSet, safeDurationMs, truncateBytes } from "../shared/util.ts";
 import {
@@ -12,7 +13,15 @@ import {
 } from "./bridge/agy-normalize.ts";
 import type { ContextUsageInfo } from "./bridge/agy-paths.ts";
 import { resolveClaudeContextWindow } from "./bridge/external-metadata.ts";
-import type { AgentTranscriptReader, TranscriptReaderSnapshot } from "./bridge/transcript-reader.ts";
+import {
+  attachUploadedMediaToEntries,
+  buildBoundedTranscriptSnapshot,
+  collectMarkdownImageBlocks,
+  collectMobileAttachmentImageBlocks,
+  type AgentTranscriptReader,
+  type TranscriptMediaOptions,
+  type TranscriptReaderSnapshot,
+} from "./bridge/transcript-reader.ts";
 
 const MAX_SUBAGENTS = 100;
 const MAX_SUBAGENT_RESULT_BYTES = 4096;
@@ -53,10 +62,12 @@ export interface NormalizedClaudeTool {
   toolCallId: string;
   name: string;
   args: Record<string, unknown>;
+  isBackground?: boolean;
   subagentSpec?: {
     agent: string;
     label: string;
     model?: string;
+    isBackground?: boolean;
   };
 }
 
@@ -66,6 +77,7 @@ interface PendingClaudeTool {
   args: Record<string, unknown>;
   at: number;
   isSubagent: boolean;
+  isBackground: boolean;
 }
 
 function isClaudeCommandNoise(raw: string): boolean {
@@ -95,22 +107,6 @@ function extractToolResultText(content: unknown): string {
     return parts.join("\n");
   }
   return "";
-}
-
-function compactSnapshotEntry(entry: SnapshotEntry, isRecent: boolean): SnapshotEntry {
-  if (isRecent || entry.kind !== "tool_result" || !entry.msg || typeof entry.msg !== "object") return entry;
-  const msg = entry.msg as Record<string, unknown>;
-  const content = Array.isArray(msg.content) ? msg.content : null;
-  if (!content || content.length === 0) return entry;
-  const first = content[0] as Record<string, unknown> | undefined;
-  if (!first || first.type !== "text" || typeof first.text !== "string" || first.text.length <= 1024) return entry;
-  return {
-    ...entry,
-    msg: {
-      ...msg,
-      content: [{ type: "text", text: truncateBytes(first.text, 1024).text }],
-    },
-  };
 }
 
 /** Normalize a Claude Code `tool_use` content block into RemotePi's canonical tool card format. */
@@ -220,6 +216,7 @@ export function normalizeClaudeToolUse(
       const prompt = String(input.prompt ?? "");
       const rawModel =
         typeof input.model === "string" && input.model.trim() ? input.model.trim() : undefined;
+      const isBackground = input.run_in_background === true;
       return {
         toolCallId,
         name: "subagent_run",
@@ -229,10 +226,12 @@ export function normalizeClaudeToolUse(
           task: truncateBytes(prompt, 500).text,
           ...(rawModel ? { model: rawModel } : {}),
         },
+        ...(isBackground ? { isBackground: true } : {}),
         subagentSpec: {
           agent,
           label,
           ...(rawModel ? { model: rawModel } : {}),
+          ...(isBackground ? { isBackground: true } : {}),
         },
       };
     }
@@ -267,10 +266,19 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
   private lastModel: string | null = null;
   private lastContextUsage: ContextUsageInfo | null = null;
 
+  private readonly mediaOpts: TranscriptMediaOptions;
+
   constructor(
     readonly transcriptPath: string,
     private redact: () => boolean = () => false,
-  ) {}
+    mediaOpts: TranscriptMediaOptions = {},
+  ) {
+    this.mediaOpts = mediaOpts;
+  }
+
+  attachUploadedMedia(eid: string, filePath: string, ref: ImageRef): Record<string, unknown> | null {
+    return attachUploadedMediaToEntries(this.entries, eid, filePath, ref, this.redact());
+  }
 
   get byteOffset(): number {
     return this.offset;
@@ -347,22 +355,8 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
 
   readSnapshot(): TranscriptReaderSnapshot {
     const events = this.pollNewEvents();
-    const picked: SnapshotEntry[] = [];
-    let bytesUsed = 0;
-    let truncated = false;
-    const recentThreshold = Math.max(0, this.entries.length - 12);
-    for (let i = this.entries.length - 1; i >= 0; i--) {
-      const entry = compactSnapshotEntry(this.entries[i]!, i >= recentThreshold);
-      const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 2;
-      if (picked.length >= SNAPSHOT_LIMIT || (picked.length > 0 && bytesUsed + entryBytes > MAX_SNAPSHOT_BYTES)) {
-        truncated = true;
-        break;
-      }
-      picked.push(entry);
-      bytesUsed += entryBytes;
-    }
-    picked.reverse();
-    return { entries: picked, truncated, events };
+    const { entries, truncated } = buildBoundedTranscriptSnapshot(this.entries, SNAPSHOT_LIMIT, MAX_SNAPSHOT_BYTES);
+    return { entries, truncated, events };
   }
 
   pollNewEvents(): Record<string, unknown>[] {
@@ -450,6 +444,35 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
     }
   }
 
+  private settleOrphanedSyncWork(
+    at: number,
+    isRedacted: boolean,
+    outEvents: Record<string, unknown>[],
+  ): void {
+    for (const [toolCallId, pending] of Array.from(this.pendingTools.entries())) {
+      if (pending.isBackground) continue;
+      this.pendingTools.delete(toolCallId);
+      const sub = this.subagents.get(toolCallId);
+      if (sub && sub.status === "running") {
+        const subDuration = safeDurationMs(sub.startedAt, at);
+        const stopped: SubagentUpdateEvent = {
+          ...sub,
+          label: isRedacted ? "[redacted]" : sub.label,
+          status: "stopped",
+          endedAt: at,
+          ...(subDuration !== undefined ? { durationMs: subDuration } : {}),
+        };
+        if (isRedacted) {
+          delete stopped.thinking;
+          delete stopped.result;
+          delete stopped.error;
+        }
+        this.setSubagent(toolCallId, stopped);
+        outEvents.push(this.cloneSubagent(stopped, isRedacted) as unknown as Record<string, unknown>);
+      }
+    }
+  }
+
   private emitUserText(
     rawText: string,
     eid: string,
@@ -459,14 +482,19 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
   ): void {
     if (isClaudeCommandNoise(rawText)) return;
     const trimmed = rawText.trim();
+    const at = this.nextTimestamp(rawTs);
+    this.settleOrphanedSyncWork(at, isRedacted, outEvents);
     if (!this.lastTopic) {
       this.lastTopic = extractSessionTopic(trimmed);
     }
-    const at = this.nextTimestamp(rawTs);
     const text = truncateBytes(trimmed, LIMITS.resultMaxBytes).text;
+    const contentBlocks: unknown[] = [{ type: "text", text }];
+    if (!isRedacted) {
+      contentBlocks.push(...collectMobileAttachmentImageBlocks(trimmed, eid, this.mediaOpts));
+    }
     const msg = isRedacted
       ? { role: "user", timestamp: at }
-      : { role: "user", timestamp: at, content: [{ type: "text", text }] };
+      : { role: "user", timestamp: at, content: contentBlocks };
     this.entries.push({ eid, kind: "user", at, msg });
     if (!isRedacted) {
       outEvents.push({ type: "message_end", message: msg });
@@ -599,13 +627,16 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
 
     const blocks: unknown[] = [];
     const normalizedTools: NormalizedClaudeTool[] = [];
+    const assistantTexts: string[] = [];
     let hasRawContent = false;
+    const eid = `claude:${baseId}`;
 
     const rawContent = msgObj?.content;
     if (typeof rawContent === "string") {
       const trimmed = rawContent.trim();
       if (trimmed) {
         hasRawContent = true;
+        assistantTexts.push(trimmed);
         if (!isRedacted) {
           blocks.push({ type: "text", text: truncateBytes(trimmed, LIMITS.resultMaxBytes).text });
         }
@@ -631,6 +662,7 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
           const trimmed = block.text.trim();
           if (trimmed) {
             hasRawContent = true;
+            assistantTexts.push(trimmed);
             if (!isRedacted) {
               blocks.push({
                 type: "text",
@@ -658,13 +690,17 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
       }
     }
 
+    if (!isRedacted && assistantTexts.length > 0) {
+      blocks.push(...collectMarkdownImageBlocks(assistantTexts.join("\n"), eid, this.mediaOpts));
+    }
+
     if (blocks.length === 0 && !(isRedacted && hasRawContent)) return;
 
     const at = this.nextTimestamp(entry.timestamp);
     const msg = isRedacted
       ? { role: "assistant", timestamp: at, ...(stepUsage ? { usage: stepUsage } : {}) }
       : { role: "assistant", timestamp: at, content: blocks, ...(stepUsage ? { usage: stepUsage } : {}) };
-    this.entries.push({ eid: `claude:${baseId}`, kind: "assistant", at, msg });
+    this.entries.push({ eid, kind: "assistant", at, msg });
     if (!isRedacted) {
       outEvents.push({ type: "message_end", message: msg });
     }
@@ -676,6 +712,7 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
         args: norm.args,
         at,
         isSubagent: Boolean(norm.subagentSpec),
+        isBackground: Boolean(norm.isBackground),
       });
       outEvents.push({
         type: "tool_execution_start",

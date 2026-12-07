@@ -725,4 +725,72 @@ describe("ClaudeTranscriptReader", () => {
     expect(resetReader.hasRunningSubagents()).toBe(false);
     expect(resetReader.getActiveTask()).toBeNull();
   });
+
+  it("settles orphaned synchronous subagents on next user prompt while preserving run_in_background subagents and supports inline media", () => {
+    const tPath = makeTempTranscript("orphan-media.jsonl");
+    const cwdDir = path.dirname(tPath);
+    const candidates: Array<{ eid: string; filePath: string }> = [];
+    writeJsonl(tPath, [
+      {
+        type: "assistant",
+        uuid: "a-sub-1",
+        timestamp: "2026-12-06T16:00:00.000Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "text", text: "Generated diagram:\n![arch](./diagram.png)" },
+            {
+              type: "tool_use",
+              id: "sub_sync_orphan",
+              name: "Agent",
+              input: { subagent_type: "worker", description: "Sync worker", prompt: "Do sync" },
+            },
+            {
+              type: "tool_use",
+              id: "sub_bg_keep",
+              name: "Agent",
+              input: {
+                subagent_type: "worker",
+                description: "Bg worker",
+                prompt: "Do bg",
+                run_in_background: true,
+              },
+            },
+          ],
+        },
+      },
+    ]);
+
+    const reader = new ClaudeTranscriptReader(tPath, () => false, {
+      cwd: () => cwdDir,
+      onMediaCandidate: (eid, filePath) => candidates.push({ eid, filePath }),
+    });
+    reader.readSnapshot();
+
+    expect(candidates).toEqual([{ eid: "claude:a-sub-1", filePath: path.resolve(cwdDir, "diagram.png") }]);
+    const mediaEv = reader.attachUploadedMedia("claude:a-sub-1", path.resolve(cwdDir, "diagram.png"), {
+      type: "image_ref",
+      blobId: "blob_claude_1",
+      mimeType: "image/png",
+      bytes: 120,
+      filename: "diagram.png",
+    });
+    expect(mediaEv).toMatchObject({ type: "message_end" });
+    expect(((mediaEv as any).message.content as any[]).some((b) => b.type === "image_ref" && b.blobId === "blob_claude_1")).toBe(true);
+
+    // User sends a new conversational prompt (after aborting sync subagent without tool_result)
+    appendJsonl(tPath, [
+      {
+        type: "user",
+        uuid: "u-next-1",
+        timestamp: "2026-12-06T16:00:10.000Z",
+        message: { role: "user", content: "Never mind, try another approach" },
+      },
+    ]);
+    const events = reader.pollNewEvents();
+    const byId = new Map(reader.getSubagents().map((s) => [s.taskId, s]));
+    expect(byId.get("sub_sync_orphan")).toMatchObject({ status: "stopped" });
+    expect(byId.get("sub_bg_keep")).toMatchObject({ status: "running" });
+    expect(events.some((e) => e.type === "subagent_update" && e.taskId === "sub_sync_orphan" && e.status === "stopped")).toBe(true);
+  });
 });

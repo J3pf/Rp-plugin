@@ -3222,6 +3222,34 @@ describe("agy background run_command tasks", () => {
       );
       await claudeSession.pollTranscriptNow();
       expect(tc.instance!.sent.some((e) => e.t === "agent.event" && (e.d as any).e?.type === "subagent_update" && (e.d as any).e?.status === "completed")).toBe(true);
+
+      // Simulate /clear rotating to a new Claude session JSONL in the same pane
+      const claudePath2 = path.join(claudeDir, "claude-sess-2.jsonl");
+      fs.writeFileSync(
+        claudePath2,
+        JSON.stringify({
+          uuid: "u-new-1",
+          timestamp: "2026-12-06T20:05:00Z",
+          type: "user",
+          message: { role: "user", content: "Fresh topic after clear" },
+        }) + "\n",
+      );
+      const snapsBeforeRotate = tc.instance!.sent.filter((e) => e.t === "agent.snapshot").length;
+      claudeSession.updateFromHerdr({
+        agent: "claude",
+        sessionId: "claude-sess-2",
+        status: "idle",
+        cwd,
+        paneId: "pane-claude",
+        tabId: "tab-c",
+        workspaceId: "ws-1",
+        title: "claude",
+        stateChangeSeq: 2,
+      });
+      const snapsAfterRotate = tc.instance!.sent.filter((e) => e.t === "agent.snapshot");
+      expect(snapsAfterRotate.length).toBeGreaterThan(snapsBeforeRotate);
+      const latestEntries = (snapsAfterRotate.at(-1)!.d as any).entries as any[];
+      expect(latestEntries.some((e) => e.kind === "user" && e.msg?.content?.[0]?.text === "Fresh topic after clear")).toBe(true);
     } finally {
       claudeSession.stop();
     }

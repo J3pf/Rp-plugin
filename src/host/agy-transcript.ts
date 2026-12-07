@@ -58,7 +58,12 @@ import {
   type AgyAskQuestionSpec,
   type PendingAgyAskQuestion,
 } from "./bridge/agy-ask-question.ts";
-import type { AgentTranscriptReader } from "./bridge/transcript-reader.ts";
+import {
+  attachUploadedMediaToEntries,
+  buildBoundedTranscriptSnapshot,
+  type AgentTranscriptReader,
+  type TranscriptMediaOptions,
+} from "./bridge/transcript-reader.ts";
 import { isInside } from "./validate.ts";
 
 export {
@@ -150,29 +155,7 @@ interface BackgroundTaskCursor {
   verifiedSize?: number;
 }
 
-function compactSnapshotEntry(entry: SnapshotEntry, isRecent: boolean): SnapshotEntry {
-  if (isRecent || entry.kind !== "tool_result" || !entry.msg || typeof entry.msg !== "object") return entry;
-  const msg = entry.msg as Record<string, unknown>;
-  const content = Array.isArray(msg.content) ? msg.content : null;
-  if (!content || content.length === 0) return entry;
-  const first = content[0] as Record<string, unknown> | undefined;
-  if (!first || first.type !== "text" || typeof first.text !== "string" || first.text.length <= 1024) return entry;
-  const mediaBlocks = content.slice(1).filter((b: any) => b?.type === "image_ref");
-  return {
-    ...entry,
-    msg: {
-      ...msg,
-      content: [{ type: "text", text: truncateBytes(first.text, 1024).text }, ...mediaBlocks],
-    },
-  };
-}
-
-export interface AgyTranscriptMediaOptions {
-  inboxDir?: string;
-  cwd?: () => string | null;
-  resolveCachedMedia?: (filePath: string) => ImageRef | null;
-  onMediaCandidate?: (eid: string, filePath: string) => void;
-}
+export type AgyTranscriptMediaOptions = TranscriptMediaOptions;
 
 function mediaUriToPath(uri: unknown): string | null {
   if (typeof uri !== "string" || !uri.trim()) return null;
@@ -238,40 +221,7 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
   }
 
   attachUploadedMedia(eid: string, filePath: string, ref: ImageRef): Record<string, unknown> | null {
-    if (this.redact() || !ref.blobId) return null;
-    const entry = this.entries.find((e) => e.eid === eid);
-    if (!entry || !entry.msg || typeof entry.msg !== "object") return null;
-    const msg = entry.msg as Record<string, unknown>;
-    if (!Array.isArray(msg.content)) return null;
-    const content = msg.content as Array<Record<string, unknown>>;
-    if (content.some((b) => b?.type === "image_ref" && b.blobId === ref.blobId)) {
-      return null;
-    }
-    const base = path.basename(filePath);
-    const placeholderIdx = content.findIndex(
-      (b) =>
-        b?.type === "image_ref" &&
-        !b.blobId &&
-        (b.filename === base || (!b.filename && typeof b.mimeType === "string" && b.mimeType.startsWith("image/"))),
-    );
-    if (placeholderIdx >= 0) {
-      content[placeholderIdx] = ref as unknown as Record<string, unknown>;
-    } else {
-      content.push(ref as unknown as Record<string, unknown>);
-    }
-    if (entry.kind === "user" || entry.kind === "assistant") {
-      return { type: "message_end", message: msg };
-    }
-    if (entry.kind === "tool_result") {
-      return {
-        type: "tool_execution_end",
-        toolCallId: msg.toolCallId,
-        toolName: msg.toolName,
-        isError: Boolean(msg.isError),
-        result: { content },
-      };
-    }
-    return null;
+    return attachUploadedMediaToEntries(this.entries, eid, filePath, ref, this.redact());
   }
 
   hasRunningSubagents(): boolean {
@@ -447,22 +397,8 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
   /** Load or refresh the transcript from disk and return the current snapshot (capped by count and byte budget). */
   readSnapshot(): { entries: SnapshotEntry[]; truncated: boolean; events: Record<string, unknown>[] } {
     const events = this.pollNewEvents();
-    const picked: SnapshotEntry[] = [];
-    let bytesUsed = 0;
-    let truncated = false;
-    const recentThreshold = Math.max(0, this.entries.length - 12);
-    for (let i = this.entries.length - 1; i >= 0; i--) {
-      const entry = compactSnapshotEntry(this.entries[i]!, i >= recentThreshold);
-      const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 2;
-      if (picked.length >= SNAPSHOT_LIMIT || (picked.length > 0 && bytesUsed + entryBytes > MAX_SNAPSHOT_BYTES)) {
-        truncated = true;
-        break;
-      }
-      picked.push(entry);
-      bytesUsed += entryBytes;
-    }
-    picked.reverse();
-    return { entries: picked, truncated, events };
+    const { entries, truncated } = buildBoundedTranscriptSnapshot(this.entries, SNAPSHOT_LIMIT, MAX_SNAPSHOT_BYTES);
+    return { entries, truncated, events };
   }
 
   /** Read any newly appended lines from transcript.jsonl and active child transcripts, converting them into live events. */

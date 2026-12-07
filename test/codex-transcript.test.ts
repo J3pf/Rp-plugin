@@ -677,4 +677,37 @@ describe("codex-transcript", () => {
     expect(reader.getSessionTopic()).toBe("Fresh session after truncation");
     expect(reader.getContextUsage()).toBeNull();
   });
+
+  it("extracts local Markdown image candidates and attaches uploaded image_ref blocks", () => {
+    const filePath = makeTranscriptPath("media.jsonl");
+    const cwdDir = path.dirname(filePath);
+    const candidates: Array<{ eid: string; filePath: string }> = [];
+    fs.writeFileSync(
+      filePath,
+      jsonl([
+        {
+          timestamp: "2026-04-02T10:00:00Z",
+          type: "event_msg",
+          payload: { type: "agent_message", message: "Here is the plot:\n![plot](./chart.png)" },
+        },
+      ]),
+    );
+
+    const reader = new CodexTranscriptReader(filePath, () => false, {
+      cwd: () => cwdDir,
+      onMediaCandidate: (eid, fp) => candidates.push({ eid, filePath: fp }),
+    });
+    reader.readSnapshot();
+
+    expect(candidates).toEqual([{ eid: "codex:0", filePath: path.resolve(cwdDir, "chart.png") }]);
+    const mediaEv = reader.attachUploadedMedia("codex:0", path.resolve(cwdDir, "chart.png"), {
+      type: "image_ref",
+      blobId: "blob_codex_1",
+      mimeType: "image/png",
+      bytes: 256,
+      filename: "chart.png",
+    });
+    expect(mediaEv).toMatchObject({ type: "message_end" });
+    expect(((mediaEv as any).message.content as any[]).some((b) => b.type === "image_ref" && b.blobId === "blob_codex_1")).toBe(true);
+  });
 });

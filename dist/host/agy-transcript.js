@@ -11,6 +11,7 @@ import { AGY_CLAUDE_CONTEXT_WINDOW, AGY_CONTEXT_WINDOW, AGY_GEMINI_CONTEXT_WINDO
 import { AGY_TAIL_WINDOW_BYTES, MODEL_CHANGE_RE, inferAgyHomeFromTranscriptPath, readTailBuffer, resolveAgyTranscriptPath, } from "./bridge/agy-paths.js";
 import { readAgySessionModel } from "./bridge/external-metadata.js";
 import { isAgyAskQuestionToolName, parseAgyAskQuestionArgs, } from "./bridge/agy-ask-question.js";
+import { attachUploadedMediaToEntries, buildBoundedTranscriptSnapshot, } from "./bridge/transcript-reader.js";
 import { isInside } from "./validate.js";
 export { AGY_CLAUDE_CONTEXT_WINDOW, AGY_CONTEXT_WINDOW, AGY_GEMINI_CONTEXT_WINDOW, AGY_GPT_OSS_CONTEXT_WINDOW, AGY_TAIL_WINDOW_BYTES, MODEL_CHANGE_RE, extractAgyUserText, extractSessionTopic, inferAgyHomeFromTranscriptPath, normalizeAgyToolCall, normalizeAgyToolCalls, parseAgyArgs, readTailBuffer, resolveAgyContextWindow, resolveAgyTranscriptPath, summarizeAgyToolTask, };
 const MAX_SUBAGENTS = 100;
@@ -21,25 +22,6 @@ const MAX_BG_TASKS = 50;
 const CHILD_MODEL_CHECK_THROTTLE_MS = 10_000;
 export const DEFAULT_BG_TASK_MAX_IDLE_MS = 5 * 60 * 1000;
 export const MAX_SNAPSHOT_BYTES = 220 * 1024;
-function compactSnapshotEntry(entry, isRecent) {
-    if (isRecent || entry.kind !== "tool_result" || !entry.msg || typeof entry.msg !== "object")
-        return entry;
-    const msg = entry.msg;
-    const content = Array.isArray(msg.content) ? msg.content : null;
-    if (!content || content.length === 0)
-        return entry;
-    const first = content[0];
-    if (!first || first.type !== "text" || typeof first.text !== "string" || first.text.length <= 1024)
-        return entry;
-    const mediaBlocks = content.slice(1).filter((b) => b?.type === "image_ref");
-    return {
-        ...entry,
-        msg: {
-            ...msg,
-            content: [{ type: "text", text: truncateBytes(first.text, 1024).text }, ...mediaBlocks],
-        },
-    };
-}
 function mediaUriToPath(uri) {
     if (typeof uri !== "string" || !uri.trim())
         return null;
@@ -98,41 +80,7 @@ export class AgyTranscriptReader {
         return this.convBrainDir;
     }
     attachUploadedMedia(eid, filePath, ref) {
-        if (this.redact() || !ref.blobId)
-            return null;
-        const entry = this.entries.find((e) => e.eid === eid);
-        if (!entry || !entry.msg || typeof entry.msg !== "object")
-            return null;
-        const msg = entry.msg;
-        if (!Array.isArray(msg.content))
-            return null;
-        const content = msg.content;
-        if (content.some((b) => b?.type === "image_ref" && b.blobId === ref.blobId)) {
-            return null;
-        }
-        const base = path.basename(filePath);
-        const placeholderIdx = content.findIndex((b) => b?.type === "image_ref" &&
-            !b.blobId &&
-            (b.filename === base || (!b.filename && typeof b.mimeType === "string" && b.mimeType.startsWith("image/"))));
-        if (placeholderIdx >= 0) {
-            content[placeholderIdx] = ref;
-        }
-        else {
-            content.push(ref);
-        }
-        if (entry.kind === "user" || entry.kind === "assistant") {
-            return { type: "message_end", message: msg };
-        }
-        if (entry.kind === "tool_result") {
-            return {
-                type: "tool_execution_end",
-                toolCallId: msg.toolCallId,
-                toolName: msg.toolName,
-                isError: Boolean(msg.isError),
-                result: { content },
-            };
-        }
-        return null;
+        return attachUploadedMediaToEntries(this.entries, eid, filePath, ref, this.redact());
     }
     hasRunningSubagents() {
         if (this.childCursors.size > 0)
@@ -310,22 +258,8 @@ export class AgyTranscriptReader {
     /** Load or refresh the transcript from disk and return the current snapshot (capped by count and byte budget). */
     readSnapshot() {
         const events = this.pollNewEvents();
-        const picked = [];
-        let bytesUsed = 0;
-        let truncated = false;
-        const recentThreshold = Math.max(0, this.entries.length - 12);
-        for (let i = this.entries.length - 1; i >= 0; i--) {
-            const entry = compactSnapshotEntry(this.entries[i], i >= recentThreshold);
-            const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 2;
-            if (picked.length >= SNAPSHOT_LIMIT || (picked.length > 0 && bytesUsed + entryBytes > MAX_SNAPSHOT_BYTES)) {
-                truncated = true;
-                break;
-            }
-            picked.push(entry);
-            bytesUsed += entryBytes;
-        }
-        picked.reverse();
-        return { entries: picked, truncated, events };
+        const { entries, truncated } = buildBoundedTranscriptSnapshot(this.entries, SNAPSHOT_LIMIT, MAX_SNAPSHOT_BYTES);
+        return { entries, truncated, events };
     }
     /** Read any newly appended lines from transcript.jsonl and active child transcripts, converting them into live events. */
     pollNewEvents() {
