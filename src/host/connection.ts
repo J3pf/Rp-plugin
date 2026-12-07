@@ -9,6 +9,7 @@ import type { HostManager } from "./manager.ts";
 import { HostError, listDirs, validateSessionId } from "./validate.ts";
 import { exportHostFile, type ExportHostFileOptions, type HostFileExportResult } from "./file-export.ts";
 import { listHostFiles, readHostFile } from "./files.ts";
+import { queryHostMemory } from "./memory.ts";
 import { cleanupHostWorktree, gitDiff, gitDiscard } from "./git.ts";
 import { sendHostTerminalInput, snapshotHostTerminal, type TerminalAdapterResolver, type TerminalPaneResolver } from "./terminal.ts";
 import { handleTunnelHttpRequest, type HostTunnelHttpChunk } from "./tunnel.ts";
@@ -381,6 +382,20 @@ export class HostConnection {
             redactContent: !!this.o.redactContent,
           });
           return reply("host.file.read.result", res);
+        }
+        case "host.memory.query": {
+          const res = await queryHostMemory(
+            this.o.cfg,
+            {
+              cwd: typeof d.cwd === "string" ? d.cwd : undefined,
+              project: typeof d.project === "string" ? d.project : undefined,
+              allProjects: d.allProjects === true,
+              query: typeof d.query === "string" ? d.query : undefined,
+              limit: typeof d.limit === "number" ? d.limit : undefined,
+            },
+            { redactContent: !!this.o.redactContent },
+          );
+          return reply("host.memory.result", res);
         }
         case "host.term.snapshot": {
           const res = await snapshotHostTerminal(

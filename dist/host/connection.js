@@ -7,6 +7,7 @@ import { backoffDelay, errMsg } from "../shared/util.js";
 import { HostError, listDirs, validateSessionId } from "./validate.js";
 import { exportHostFile } from "./file-export.js";
 import { listHostFiles, readHostFile } from "./files.js";
+import { queryHostMemory } from "./memory.js";
 import { cleanupHostWorktree, gitDiff, gitDiscard } from "./git.js";
 import { sendHostTerminalInput, snapshotHostTerminal } from "./terminal.js";
 import { handleTunnelHttpRequest } from "./tunnel.js";
@@ -358,6 +359,16 @@ export class HostConnection {
                         redactContent: !!this.o.redactContent,
                     });
                     return reply("host.file.read.result", res);
+                }
+                case "host.memory.query": {
+                    const res = await queryHostMemory(this.o.cfg, {
+                        cwd: typeof d.cwd === "string" ? d.cwd : undefined,
+                        project: typeof d.project === "string" ? d.project : undefined,
+                        allProjects: d.allProjects === true,
+                        query: typeof d.query === "string" ? d.query : undefined,
+                        limit: typeof d.limit === "number" ? d.limit : undefined,
+                    }, { redactContent: !!this.o.redactContent });
+                    return reply("host.memory.result", res);
                 }
                 case "host.term.snapshot": {
                     const res = await snapshotHostTerminal({
