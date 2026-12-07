@@ -311,6 +311,16 @@ export class BridgedAgentSession {
     }
   }
 
+  private isTranscriptReaderMismatched(): boolean {
+    if (!this.transcriptReader) return true;
+    const sid = this.info.sessionId;
+    if (!sid) return true;
+    const base = path.basename(this.transcriptReader.transcriptPath);
+    if (this.info.agent === "claude") return base !== `${sid}.jsonl`;
+    if (this.info.agent === "codex") return !base.includes(sid);
+    return false;
+  }
+
   private syncTranscriptReader(info: HerdrDiscoveredAgent = this.info): boolean {
     if (this.d.retireOnly) return false;
     const target = this.resolveTranscriptPathForInfo(info);
@@ -319,10 +329,11 @@ export class BridgedAgentSession {
     const reader = this.createTranscriptReaderForInfo(info);
     if (!reader) return false;
     this.resetTranscriptWatcher();
+    this.externalContextUsage = null;
     this.transcriptReader = reader;
     this.setupFileWatcher();
     if (this.conn.connected && this.initialSnapshotSent) {
-      this.sendSnapshot(false);
+      this.sendSnapshot(false, true);
     }
     return true;
   }
@@ -416,7 +427,7 @@ export class BridgedAgentSession {
       this.info.agent,
       this.info.cwd,
       this.info.sessionId,
-      undefined,
+      this.d.homeDir,
       this.transcriptReader ? { knownTranscriptModel: null } : undefined,
     );
     return model.id || null;
@@ -577,16 +588,17 @@ export class BridgedAgentSession {
     const prevCwd = this.info.cwd;
     const prevWorkspace = this.info.workspaceId;
     const prevPane = this.info.paneId;
+    const prevSessionId = this.info.sessionId;
+    const prevTabId = this.info.tabId;
+    const prevOrderIndex = this.info.orderIndex;
+    const prevIsDone = this.effectiveStatus() === "done";
+    const prevEmitted = this.lastEmittedStatus;
     const seqChanged = next.stateChangeSeq !== this.lastStateSeq;
     this.lastStateSeq = next.stateChangeSeq;
 
-    const prevSessionId = this.info.sessionId;
-    if (next.sessionId) {
-      this.info.sessionId = next.sessionId;
-    }
-    if (!this.transcriptReader || next.sessionId !== prevSessionId || next.cwd !== prevCwd) {
-      this.syncTranscriptReader({ ...this.info, ...next });
-    }
+    const effectiveSessionId = next.sessionId || prevSessionId;
+    this.info = { ...this.info, ...next, sessionId: effectiveSessionId, devPorts: next.devPorts ?? [] };
+    this.currentStatus = next.status;
 
     if (next.status !== "idle" && next.status !== "done") {
       this.clearOptimisticWorking();
@@ -594,12 +606,10 @@ export class BridgedAgentSession {
       this.transcriptReader?.pruneStaleBackgroundTasks?.();
     }
 
-    const prevTabId = this.info.tabId;
-    const prevOrderIndex = this.info.orderIndex;
-    const prevIsDone = this.effectiveStatus() === "done";
-    const prevEmitted = this.lastEmittedStatus;
-    this.info = { ...this.info, ...next, devPorts: next.devPorts ?? [] };
-    this.currentStatus = next.status;
+    if (!this.transcriptReader || effectiveSessionId !== prevSessionId || next.cwd !== prevCwd || this.isTranscriptReaderMismatched()) {
+      this.syncTranscriptReader(this.info);
+    }
+
     const nextIsDone = this.effectiveStatus() === "done";
 
     if (this.conn.connected && this.initialSnapshotSent) {
@@ -651,7 +661,7 @@ export class BridgedAgentSession {
         this.info.agent,
         this.info.cwd,
         this.info.sessionId,
-        undefined,
+        this.d.homeDir,
         this.transcriptReader ? { knownTranscriptModel: this.transcriptReader.getLastModel() } : undefined,
       );
       this.lastSentModel = model;
@@ -709,6 +719,7 @@ export class BridgedAgentSession {
     this.lastEmittedStatus = status;
     this.conn.sendDirect("agent.status", { status, ...(detail ? { detail } : {}) });
     this.syncStatusesIfChanged(true, true);
+    this.syncModelIfChanged();
     this.conn.needsSnapshot = false;
     for (const p of pendingAnswers(w)) this.broker.handleAnswer(p.promptId, p.answer);
   }
@@ -723,7 +734,7 @@ export class BridgedAgentSession {
   }
 
   private emitSnapshotFollowupEvents(
-    direct: boolean,
+    skipHistoryReplay: boolean,
     events: Record<string, unknown>[],
     entries: { kind: string; msg?: unknown }[],
   ): void {
@@ -731,7 +742,7 @@ export class BridgedAgentSession {
     const snapshotToolIds = collectSnapshotToolCallIds(entries);
     const emittedUpdateToolIds = new Set<string>();
 
-    if (direct) {
+    if (skipHistoryReplay) {
       for (const sub of this.dedupeSubagentUpdates(events, this.transcriptReader.getSubagents(), snapshotToolIds)) {
         this.sendEvent(sub);
       }
@@ -761,14 +772,16 @@ export class BridgedAgentSession {
     }
   }
 
-  private sendSnapshot(direct: boolean): void {
+  private sendSnapshot(direct: boolean, skipHistoryReplay = direct): void {
     this.initialSnapshotSent = true;
     if (this.transcriptReader) {
       let hadRunning = false;
+      let prevOffset = 0;
       let snap: ReturnType<AgentTranscriptReader["readSnapshot"]>;
       let lastActivityAt: number | null = null;
       try {
         hadRunning = this.hasRunningTranscriptWork();
+        prevOffset = this.transcriptReader.byteOffset;
         snap = this.transcriptReader.readSnapshot();
         lastActivityAt = this.transcriptReader.getLastActivityAt();
       } catch (e) {
@@ -784,12 +797,17 @@ export class BridgedAgentSession {
         truncated,
         ...(lastActivityAt ? { lastActivityAt } : {}),
       });
-      this.emitSnapshotFollowupEvents(direct, events, entries);
+      this.emitSnapshotFollowupEvents(skipHistoryReplay || prevOffset === 0, events, entries);
       this.reconcileAskQuestion();
       if (!hadRunning && this.hasRunningTranscriptWork()) {
         this.scheduleNextPoll();
       }
       this.syncSessionNameIfChanged();
+      if (!direct) {
+        this.syncStatusesIfChanged(false);
+        this.syncModelIfChanged();
+        this.reconcileStatus();
+      }
       return;
     }
     const entryAt = this.lastTerminalSnapshotTs || null;
@@ -899,6 +917,7 @@ export class BridgedAgentSession {
       this.info.cwd,
       this.info.sessionId,
       terminalText,
+      this.d.homeDir,
     );
     if (meta.usage) {
       this.externalContextUsage = meta.usage;
@@ -965,7 +984,7 @@ export class BridgedAgentSession {
       try {
         if (
           (this.info.agent === "claude" || this.info.agent === "codex") &&
-          (!this.transcriptReader || !this.info.sessionId)
+          this.isTranscriptReaderMismatched()
         ) {
           if (this.syncTranscriptReader()) {
             return;

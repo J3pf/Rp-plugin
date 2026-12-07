@@ -58,7 +58,7 @@ export interface NormalizedCodexTool {
   args: Record<string, unknown>;
 }
 
-const CODEX_ERROR_EXIT_RE = /(?:Process exited with code|exit code:)\s*[1-9]\d*\b|"exit_code"\s*:\s*[1-9]\d*\b/i;
+const CODEX_EXIT_HEADER_RE = /^(?:Process exited with code|Command finished with exit code:|Exit code:)\s*(-?\d+)\b/im;
 
 /** Extract the first file path referenced in a Codex V4A or unified diff patch. */
 export function extractCodexPatchPath(rawPatch: string): string {
@@ -244,7 +244,34 @@ function extractToolOutputText(rawOutput: unknown): string {
 
 function isCodexToolOutputError(payload: Record<string, unknown>, rawOut: string): boolean {
   if (payload.is_error === true) return true;
-  return CODEX_ERROR_EXIT_RE.test(rawOut);
+  const trimmed = rawOut.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const meta =
+          parsed.metadata && typeof parsed.metadata === "object" && !Array.isArray(parsed.metadata)
+            ? (parsed.metadata as Record<string, unknown>)
+            : null;
+        const exitCode =
+          meta && typeof meta.exit_code === "number"
+            ? meta.exit_code
+            : typeof parsed.exit_code === "number"
+              ? parsed.exit_code
+              : null;
+        if (exitCode !== null && Number.isFinite(exitCode)) {
+          return exitCode !== 0;
+        }
+      }
+    } catch {
+      /* fall through to anchored text header inspection */
+    }
+  }
+  const headerSection = rawOut.split(/^Output:\r?$/m, 1)[0] ?? rawOut;
+  const match = CODEX_EXIT_HEADER_RE.exec(headerSection);
+  if (!match?.[1]) return false;
+  const exitCode = Number.parseInt(match[1], 10);
+  return Number.isFinite(exitCode) && exitCode !== 0;
 }
 
 /**

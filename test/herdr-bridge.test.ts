@@ -30,7 +30,11 @@ import {
   readExternalAgentModel,
   runAgyHook,
 } from "../src/host/herdr-bridge.ts";
-import { readExternalAgentMetadata } from "../src/host/bridge/external-metadata.ts";
+import {
+  findClaudeProjectJsonl,
+  readExternalAgentMetadata,
+  readExternalAgentModelWithState,
+} from "../src/host/bridge/external-metadata.ts";
 import { Connection, type Transport, type TransportHandlers, type TransportName } from "../src/extension/connection.ts";
 import type { Envelope } from "../src/shared/protocol.ts";
 
@@ -3328,6 +3332,430 @@ describe("agy background run_command tasks", () => {
     } finally {
       codexSession.stop();
     }
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("does not replay historical events on fresh-reader snapshot rotation and immediately syncs context, model, and active task", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "rp-bridge-jd-c1-c2-"));
+    try {
+      const cwd = path.join(home, "workspace");
+      fs.mkdirSync(cwd, { recursive: true });
+      fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+      fs.writeFileSync(path.join(home, ".claude", "settings.json"), JSON.stringify({ model: "claude-settings-home" }));
+
+      const slug = path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, "-");
+      const claudeDir = path.join(home, ".claude", "projects", slug);
+      fs.mkdirSync(claudeDir, { recursive: true });
+
+      // Start session before transcript file exists so makeHello uses custom homeDir settings.json
+      const cfg: RpConfig = { ...DEFAULT_CONFIG, relayUrl: "https://relay.example.com", machineId: "m1", machineToken: "tok" };
+      const tc = { instance: null as FakeTransport | null };
+      const session = new BridgedAgentSession(
+        {
+          agent: "claude",
+          sessionId: "sess-delayed-1",
+          status: "working",
+          cwd,
+          paneId: "pane-c1",
+          tabId: "tab-c1",
+          workspaceId: "ws-1",
+          title: "claude",
+          stateChangeSeq: 1,
+        },
+        {
+          relayUrl: "https://relay.example.com",
+          machineId: "m1",
+          token: "tok",
+          cfg,
+          herdrSession: null,
+          runner: async () => ({ code: 0, stdout: "{}", stderr: "" }),
+          connectionFactory: (opts) =>
+            new Connection({
+              ...opts,
+              transportFactory: (_name, handlers) => {
+                const ft = new FakeTransport("ws", handlers);
+                tc.instance = ft;
+                return ft;
+              },
+            }),
+          homeDir: home,
+          activePollIntervalMs: 60_000,
+        },
+      );
+
+      try {
+        tc.instance!.open();
+        // JD-C2(1): makeHello must read fallback model from custom homeDir
+        const initialHello = tc.instance!.sent.find((e) => e.t === "agent.hello");
+        expect((initialHello?.d as any)?.model).toEqual({ provider: "anthropic", id: "claude-settings-home" });
+
+        tc.instance!.receive({
+          v: 1,
+          id: "w-c1",
+          t: "agent.welcome",
+          ts: Date.now(),
+          d: { serverTime: Date.now(), lastSeq: null, pendingAnswers: [] },
+        });
+
+        // Now create the transcript file with history, a completed tool, a running tool, and a running subagent
+        const claudePath1 = path.join(claudeDir, "sess-delayed-1.jsonl");
+        fs.writeFileSync(
+          claudePath1,
+          [
+            JSON.stringify({
+              uuid: "u-hist-1",
+              timestamp: "2026-12-06T21:00:00Z",
+              type: "user",
+              message: { role: "user", content: "Audit deployment scripts" },
+            }),
+            JSON.stringify({
+              uuid: "a-hist-1",
+              timestamp: "2026-12-06T21:00:01Z",
+              type: "assistant",
+              message: {
+                role: "assistant",
+                model: "claude-opus-4-6[1m]",
+                usage: { input_tokens: 120_000, output_tokens: 5_000 },
+                content: [
+                  { type: "text", text: "Checking scripts" },
+                  { type: "tool_use", id: "tu-read-1", name: "Read", input: { file_path: "/repo/deploy.sh" } },
+                ],
+              },
+            }),
+            JSON.stringify({
+              uuid: "u-hist-2",
+              timestamp: "2026-12-06T21:00:02Z",
+              type: "user",
+              message: {
+                role: "user",
+                content: [{ type: "tool_result", tool_use_id: "tu-read-1", content: "#!/bin/sh" }],
+              },
+            }),
+            JSON.stringify({
+              uuid: "a-hist-2",
+              timestamp: "2026-12-06T21:00:03Z",
+              type: "assistant",
+              message: {
+                role: "assistant",
+                model: "claude-opus-4-6[1m]",
+                usage: { input_tokens: 150_000, output_tokens: 5_000 },
+                content: [
+                  { type: "tool_use", id: "tu-sub-1", name: "Agent", input: { subagent_type: "auditor", description: "Inspect CI" } },
+                  { type: "tool_use", id: "tu-bash-1", name: "Bash", input: { command: "npm test" } },
+                ],
+              },
+            }),
+          ].join("\n") + "\n",
+        );
+
+        const sentBeforeLoad = tc.instance!.sent.length;
+        await session.pollTranscriptNow();
+        const afterLoad = tc.instance!.sent.slice(sentBeforeLoad);
+
+        // JD-C1: snapshot is emitted without replaying historical message_end / tool_execution_start / tool_execution_end
+        const loadSnap = afterLoad.find((e) => e.t === "agent.snapshot");
+        expect(loadSnap).toBeDefined();
+        expect(((loadSnap!.d as any).entries as any[]).length).toBeGreaterThanOrEqual(4);
+
+        const liveEventTypes = afterLoad
+          .filter((e) => e.t === "agent.event")
+          .map((e) => (e.d as any).e?.type);
+        expect(liveEventTypes).not.toContain("message_end");
+        expect(liveEventTypes).not.toContain("tool_execution_start");
+        expect(liveEventTypes).not.toContain("tool_execution_end");
+        // Deduplicated subagent_update IS still emitted
+        expect(liveEventTypes.filter((t) => t === "subagent_update")).toHaveLength(1);
+
+        // JD-C2(3): rp:context, model_select, and active task detail sync immediately without waiting for new bytes
+        expect(
+          afterLoad.some(
+            (e) => e.t === "agent.statuses" && (e.d as any).items?.["rp:context"] === "155000/1000000",
+          ),
+        ).toBe(true);
+        expect(
+          afterLoad.some(
+            (e) =>
+              e.t === "agent.event" &&
+              (e.d as any).e?.type === "model_select" &&
+              (e.d as any).e?.model?.id === "claude-opus-4-6[1m]",
+          ),
+        ).toBe(true);
+        expect(
+          afterLoad.some(
+            (e) => e.t === "agent.status" && (e.d as any).status === "working" && (e.d as any).detail === "$ npm test",
+          ),
+        ).toBe(true);
+      } finally {
+        session.stop();
+      }
+
+      // JD-C2(2): readExternalAgentModelWithState respects knownTranscriptModel for claude and codex
+      // even when the last 64KB of the transcript has no model entry
+      const largeClaudePath = path.join(claudeDir, "sess-large.jsonl");
+      const padding = "x".repeat(70 * 1024);
+      fs.writeFileSync(
+        largeClaudePath,
+        [
+          JSON.stringify({ type: "assistant", message: { model: "claude-sonnet-4-6", content: [{ type: "text", text: "init" }] } }),
+          JSON.stringify({ type: "user", message: { role: "user", content: padding } }),
+        ].join("\n") + "\n",
+      );
+      expect(
+        readExternalAgentModelWithState("claude", cwd, "sess-large", home, { knownTranscriptModel: "claude-sonnet-4-6" }),
+      ).toEqual({ model: { provider: "anthropic", id: "claude-sonnet-4-6" }, uncertain: false });
+
+      const codexDir = path.join(home, ".codex", "sessions", "2026", "12", "06");
+      fs.mkdirSync(codexDir, { recursive: true });
+      const largeCodexPath = path.join(codexDir, "rollout-2026-12-06T21-00-00-codex-large.jsonl");
+      fs.writeFileSync(
+        largeCodexPath,
+        [
+          JSON.stringify({ type: "session_meta", payload: { cwd } }),
+          JSON.stringify({ type: "turn_context", payload: { model: "gpt-5.6-sol" } }),
+          JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: padding } }),
+        ].join("\n") + "\n",
+      );
+      expect(
+        readExternalAgentModelWithState("codex", cwd, "codex-large", home, { knownTranscriptModel: "gpt-5.6-sol" }),
+      ).toEqual({ model: { provider: "openai", id: "gpt-5.6-sol" }, uncertain: false });
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("never binds an explicit Claude sessionId to an unrelated JSONL and attaches once the target file appears on startup or rotation", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "rp-bridge-jd-s1-"));
+    try {
+      const cwd = path.join(home, "workspace");
+      fs.mkdirSync(cwd, { recursive: true });
+      const slug = path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, "-");
+      const claudeDir = path.join(home, ".claude", "projects", slug);
+      fs.mkdirSync(claudeDir, { recursive: true });
+
+      // Existing unrelated session JSONL in the same project directory
+      const unrelatedPath = path.join(claudeDir, "unrelated-old-session.jsonl");
+      fs.writeFileSync(
+        unrelatedPath,
+        JSON.stringify({
+          uuid: "u-old",
+          timestamp: "2026-12-06T20:00:00Z",
+          type: "user",
+          message: { role: "user", content: "Old unrelated prompt" },
+        }) + "\n",
+      );
+
+      // Explicit sessionId that does not exist yet must return null, NOT unrelated-old-session.jsonl
+      expect(findClaudeProjectJsonl(cwd, "sess-target-1", home)).toBeNull();
+      // Without explicit sessionId, newest file fallback still works
+      expect(findClaudeProjectJsonl(cwd, null, home)).toBe(unrelatedPath);
+
+      const cfg: RpConfig = { ...DEFAULT_CONFIG, relayUrl: "https://relay.example.com", machineId: "m1", machineToken: "tok" };
+      const tc = { instance: null as FakeTransport | null };
+      const session = new BridgedAgentSession(
+        {
+          agent: "claude",
+          sessionId: "sess-target-1",
+          status: "working",
+          cwd,
+          paneId: "pane-s1",
+          tabId: "tab-s1",
+          workspaceId: "ws-1",
+          title: "claude",
+          stateChangeSeq: 1,
+        },
+        {
+          relayUrl: "https://relay.example.com",
+          machineId: "m1",
+          token: "tok",
+          cfg,
+          herdrSession: null,
+          runner: async () => ({ code: 0, stdout: "{}", stderr: "" }),
+          connectionFactory: (opts) =>
+            new Connection({
+              ...opts,
+              transportFactory: (_name, handlers) => {
+                const ft = new FakeTransport("ws", handlers);
+                tc.instance = ft;
+                return ft;
+              },
+            }),
+          homeDir: home,
+          activePollIntervalMs: 60_000,
+        },
+      );
+
+      try {
+        tc.instance!.open();
+        tc.instance!.receive({
+          v: 1,
+          id: "w-s1",
+          t: "agent.welcome",
+          ts: Date.now(),
+          d: { serverTime: Date.now(), lastSeq: null, pendingAnswers: [] },
+        });
+        const initialSnap = tc.instance!.sent.find((e) => e.t === "agent.snapshot");
+        expect((initialSnap?.d as any)?.entries).toEqual([]);
+
+        // Create sess-target-1.jsonl -> pollTranscriptNow attaches it cleanly
+        const targetPath1 = path.join(claudeDir, "sess-target-1.jsonl");
+        fs.writeFileSync(
+          targetPath1,
+          JSON.stringify({
+            uuid: "u-t1",
+            timestamp: "2026-12-06T21:00:00Z",
+            type: "user",
+            message: { role: "user", content: "Target session one" },
+          }) + "\n",
+        );
+        await session.pollTranscriptNow();
+        const snap1 = tc.instance!.sent.filter((e) => e.t === "agent.snapshot").at(-1);
+        expect(((snap1?.d as any)?.entries as any[]).some((e) => e.msg?.content?.[0]?.text === "Target session one")).toBe(true);
+
+        // Rotate to sess-target-2 BEFORE sess-target-2.jsonl exists on disk
+        const snapsBeforeMissingRotate = tc.instance!.sent.filter((e) => e.t === "agent.snapshot").length;
+        session.updateFromHerdr({
+          agent: "claude",
+          sessionId: "sess-target-2",
+          status: "working",
+          cwd,
+          paneId: "pane-s1",
+          tabId: "tab-s1",
+          workspaceId: "ws-1",
+          title: "claude",
+          stateChangeSeq: 2,
+        });
+        await session.pollTranscriptNow();
+        expect(tc.instance!.sent.filter((e) => e.t === "agent.snapshot")).toHaveLength(snapsBeforeMissingRotate);
+
+        // Now sess-target-2.jsonl appears -> pollTranscriptNow detects mismatch and rotates to sess-target-2.jsonl
+        const targetPath2 = path.join(claudeDir, "sess-target-2.jsonl");
+        fs.writeFileSync(
+          targetPath2,
+          JSON.stringify({
+            uuid: "u-t2",
+            timestamp: "2026-12-06T21:05:00Z",
+            type: "user",
+            message: { role: "user", content: "Target session two" },
+          }) + "\n",
+        );
+        await session.pollTranscriptNow();
+        const snap2 = tc.instance!.sent.filter((e) => e.t === "agent.snapshot").at(-1);
+        expect(((snap2?.d as any)?.entries as any[]).some((e) => e.msg?.content?.[0]?.text === "Target session two")).toBe(true);
+      } finally {
+        session.stop();
+      }
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves sessionId when next.sessionId is null and updates this.info before syncing transcript reader", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "rp-bridge-jd-s2-"));
+    try {
+      const cwd1 = path.join(home, "repo-alpha");
+      const cwd2 = path.join(home, "repo-beta");
+      fs.mkdirSync(cwd1, { recursive: true });
+      fs.mkdirSync(cwd2, { recursive: true });
+
+      const slug1 = path.resolve(cwd1).replace(/[^a-zA-Z0-9]/g, "-");
+      const slug2 = path.resolve(cwd2).replace(/[^a-zA-Z0-9]/g, "-");
+      const dir1 = path.join(home, ".claude", "projects", slug1);
+      const dir2 = path.join(home, ".claude", "projects", slug2);
+      fs.mkdirSync(dir1, { recursive: true });
+      fs.mkdirSync(dir2, { recursive: true });
+
+      fs.writeFileSync(
+        path.join(dir1, "sess-keep.jsonl"),
+        JSON.stringify({
+          uuid: "u-a",
+          timestamp: "2026-12-06T22:00:00Z",
+          type: "user",
+          message: { role: "user", content: "Alpha workspace task" },
+        }) + "\n",
+      );
+      fs.writeFileSync(
+        path.join(dir2, "sess-keep.jsonl"),
+        JSON.stringify({
+          uuid: "u-b",
+          timestamp: "2026-12-06T22:01:00Z",
+          type: "user",
+          message: { role: "user", content: "Beta workspace task" },
+        }) + "\n",
+      );
+
+      const cfg: RpConfig = { ...DEFAULT_CONFIG, relayUrl: "https://relay.example.com", machineId: "m1", machineToken: "tok" };
+      const tc = { instance: null as FakeTransport | null };
+      const session = new BridgedAgentSession(
+        {
+          agent: "claude",
+          sessionId: "sess-keep",
+          status: "working",
+          cwd: cwd1,
+          paneId: "pane-s2",
+          tabId: "tab-s2",
+          workspaceId: "ws-1",
+          title: "claude",
+          stateChangeSeq: 1,
+        },
+        {
+          relayUrl: "https://relay.example.com",
+          machineId: "m1",
+          token: "tok",
+          cfg,
+          herdrSession: null,
+          runner: async () => ({ code: 0, stdout: "{}", stderr: "" }),
+          connectionFactory: (opts) =>
+            new Connection({
+              ...opts,
+              transportFactory: (_name, handlers) => {
+                const ft = new FakeTransport("ws", handlers);
+                tc.instance = ft;
+                return ft;
+              },
+            }),
+          homeDir: home,
+          activePollIntervalMs: 60_000,
+        },
+      );
+
+      try {
+        tc.instance!.open();
+        tc.instance!.receive({
+          v: 1,
+          id: "w-s2",
+          t: "agent.welcome",
+          ts: Date.now(),
+          d: { serverTime: Date.now(), lastSeq: null, pendingAnswers: [] },
+        });
+
+        const sentBeforeUpdate = tc.instance!.sent.length;
+        // next.sessionId is null while cwd changes to cwd2 -> must preserve "sess-keep" and use cwd2 during snapshot/name sync
+        session.updateFromHerdr({
+          agent: "claude",
+          sessionId: null,
+          status: "working",
+          cwd: cwd2,
+          paneId: "pane-s2",
+          tabId: "tab-s2",
+          workspaceId: "ws-1",
+          title: "claude",
+          stateChangeSeq: 2,
+        });
+
+        expect(session.conversationId).toBe("sess-keep");
+        expect(session.discoveredInfo.sessionId).toBe("sess-keep");
+        expect(session.discoveredInfo.cwd).toBe(cwd2);
+
+        const afterUpdate = tc.instance!.sent.slice(sentBeforeUpdate);
+        const nameEvent = afterUpdate.find(
+          (e) => e.t === "agent.event" && (e.d as any).e?.type === "session_info_changed",
+        );
+        expect((nameEvent?.d as any)?.e?.name).toBe("repo-beta · Beta workspace task");
+      } finally {
+        session.stop();
+      }
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }

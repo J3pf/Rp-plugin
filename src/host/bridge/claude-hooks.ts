@@ -59,6 +59,11 @@ export async function runClaudeHook(
     return toClaudeHookOutput({ decision: "ask", reason: "RP: tool name not identified; confirm in terminal" });
   }
 
+  const mode = cfg.gate.mode === "auto-detect" ? "dangerous" : cfg.gate.mode;
+  if (mode === "off") {
+    return toClaudeHookOutput({ decision: "ask" });
+  }
+
   const rawToolName = rec.tool_name.trim();
   if (rawToolName !== "Bash") {
     return toClaudeHookOutput({ decision: "allow" });
@@ -71,11 +76,6 @@ export async function runClaudeHook(
   const command = toolInput && typeof toolInput.command === "string" ? toolInput.command.trim() : "";
   if (!command) {
     return toClaudeHookOutput({ decision: "ask", reason: "RP: command not identified; confirm in terminal" });
-  }
-
-  const mode = cfg.gate.mode === "auto-detect" ? "dangerous" : cfg.gate.mode;
-  if (mode === "off") {
-    return toClaudeHookOutput({ decision: "ask" });
   }
 
   const patterns = compilePatterns(cfg.gate.dangerousPatterns);
@@ -110,13 +110,10 @@ export async function runClaudeHook(
   return toClaudeHookOutput(decision);
 }
 
-function isRpClaudeHookEntry(entry: unknown): boolean {
-  if (!entry || typeof entry !== "object") return false;
-  const hooks = (entry as Record<string, unknown>).hooks;
-  if (!Array.isArray(hooks)) return false;
-  return hooks.some(
-    (h) => h && typeof h === "object" && typeof (h as Record<string, unknown>).command === "string" && ((h as Record<string, unknown>).command as string).includes(CLAUDE_HOOK_MARKER),
-  );
+function isRpClaudeHookItem(item: unknown): boolean {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+  const cmd = (item as Record<string, unknown>).command;
+  return typeof cmd === "string" && cmd.includes(CLAUDE_HOOK_MARKER);
 }
 
 /**
@@ -164,13 +161,34 @@ export function installClaudeHooks(
     ],
   };
 
-  const existingIdx = existingPre.findIndex(isRpClaudeHookEntry);
-  if (existingIdx >= 0) {
-    existingPre[existingIdx] = rpEntry;
-  } else {
-    existingPre.push(rpEntry);
+  const nextPre: unknown[] = [];
+  let rpPlaced = false;
+  for (const rawEntry of existingPre) {
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+      nextPre.push(rawEntry);
+      continue;
+    }
+    const entry = rawEntry as Record<string, unknown>;
+    if (!Array.isArray(entry.hooks)) {
+      nextPre.push(rawEntry);
+      continue;
+    }
+    if (!entry.hooks.some(isRpClaudeHookItem)) {
+      nextPre.push(rawEntry);
+      continue;
+    }
+    const remainingHooks = entry.hooks.filter((h) => !isRpClaudeHookItem(h));
+    if (remainingHooks.length > 0) {
+      nextPre.push({ ...entry, hooks: remainingHooks });
+    } else if (!rpPlaced && entry.matcher === "Bash") {
+      nextPre.push(rpEntry);
+      rpPlaced = true;
+    }
   }
-  hooksObj.PreToolUse = existingPre;
+  if (!rpPlaced) {
+    nextPre.push(rpEntry);
+  }
+  hooksObj.PreToolUse = nextPre;
   current.hooks = hooksObj;
 
   atomicWriteFileSync(settingsFile, JSON.stringify(current, null, 2) + "\n", 0o600);

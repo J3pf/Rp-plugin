@@ -37,6 +37,10 @@ export async function runClaudeHook(cfg, stdinText, sockPath = gateSocketPath())
     if (typeof rec.tool_name !== "string" || !rec.tool_name.trim()) {
         return toClaudeHookOutput({ decision: "ask", reason: "RP: tool name not identified; confirm in terminal" });
     }
+    const mode = cfg.gate.mode === "auto-detect" ? "dangerous" : cfg.gate.mode;
+    if (mode === "off") {
+        return toClaudeHookOutput({ decision: "ask" });
+    }
     const rawToolName = rec.tool_name.trim();
     if (rawToolName !== "Bash") {
         return toClaudeHookOutput({ decision: "allow" });
@@ -47,10 +51,6 @@ export async function runClaudeHook(cfg, stdinText, sockPath = gateSocketPath())
     const command = toolInput && typeof toolInput.command === "string" ? toolInput.command.trim() : "";
     if (!command) {
         return toClaudeHookOutput({ decision: "ask", reason: "RP: command not identified; confirm in terminal" });
-    }
-    const mode = cfg.gate.mode === "auto-detect" ? "dangerous" : cfg.gate.mode;
-    if (mode === "off") {
-        return toClaudeHookOutput({ decision: "ask" });
     }
     const patterns = compilePatterns(cfg.gate.dangerousPatterns);
     const dec = decide(mode, cfg.gate, patterns, "bash", { command });
@@ -76,13 +76,11 @@ export async function runClaudeHook(cfg, stdinText, sockPath = gateSocketPath())
     }, sockPath);
     return toClaudeHookOutput(decision);
 }
-function isRpClaudeHookEntry(entry) {
-    if (!entry || typeof entry !== "object")
+function isRpClaudeHookItem(item) {
+    if (!item || typeof item !== "object" || Array.isArray(item))
         return false;
-    const hooks = entry.hooks;
-    if (!Array.isArray(hooks))
-        return false;
-    return hooks.some((h) => h && typeof h === "object" && typeof h.command === "string" && h.command.includes(CLAUDE_HOOK_MARKER));
+    const cmd = item.command;
+    return typeof cmd === "string" && cmd.includes(CLAUDE_HOOK_MARKER);
 }
 /**
  * Install or update the RemotePi PreToolUse Bash hook inside `~/.claude/settings.json`
@@ -120,14 +118,35 @@ export function installClaudeHooks(nodePath, scriptPath, home = os.homedir(), pl
             },
         ],
     };
-    const existingIdx = existingPre.findIndex(isRpClaudeHookEntry);
-    if (existingIdx >= 0) {
-        existingPre[existingIdx] = rpEntry;
+    const nextPre = [];
+    let rpPlaced = false;
+    for (const rawEntry of existingPre) {
+        if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+            nextPre.push(rawEntry);
+            continue;
+        }
+        const entry = rawEntry;
+        if (!Array.isArray(entry.hooks)) {
+            nextPre.push(rawEntry);
+            continue;
+        }
+        if (!entry.hooks.some(isRpClaudeHookItem)) {
+            nextPre.push(rawEntry);
+            continue;
+        }
+        const remainingHooks = entry.hooks.filter((h) => !isRpClaudeHookItem(h));
+        if (remainingHooks.length > 0) {
+            nextPre.push({ ...entry, hooks: remainingHooks });
+        }
+        else if (!rpPlaced && entry.matcher === "Bash") {
+            nextPre.push(rpEntry);
+            rpPlaced = true;
+        }
     }
-    else {
-        existingPre.push(rpEntry);
+    if (!rpPlaced) {
+        nextPre.push(rpEntry);
     }
-    hooksObj.PreToolUse = existingPre;
+    hooksObj.PreToolUse = nextPre;
     current.hooks = hooksObj;
     atomicWriteFileSync(settingsFile, JSON.stringify(current, null, 2) + "\n", 0o600);
     return settingsFile;

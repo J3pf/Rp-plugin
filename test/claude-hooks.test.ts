@@ -237,4 +237,97 @@ describe("Claude Code PreToolUse hook", () => {
     expect(() => installClaudeHooks("/usr/bin/node", "/opt/rp/main.js", home, "linux")).toThrow();
     expect(fs.readFileSync(settingsFile, "utf8")).toBe("{corrupt json");
   });
+
+  it("preserves co-located non-RP user hooks in the same PreToolUse entry across repeated installs", () => {
+    const home = makeTmp("rp-claude-colocated-");
+    const claudeDir = path.join(home, ".claude");
+    fs.mkdirSync(claudeDir, { recursive: true });
+    const settingsFile = path.join(claudeDir, "settings.json");
+
+    const userBashHook = { type: "command", command: "/usr/local/bin/audit-bash.sh", timeout: 30 };
+    const userSharedHook = { type: "command", command: "/usr/local/bin/audit-all.sh" };
+    const staleRpHook = {
+      type: "command",
+      command: "'/old/node' '/old/main.js' claude-hook PreToolUse",
+      timeout: 180,
+    };
+
+    const initial = {
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: "Bash",
+            customFlag: true,
+            hooks: [userBashHook, staleRpHook],
+          },
+          {
+            matcher: "Bash|Write",
+            hooks: [staleRpHook, userSharedHook],
+          },
+        ],
+      },
+    };
+    fs.writeFileSync(settingsFile, JSON.stringify(initial, null, 2));
+
+    installClaudeHooks("/usr/bin/node", "/opt/rp/v1/main.js", home, "linux");
+    const after1 = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
+    expect(after1.hooks.PreToolUse).toHaveLength(3);
+    expect(after1.hooks.PreToolUse[0]).toEqual({
+      matcher: "Bash",
+      customFlag: true,
+      hooks: [userBashHook],
+    });
+    expect(after1.hooks.PreToolUse[1]).toEqual({
+      matcher: "Bash|Write",
+      hooks: [userSharedHook],
+    });
+    expect(after1.hooks.PreToolUse[2]).toMatchObject({
+      matcher: "Bash",
+      hooks: [{ type: "command", command: "'/usr/bin/node' '/opt/rp/v1/main.js' claude-hook PreToolUse" }],
+    });
+
+    // Repeated install remains idempotent and preserves all non-RP user hooks
+    installClaudeHooks("/usr/bin/node", "/opt/rp/v2/main.js", home, "linux");
+    const after2 = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
+    expect(after2.hooks.PreToolUse).toHaveLength(3);
+    expect(after2.hooks.PreToolUse[0]).toEqual(after1.hooks.PreToolUse[0]);
+    expect(after2.hooks.PreToolUse[1]).toEqual(after1.hooks.PreToolUse[1]);
+    expect(after2.hooks.PreToolUse[2]).toMatchObject({
+      matcher: "Bash",
+      hooks: [{ type: "command", command: "'/usr/bin/node' '/opt/rp/v2/main.js' claude-hook PreToolUse" }],
+    });
+  });
+
+  it("fails closed to ask for non-Bash and Bash tools when gate mode is off", async () => {
+    const offCfg = makeCfg({
+      gate: {
+        ...DEFAULT_CONFIG.gate,
+        mode: "off",
+      },
+    });
+
+    const readRes = await runClaudeHook(
+      offCfg,
+      JSON.stringify({ session_id: "claude-off-1", tool_name: "Read", tool_input: { file_path: "/tmp/a.ts" } }),
+      "/nonexistent/rp-gate.sock",
+    );
+    expect(readRes).toEqual({
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "ask",
+      },
+    });
+
+    const bashRes = await runClaudeHook(
+      offCfg,
+      JSON.stringify({ session_id: "claude-off-1", tool_name: "Bash", tool_input: { command: "git status" } }),
+      "/nonexistent/rp-gate.sock",
+    );
+    expect(bashRes).toEqual({
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "ask",
+      },
+    });
+  });
 });

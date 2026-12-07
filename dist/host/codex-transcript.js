@@ -6,7 +6,7 @@ import { truncateBytes } from "../shared/util.js";
 import { extractSessionTopic, parseAgyArgs, readTranscriptChunk, summarizeAgyToolTask, toNonNegInt, } from "./bridge/agy-normalize.js";
 import { CODEX_DEFAULT_WINDOW } from "./bridge/external-metadata.js";
 import { attachUploadedMediaToEntries, buildBoundedTranscriptSnapshot, collectMarkdownImageBlocks, collectMobileAttachmentImageBlocks, } from "./bridge/transcript-reader.js";
-const CODEX_ERROR_EXIT_RE = /(?:Process exited with code|exit code:)\s*[1-9]\d*\b|"exit_code"\s*:\s*[1-9]\d*\b/i;
+const CODEX_EXIT_HEADER_RE = /^(?:Process exited with code|Command finished with exit code:|Exit code:)\s*(-?\d+)\b/im;
 /** Extract the first file path referenced in a Codex V4A or unified diff patch. */
 export function extractCodexPatchPath(rawPatch) {
     if (!rawPatch)
@@ -199,7 +199,34 @@ function extractToolOutputText(rawOutput) {
 function isCodexToolOutputError(payload, rawOut) {
     if (payload.is_error === true)
         return true;
-    return CODEX_ERROR_EXIT_RE.test(rawOut);
+    const trimmed = rawOut.trim();
+    if (trimmed.startsWith("{")) {
+        try {
+            const parsed = JSON.parse(trimmed);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                const meta = parsed.metadata && typeof parsed.metadata === "object" && !Array.isArray(parsed.metadata)
+                    ? parsed.metadata
+                    : null;
+                const exitCode = meta && typeof meta.exit_code === "number"
+                    ? meta.exit_code
+                    : typeof parsed.exit_code === "number"
+                        ? parsed.exit_code
+                        : null;
+                if (exitCode !== null && Number.isFinite(exitCode)) {
+                    return exitCode !== 0;
+                }
+            }
+        }
+        catch {
+            /* fall through to anchored text header inspection */
+        }
+    }
+    const headerSection = rawOut.split(/^Output:\r?$/m, 1)[0] ?? rawOut;
+    const match = CODEX_EXIT_HEADER_RE.exec(headerSection);
+    if (!match?.[1])
+        return false;
+    const exitCode = Number.parseInt(match[1], 10);
+    return Number.isFinite(exitCode) && exitCode !== 0;
 }
 /**
  * Stateful incremental reader for a Codex CLI `rollout-*.jsonl` transcript file.

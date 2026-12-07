@@ -710,4 +710,114 @@ describe("codex-transcript", () => {
     expect(mediaEv).toMatchObject({ type: "message_end" });
     expect(((mediaEv as any).message.content as any[]).some((b) => b.type === "image_ref" && b.blobId === "blob_codex_1")).toBe(true);
   });
+
+  it("parses structured JSON exit_code and anchored exit headers without false positives on exit-0 stdout or misses on negative exit codes", () => {
+    const filePath = makeTranscriptPath("exit-codes.jsonl");
+    fs.writeFileSync(
+      filePath,
+      jsonl([
+        // Exit 0 command whose stdout contains "exit code: 1" and "Process exited with code 2"
+        {
+          timestamp: 1_700_000_000_000,
+          type: "response_item",
+          payload: { type: "function_call", call_id: "ok_plain", name: "exec_command", arguments: '{"cmd":"grep exit"}' },
+        },
+        {
+          timestamp: 1_700_000_000_100,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "ok_plain",
+            output: "Process exited with code 0\nOutput:\nsome log line with exit code: 1\nProcess exited with code 2",
+          },
+        },
+        // Exit 0 structured JSON whose output string contains exit code: 1
+        {
+          timestamp: 1_700_000_000_200,
+          type: "response_item",
+          payload: { type: "function_call", call_id: "ok_json", name: "exec_command", arguments: '{"cmd":"echo"}' },
+        },
+        {
+          timestamp: 1_700_000_000_300,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "ok_json",
+            output: JSON.stringify({ output: "exit code: 1\nProcess exited with code 1", metadata: { exit_code: 0 } }),
+          },
+        },
+        // Plain output without exit header mentioning exit code: 1 inline
+        {
+          timestamp: 1_700_000_000_400,
+          type: "response_item",
+          payload: { type: "function_call", call_id: "ok_inline", name: "exec_command", arguments: '{"cmd":"cat log"}' },
+        },
+        {
+          timestamp: 1_700_000_000_500,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "ok_inline",
+            output: "test fixture asserts exit code: 1 on invalid input",
+          },
+        },
+        // Negative exit code in anchored plain-text header (-15)
+        {
+          timestamp: 1_700_000_000_600,
+          type: "response_item",
+          payload: { type: "function_call", call_id: "err_neg_hdr", name: "exec_command", arguments: '{"cmd":"sleep 99"}' },
+        },
+        {
+          timestamp: 1_700_000_000_700,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "err_neg_hdr",
+            output: "Process exited with code -15\nOutput:\nTerminated",
+          },
+        },
+        // Negative exit code in structured JSON metadata (-1)
+        {
+          timestamp: 1_700_000_000_800,
+          type: "response_item",
+          payload: { type: "custom_tool_call", call_id: "err_neg_json", name: "apply_patch", input: "*** Begin Patch\n*** End Patch" },
+        },
+        {
+          timestamp: 1_700_000_000_900,
+          type: "response_item",
+          payload: {
+            type: "custom_tool_call_output",
+            call_id: "err_neg_json",
+            output: JSON.stringify({ output: "killed", metadata: { exit_code: -1 } }),
+          },
+        },
+        // Anchored "Exit code: -9" header
+        {
+          timestamp: 1_700_000_001_000,
+          type: "response_item",
+          payload: { type: "function_call", call_id: "err_exit_colon", name: "exec_command", arguments: '{"cmd":"kill -9 $$"}' },
+        },
+        {
+          timestamp: 1_700_000_001_100,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "err_exit_colon",
+            output: "Exit code: -9\nWall time: 0.1s\nOutput:\nKilled",
+          },
+        },
+      ]),
+    );
+
+    const reader = new CodexTranscriptReader(filePath);
+    const ends = reader.pollNewEvents().filter((e) => e.type === "tool_execution_end");
+    expect(ends.map((e) => ({ id: e.toolCallId, isError: e.isError }))).toEqual([
+      { id: "ok_plain", isError: false },
+      { id: "ok_json", isError: false },
+      { id: "ok_inline", isError: false },
+      { id: "err_neg_hdr", isError: true },
+      { id: "err_neg_json", isError: true },
+      { id: "err_exit_colon", isError: true },
+    ]);
+  });
 });

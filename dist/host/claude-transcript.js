@@ -24,7 +24,7 @@ function isClaudeCommandNoise(raw) {
     const trimmed = raw.trim();
     if (!trimmed)
         return true;
-    if (/^<(?:command-name|local-command-stdout|local-command-stderr|local-command-caveat)\b/i.test(trimmed)) {
+    if (/^<(?:command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)\b/i.test(trimmed)) {
         const stripped = trimmed.replace(CLAUDE_CMD_TAG_RE, "").trim();
         if (!stripped)
             return true;
@@ -392,12 +392,14 @@ export class ClaudeTranscriptReader {
             }
         }
     }
-    emitUserText(rawText, eid, rawTs, isRedacted, outEvents) {
+    emitUserText(rawText, eid, rawTs, isRedacted, outEvents, settleOrphaned = true) {
         if (isClaudeCommandNoise(rawText))
             return;
         const trimmed = rawText.trim();
         const at = this.nextTimestamp(rawTs);
-        this.settleOrphanedSyncWork(at, isRedacted, outEvents);
+        if (settleOrphaned) {
+            this.settleOrphanedSyncWork(at, isRedacted, outEvents);
+        }
         if (!this.lastTopic) {
             this.lastTopic = extractSessionTopic(trimmed);
         }
@@ -422,6 +424,8 @@ export class ClaudeTranscriptReader {
         }
         if (!Array.isArray(content))
             return;
+        const toolResultBlocks = [];
+        const textBlocks = [];
         for (let bi = 0; bi < content.length; bi++) {
             const rawBlock = content[bi];
             if (!rawBlock || typeof rawBlock !== "object")
@@ -429,66 +433,73 @@ export class ClaudeTranscriptReader {
             const block = rawBlock;
             if (block.type === "tool_result") {
                 const toolCallId = typeof block.tool_use_id === "string" ? block.tool_use_id.trim() : "";
-                if (!toolCallId)
-                    continue;
-                const pending = this.pendingTools.get(toolCallId);
-                if (pending) {
-                    this.pendingTools.delete(toolCallId);
-                }
-                const toolName = pending?.name ?? "tool";
-                const isError = block.is_error === true;
-                const rawText = extractToolResultText(block.content);
-                const { text, truncated } = truncateBytes(rawText, LIMITS.resultMaxBytes);
-                const resultObj = {
-                    content: [{ type: "text", text }],
-                    ...(truncated ? { truncated: true } : {}),
-                };
-                const at = this.nextTimestamp(entry.timestamp);
-                const durationMs = safeDurationMs(pending?.at, at);
-                const entryMsg = {
-                    role: "toolResult",
-                    toolCallId,
-                    toolName,
-                    isError,
-                    ...(isRedacted ? {} : { content: resultObj.content }),
-                };
-                this.entries.push({ eid: `claude:${baseId}:tr:${bi}`, kind: "tool_result", at, msg: entryMsg });
-                outEvents.push({
-                    type: "tool_execution_end",
-                    toolCallId,
-                    toolName,
-                    isError,
-                    ...(durationMs !== undefined ? { durationMs } : {}),
-                    ...(isRedacted ? {} : { result: resultObj, ...(truncated ? { truncated: true } : {}) }),
-                });
-                const sub = this.subagents.get(toolCallId);
-                if (sub && sub.status === "running") {
-                    const subDuration = safeDurationMs(sub.startedAt, at);
-                    const trimmedOut = rawText.trim();
-                    const nextSub = {
-                        ...sub,
-                        label: isRedacted ? "[redacted]" : sub.label,
-                        status: isError ? "error" : "completed",
-                        endedAt: at,
-                        ...(subDuration !== undefined ? { durationMs: subDuration } : {}),
-                        ...(isRedacted || !trimmedOut
-                            ? {}
-                            : isError
-                                ? { error: truncateBytes(trimmedOut, MAX_SUBAGENT_RESULT_BYTES).text }
-                                : { result: truncateBytes(trimmedOut, MAX_SUBAGENT_RESULT_BYTES).text }),
-                    };
-                    if (isRedacted) {
-                        delete nextSub.thinking;
-                        delete nextSub.result;
-                        delete nextSub.error;
-                    }
-                    this.setSubagent(toolCallId, nextSub);
-                    outEvents.push(this.cloneSubagent(nextSub, isRedacted));
+                if (toolCallId) {
+                    toolResultBlocks.push({ bi, block, toolCallId });
                 }
             }
             else if (block.type === "text" && typeof block.text === "string") {
-                this.emitUserText(block.text, `claude:${baseId}:txt:${bi}`, entry.timestamp, isRedacted, outEvents);
+                textBlocks.push({ bi, text: block.text });
             }
+        }
+        for (const { bi, block, toolCallId } of toolResultBlocks) {
+            const pending = this.pendingTools.get(toolCallId);
+            if (pending) {
+                this.pendingTools.delete(toolCallId);
+            }
+            const toolName = pending?.name ?? "tool";
+            const isError = block.is_error === true;
+            const rawText = extractToolResultText(block.content);
+            const { text, truncated } = truncateBytes(rawText, LIMITS.resultMaxBytes);
+            const resultObj = {
+                content: [{ type: "text", text }],
+                ...(truncated ? { truncated: true } : {}),
+            };
+            const at = this.nextTimestamp(entry.timestamp);
+            const durationMs = safeDurationMs(pending?.at, at);
+            const entryMsg = {
+                role: "toolResult",
+                toolCallId,
+                toolName,
+                isError,
+                ...(isRedacted ? {} : { content: resultObj.content }),
+            };
+            this.entries.push({ eid: `claude:${baseId}:tr:${bi}`, kind: "tool_result", at, msg: entryMsg });
+            outEvents.push({
+                type: "tool_execution_end",
+                toolCallId,
+                toolName,
+                isError,
+                ...(durationMs !== undefined ? { durationMs } : {}),
+                ...(isRedacted ? {} : { result: resultObj, ...(truncated ? { truncated: true } : {}) }),
+            });
+            const sub = this.subagents.get(toolCallId);
+            if (sub && sub.status === "running") {
+                const subDuration = safeDurationMs(sub.startedAt, at);
+                const trimmedOut = rawText.trim();
+                const nextSub = {
+                    ...sub,
+                    label: isRedacted ? "[redacted]" : sub.label,
+                    status: isError ? "error" : "completed",
+                    endedAt: at,
+                    ...(subDuration !== undefined ? { durationMs: subDuration } : {}),
+                    ...(isRedacted || !trimmedOut
+                        ? {}
+                        : isError
+                            ? { error: truncateBytes(trimmedOut, MAX_SUBAGENT_RESULT_BYTES).text }
+                            : { result: truncateBytes(trimmedOut, MAX_SUBAGENT_RESULT_BYTES).text }),
+                };
+                if (isRedacted) {
+                    delete nextSub.thinking;
+                    delete nextSub.result;
+                    delete nextSub.error;
+                }
+                this.setSubagent(toolCallId, nextSub);
+                outEvents.push(this.cloneSubagent(nextSub, isRedacted));
+            }
+        }
+        const settleOrphaned = toolResultBlocks.length === 0;
+        for (const { bi, text } of textBlocks) {
+            this.emitUserText(text, `claude:${baseId}:txt:${bi}`, entry.timestamp, isRedacted, outEvents, settleOrphaned);
         }
     }
     handleAssistantEntry(entry, baseId, isRedacted, outEvents) {

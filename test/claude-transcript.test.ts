@@ -793,4 +793,145 @@ describe("ClaudeTranscriptReader", () => {
     expect(byId.get("sub_bg_keep")).toMatchObject({ status: "running" });
     expect(events.some((e) => e.type === "subagent_update" && e.taskId === "sub_sync_orphan" && e.status === "stopped")).toBe(true);
   });
+
+  it("processes tool_result blocks before companion text without evicting sibling pending tools or stopping running subagents", () => {
+    const tPath = makeTempTranscript("mixed-user-blocks.jsonl");
+    writeJsonl(tPath, [
+      {
+        type: "assistant",
+        uuid: "a-par-1",
+        timestamp: "2026-12-06T17:00:00.000Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "tool_bash_1", name: "Bash", input: { command: "npm run lint" } },
+            {
+              type: "tool_use",
+              id: "sub_sync_1",
+              name: "Agent",
+              input: { subagent_type: "worker", description: "Check routes", prompt: "Inspect routes" },
+            },
+            {
+              type: "tool_use",
+              id: "sub_sync_2",
+              name: "Agent",
+              input: { subagent_type: "worker", description: "Check auth", prompt: "Inspect auth" },
+            },
+          ],
+        },
+      },
+      // User entry where companion text precedes tool_result blocks AND sub_sync_2 is still pending
+      {
+        type: "user",
+        uuid: "u-mixed-1",
+        timestamp: "2026-12-06T17:00:05.000Z",
+        message: {
+          role: "user",
+          content: [
+            { type: "text", text: "Also double-check edge cases once done" },
+            { type: "tool_result", tool_use_id: "tool_bash_1", content: "Lint passed" },
+            { type: "tool_result", tool_use_id: "sub_sync_1", content: "Routes verified" },
+          ],
+        },
+      },
+    ]);
+
+    const reader = new ClaudeTranscriptReader(tPath);
+    const snap = reader.readSnapshot();
+
+    const bashEnd = snap.events.find((e) => e.type === "tool_execution_end" && e.toolCallId === "tool_bash_1");
+    expect(bashEnd).toMatchObject({
+      type: "tool_execution_end",
+      toolCallId: "tool_bash_1",
+      toolName: "bash",
+      isError: false,
+    });
+    expect(typeof bashEnd?.durationMs).toBe("number");
+
+    const byId = new Map(reader.getSubagents().map((s) => [s.taskId, s]));
+    expect(byId.get("sub_sync_1")).toMatchObject({ status: "completed", result: "Routes verified" });
+    // Sibling subagent whose tool_result has not arrived yet must remain running
+    expect(byId.get("sub_sync_2")).toMatchObject({ status: "running" });
+    expect(reader.hasRunningSubagents()).toBe(true);
+    expect(reader.getActiveTask()).toBe("Subagent: Check auth");
+
+    // Subsequent tool_result for sibling sub_sync_2 completes cleanly
+    appendJsonl(tPath, [
+      {
+        type: "user",
+        uuid: "u-mixed-2",
+        timestamp: "2026-12-06T17:00:08.000Z",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "sub_sync_2", content: "Auth verified" }],
+        },
+      },
+    ]);
+    const events2 = reader.pollNewEvents();
+    expect(events2.some((e) => e.type === "subagent_update" && e.taskId === "sub_sync_2" && e.status === "completed")).toBe(true);
+    expect(reader.hasRunningSubagents()).toBe(false);
+    expect(reader.getActiveTask()).toBeNull();
+
+    // Pure array-text user entry (no tool_result) still settles orphaned sync subagents
+    appendJsonl(tPath, [
+      {
+        type: "assistant",
+        uuid: "a-par-2",
+        timestamp: "2026-12-06T17:00:10.000Z",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "sub_sync_orphan_arr",
+              name: "Agent",
+              input: { subagent_type: "worker", description: "Orphan array", prompt: "Work" },
+            },
+          ],
+        },
+      },
+      {
+        type: "user",
+        uuid: "u-pure-arr",
+        timestamp: "2026-12-06T17:00:12.000Z",
+        message: {
+          role: "user",
+          content: [{ type: "text", text: "Cancel that and move on" }],
+        },
+      },
+    ]);
+    reader.pollNewEvents();
+    const afterPure = new Map(reader.getSubagents().map((s) => [s.taskId, s]));
+    expect(afterPure.get("sub_sync_orphan_arr")).toMatchObject({ status: "stopped" });
+  });
+
+  it("filters Claude command noise starting with command-message or command-args tags", () => {
+    const tPath = makeTempTranscript("cmd-noise.jsonl");
+    writeJsonl(tPath, [
+      {
+        type: "user",
+        uuid: "u-noise-msg",
+        timestamp: "2026-12-06T18:00:00.000Z",
+        message: { role: "user", content: "<command-message>compact</command-message>\n<command-args></command-args>" },
+      },
+      {
+        type: "user",
+        uuid: "u-noise-args",
+        timestamp: "2026-12-06T18:00:01.000Z",
+        message: { role: "user", content: "<command-args>--verbose</command-args>" },
+      },
+      {
+        type: "user",
+        uuid: "u-real-prompt",
+        timestamp: "2026-12-06T18:00:02.000Z",
+        message: { role: "user", content: "Summarize recent changes" },
+      },
+    ]);
+
+    const reader = new ClaudeTranscriptReader(tPath);
+    const snap = reader.readSnapshot();
+    expect(snap.entries).toHaveLength(1);
+    expect((snap.entries[0]!.msg as any).content).toEqual([{ type: "text", text: "Summarize recent changes" }]);
+    expect(reader.getSessionTopic()).toBe("Summarize recent changes");
+  });
 });

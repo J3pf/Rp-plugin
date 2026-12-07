@@ -96,6 +96,27 @@ export function findClaudeProjectJsonl(cwd, sessionId, home) {
         const slug = resolvedCwd.replace(/[^a-zA-Z0-9]/g, "-");
         const projDir = path.join(home, ".claude", "projects", slug);
         const cached = claudeDirCache.get(cacheKey);
+        if (sessionId) {
+            if (!SAFE_CONV_ID_RE.test(sessionId)) {
+                return null;
+            }
+            if (cached && now - cached.checkedAt < EXTERNAL_DIR_SCAN_TTL_MS && cached.filePath !== null) {
+                if (statFileMeta(cached.filePath))
+                    return cached.filePath;
+            }
+            const candidate = path.join(projDir, `${sessionId}.jsonl`);
+            if (statFileMeta(candidate)) {
+                claudeDirCache.set(cacheKey, { filePath: candidate, dirMtimeMs: null, checkedAt: now });
+                return candidate;
+            }
+            const dirSt = fs.statSync(projDir, { throwIfNoEntry: false });
+            claudeDirCache.set(cacheKey, {
+                filePath: null,
+                dirMtimeMs: dirSt?.isDirectory() ? dirSt.mtimeMs : null,
+                checkedAt: now,
+            });
+            return null;
+        }
         if (cached && now - cached.checkedAt < EXTERNAL_DIR_SCAN_TTL_MS) {
             if (cached.filePath !== null) {
                 if (statFileMeta(cached.filePath))
@@ -112,13 +133,6 @@ export function findClaudeProjectJsonl(cwd, sessionId, home) {
         if (!dirSt?.isDirectory()) {
             claudeDirCache.set(cacheKey, { filePath: null, dirMtimeMs: null, checkedAt: now });
             return null;
-        }
-        if (sessionId && SAFE_CONV_ID_RE.test(sessionId)) {
-            const candidate = path.join(projDir, `${sessionId}.jsonl`);
-            if (statFileMeta(candidate)) {
-                claudeDirCache.set(cacheKey, { filePath: candidate, dirMtimeMs: dirSt.mtimeMs, checkedAt: now });
-                return candidate;
-            }
         }
         const files = fs
             .readdirSync(projDir)
@@ -646,17 +660,24 @@ function readAgyFallbackModel(home) {
     }
     return null;
 }
+function normalizeKnownTranscriptModel(options) {
+    const raw = options?.knownTranscriptModel?.trim() || null;
+    if (!raw || raw.toLowerCase() === "<synthetic>")
+        return null;
+    return raw;
+}
 export function readExternalAgentMetadata(agent, cwd, sessionId, terminalText = "", home = os.homedir(), options) {
+    const knownModel = normalizeKnownTranscriptModel(options);
     if (agent === "claude") {
         const { usage: fileUsage, model: fileModel } = readClaudeJsonlMetadata(cwd, sessionId, home);
         const usage = fileUsage ?? parseTerminalContextUsage(terminalText, CLAUDE_DEFAULT_WINDOW);
-        const modelId = fileModel ?? readClaudeFallbackModel(home) ?? "claude";
+        const modelId = knownModel ?? fileModel ?? readClaudeFallbackModel(home) ?? "claude";
         return { usage, model: { provider: "anthropic", id: modelId }, uncertain: false };
     }
     if (agent === "codex") {
         const { usage: fileUsage, model: fileModel } = readCodexJsonlMetadata(cwd, sessionId, home);
         const usage = fileUsage ?? parseTerminalContextUsage(terminalText, CODEX_DEFAULT_WINDOW);
-        const modelId = fileModel ?? readCodexConfigModel(home) ?? "codex";
+        const modelId = knownModel ?? fileModel ?? readCodexConfigModel(home) ?? "codex";
         return { usage, model: { provider: "openai", id: modelId }, uncertain: false };
     }
     if (agent === "agy") {
@@ -683,11 +704,18 @@ export function readExternalAgentModelWithState(agent, cwd, sessionId, home = os
         const fallback = readAgyFallbackModel(home);
         return { model: { provider: "google", id: fallback ?? "antigravity" }, uncertain };
     }
+    const knownModel = normalizeKnownTranscriptModel(options);
     if (agent === "claude") {
+        if (knownModel) {
+            return { model: { provider: "anthropic", id: knownModel }, uncertain: false };
+        }
         const { model: fileModel } = readClaudeJsonlMetadata(cwd, sessionId, home);
         return { model: { provider: "anthropic", id: fileModel ?? readClaudeFallbackModel(home) ?? "claude" }, uncertain: false };
     }
     if (agent === "codex") {
+        if (knownModel) {
+            return { model: { provider: "openai", id: knownModel }, uncertain: false };
+        }
         const { model: fileModel } = readCodexJsonlMetadata(cwd, sessionId, home);
         return { model: { provider: "openai", id: fileModel ?? readCodexConfigModel(home) ?? "codex" }, uncertain: false };
     }
