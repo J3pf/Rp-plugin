@@ -61,6 +61,7 @@ export class HostConnection {
         this.o.onLog?.(m);
     }
     start() {
+        this.discoverWorkspaces.warm(this.o.cfg, { redactContent: !!this.o.redactContent });
         void this.connect();
     }
     clearStabilityTimer() {

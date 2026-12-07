@@ -182,12 +182,7 @@ export async function discoverGentleWorkspaces(cfg, opts = {}) {
 export function createWorkspaceDiscoverer(ttlMs = 5_000) {
     let cached = null;
     let inFlight = null;
-    return async (cfg, opts = {}) => {
-        if (opts.redactContent)
-            return [];
-        const now = Date.now();
-        if (cached && now - cached.at < ttlMs)
-            return cached.items;
+    const refresh = (cfg, opts = {}) => {
         if (inFlight)
             return inFlight;
         inFlight = discoverGentleWorkspaces(cfg, opts)
@@ -195,10 +190,29 @@ export function createWorkspaceDiscoverer(ttlMs = 5_000) {
             cached = { at: Date.now(), items };
             return items;
         })
-            .catch(() => [])
+            .catch(() => cached?.items ?? [])
             .finally(() => {
             inFlight = null;
         });
         return inFlight;
     };
+    const fn = (async (cfg, opts = {}) => {
+        if (opts.redactContent)
+            return [];
+        const now = Date.now();
+        if (cached) {
+            if (now - cached.at >= ttlMs) {
+                // Stale-while-revalidate: return cached immediately and refresh in background.
+                void refresh(cfg, opts);
+            }
+            return cached.items;
+        }
+        return refresh(cfg, opts);
+    });
+    fn.warm = (cfg, opts = {}) => {
+        if (opts.redactContent)
+            return;
+        void refresh(cfg, opts);
+    };
+    return fn;
 }

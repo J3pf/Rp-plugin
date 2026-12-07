@@ -1,11 +1,21 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 export const YOLO_HOST_UI_CHANNEL = "gentle:yolo:host-ui";
 export const REVIEW_SERVICE_CHANNEL = "gentle:desktop:review-service";
 export const REVIEW_SERVICE_SCHEMA = "gentle-pi.desktop-review-service/v1";
 export const AGENTS_SERVICE_CHANNEL = "gentle:desktop:agents-service";
 export const AGENTS_SERVICE_SCHEMA = "gentle-pi.desktop-agents-service/v1";
+export const PROFILES_SERVICE_CHANNEL = "gentle:desktop:profiles-service";
+export const PROFILES_SERVICE_SCHEMA = "gentle-pi.desktop-profiles-service/v1";
 const DISCOVERY_TIMEOUT_MS = 150;
 const MAX_ERROR_CHARS = 500;
 const MAX_SUBAGENTS = 50;
+const MAX_PROFILES = 64;
+const MAX_PROFILE_NAME_CHARS = 128;
+const MAX_PROFILES_FILE_BYTES = 512 * 1024;
+const MAX_SESSIONS = 20;
+const MAX_SESSION_ID_CHARS = 256;
 const VALID_PERMISSION_MODES = new Set(["normal", "auto", "yolo", "super-yolo"]);
 const ACTIVE_TOOL_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 function safeDispose(service) {
@@ -140,6 +150,177 @@ function projectSubagentsRead(raw) {
     }
     return { available: true, items };
 }
+function readSavedProfilesSummary(env, homeDir) {
+    const candidates = [];
+    const cfgHome = env.GENTLE_SHELL_CONFIG_HOME?.trim();
+    if (cfgHome)
+        candidates.push(path.join(cfgHome, "profiles.json"));
+    const agentDir = env.PI_CODING_AGENT_DIR?.trim();
+    if (agentDir) {
+        candidates.push(path.join(path.dirname(agentDir), "config", "profiles.json"));
+        candidates.push(path.join(agentDir, "profiles.json"));
+    }
+    if (homeDir) {
+        candidates.push(path.join(homeDir, ".gentle-shell", "config", "profiles.json"));
+        candidates.push(path.join(homeDir, ".config", "gentle-ai", "profiles.json"));
+    }
+    for (const filePath of candidates) {
+        let st;
+        try {
+            st = fs.statSync(filePath);
+        }
+        catch {
+            continue;
+        }
+        if (!st.isFile() || st.size <= 0 || st.size > MAX_PROFILES_FILE_BYTES)
+            continue;
+        try {
+            const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+            if (!parsed || typeof parsed !== "object" || !parsed.profiles || typeof parsed.profiles !== "object" || Array.isArray(parsed.profiles)) {
+                continue;
+            }
+            const items = Object.keys(parsed.profiles)
+                .map((k) => k.trim())
+                .filter((k) => k.length > 0 && k.length <= MAX_PROFILE_NAME_CHARS)
+                .sort((a, b) => a.localeCompare(b))
+                .slice(0, MAX_PROFILES);
+            const active = typeof parsed.active === "string" && parsed.active.trim().length > 0 && parsed.active.trim().length <= MAX_PROFILE_NAME_CHARS
+                ? parsed.active.trim()
+                : null;
+            return { active, items };
+        }
+        catch {
+            continue;
+        }
+    }
+    return { active: null, items: [] };
+}
+function projectProfileNotes(raw) {
+    if (!Array.isArray(raw))
+        return [];
+    const out = [];
+    for (const item of raw) {
+        if (out.length >= 20)
+            break;
+        if (!item || typeof item !== "object")
+            continue;
+        const rec = item;
+        const level = rec.level === "warning" || rec.level === "error" ? rec.level : "info";
+        const text = typeof rec.text === "string" ? truncateStr(rec.text.trim(), 500) : "";
+        if (text)
+            out.push({ level, text });
+    }
+    return out;
+}
+function sessionProjectName(cwd) {
+    if (typeof cwd !== "string")
+        return "unknown";
+    const segments = cwd.split(/[\\/]+/).filter((s) => s.length > 0);
+    const last = segments[segments.length - 1];
+    if (!last || /^[A-Za-z]:$/.test(last))
+        return "unknown";
+    return truncateStr(last, 128);
+}
+function projectSessionItem(raw, currentId) {
+    if (!raw || typeof raw !== "object")
+        return null;
+    const r = raw;
+    if (typeof r.id !== "string" || !r.id.trim() || r.id.length > MAX_SESSION_ID_CHARS)
+        return null;
+    const modRaw = r.modified instanceof Date ? r.modified.getTime() : typeof r.modified === "number" ? r.modified : NaN;
+    if (!Number.isFinite(modRaw) || modRaw < 0)
+        return null;
+    const name = typeof r.name === "string" && r.name.trim().length > 0
+        ? truncateStr(r.name.replace(/\s+/g, " ").trim(), 200)
+        : undefined;
+    const firstMessage = typeof r.firstMessage === "string"
+        ? truncateStr(r.firstMessage.replace(/\s+/g, " ").trim(), 200)
+        : "";
+    const messageCount = safeNonNegInt(r.messageCount);
+    const item = {
+        id: r.id.trim(),
+        modified: modRaw,
+        firstMessage,
+        project: sessionProjectName(r.cwd),
+        current: r.id.trim() === currentId,
+    };
+    if (name)
+        item.name = name;
+    if (messageCount !== undefined)
+        item.messageCount = messageCount;
+    return item;
+}
+let cachedSessionManager;
+async function resolveSessionManager(override) {
+    if (override !== undefined)
+        return override;
+    if (cachedSessionManager !== undefined)
+        return cachedSessionManager;
+    try {
+        const mod = (await import("@earendil-works/pi-coding-agent"));
+        const sm = mod?.SessionManager;
+        if (sm && typeof sm.list === "function" && typeof sm.listAll === "function" && typeof sm.findById === "function") {
+            cachedSessionManager = sm;
+            return cachedSessionManager;
+        }
+    }
+    catch {
+        /* ignore */
+    }
+    cachedSessionManager = null;
+    return null;
+}
+function readSessionContext(context) {
+    if (!context || typeof context !== "object")
+        return null;
+    const ctx = context;
+    const mgr = ctx.sessionManager;
+    const call = (name) => {
+        if (!mgr || typeof mgr[name] !== "function")
+            return undefined;
+        try {
+            return mgr[name].call(mgr);
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const cwd = (typeof call("getCwd") === "string" ? call("getCwd") : undefined) ?? (typeof ctx.cwd === "string" ? ctx.cwd : "");
+    if (!cwd)
+        return null;
+    const sessionDir = typeof call("getSessionDir") === "string" ? call("getSessionDir") : undefined;
+    const currentId = typeof call("getSessionId") === "string" ? call("getSessionId") : "";
+    const switchSession = typeof ctx.switchSession === "function"
+        ? (sessionPath) => ctx.switchSession.call(ctx, sessionPath)
+        : undefined;
+    return { cwd, sessionDir, currentId, switchSession };
+}
+async function listSessionsState(context, scope, override) {
+    const sCtx = readSessionContext(context);
+    const sm = await resolveSessionManager(override);
+    if (!sCtx || !sm)
+        return { available: false, canSwitch: false, items: [] };
+    try {
+        const rawList = scope === "all" ? await sm.listAll(sCtx.sessionDir) : await sm.list(sCtx.cwd, sCtx.sessionDir);
+        const items = [];
+        if (Array.isArray(rawList)) {
+            for (const entry of rawList) {
+                const projected = projectSessionItem(entry, sCtx.currentId);
+                if (projected)
+                    items.push(projected);
+            }
+        }
+        items.sort((a, b) => b.modified - a.modified);
+        return {
+            available: true,
+            canSwitch: typeof sCtx.switchSession === "function",
+            items: items.slice(0, MAX_SESSIONS),
+        };
+    }
+    catch {
+        return { available: false, canSwitch: false, items: [] };
+    }
+}
 function isYoloUiAdapter(value) {
     if (!value || typeof value !== "object")
         return false;
@@ -165,6 +346,14 @@ function isAgentsService(value) {
     return (s.schema === AGENTS_SERVICE_SCHEMA &&
         typeof s.read === "function" &&
         typeof s.cancel === "function" &&
+        typeof s.dispose === "function");
+}
+function isProfilesService(value) {
+    if (!value || typeof value !== "object")
+        return false;
+    const s = value;
+    return (s.schema === PROFILES_SERVICE_SCHEMA &&
+        typeof s.apply === "function" &&
         typeof s.dispose === "function");
 }
 function discoverService(pi, context, channel, guard, timeoutMs = DISCOVERY_TIMEOUT_MS) {
@@ -228,6 +417,8 @@ export async function handleGentleControl(pi, context, req, opts) {
     const reqId = req.reqId;
     const action = req.action;
     const timeoutMs = opts.discoveryTimeoutMs ?? DISCOVERY_TIMEOUT_MS;
+    const env = opts.env ?? process.env;
+    const homeDir = opts.homeDir ?? os.homedir();
     if (opts.redactContent) {
         return {
             reqId,
@@ -238,13 +429,14 @@ export async function handleGentleControl(pi, context, req, opts) {
     }
     switch (action) {
         case "get_state": {
-            const [yoloAdapter, reviewService, agentsService] = await Promise.all([
+            const [yoloAdapter, reviewService, agentsService, profilesService] = await Promise.all([
                 discoverService(pi, context, YOLO_HOST_UI_CHANNEL, isYoloUiAdapter, timeoutMs),
                 discoverService(pi, context, REVIEW_SERVICE_CHANNEL, isReviewService, timeoutMs),
                 discoverService(pi, context, AGENTS_SERVICE_CHANNEL, isAgentsService, timeoutMs),
+                discoverService(pi, context, PROFILES_SERVICE_CHANNEL, isProfilesService, timeoutMs),
             ]);
             try {
-                const [permissions, review, subagents] = await Promise.all([
+                const [permissions, review, subagents, sessions] = await Promise.all([
                     (async () => {
                         if (!yoloAdapter)
                             return { available: false };
@@ -275,13 +467,21 @@ export async function handleGentleControl(pi, context, req, opts) {
                             return { available: false, items: [] };
                         }
                     })(),
+                    listSessionsState(context, "project", opts.sessionManager),
                 ]);
-                return { reqId, ok: true, action, permissions, review, subagents };
+                const savedProfiles = readSavedProfilesSummary(env, homeDir);
+                const profiles = {
+                    available: !!profilesService,
+                    active: savedProfiles.active,
+                    items: savedProfiles.items,
+                };
+                return { reqId, ok: true, action, permissions, review, subagents, profiles, sessions };
             }
             finally {
                 safeDispose(yoloAdapter);
                 safeDispose(reviewService);
                 safeDispose(agentsService);
+                safeDispose(profilesService);
             }
         }
         case "set_permission_mode": {
@@ -413,6 +613,147 @@ export async function handleGentleControl(pi, context, req, opts) {
             }
             finally {
                 safeDispose(service);
+            }
+        }
+        case "apply_profile": {
+            const profile = typeof req.profile === "string" ? req.profile.trim() : "";
+            if (!profile || profile.length > MAX_PROFILE_NAME_CHARS) {
+                return { reqId, ok: false, action, error: "Invalid profile name" };
+            }
+            const mode = req.profileMode === "default" ? "default" : "session";
+            const confirmation = typeof req.confirmation === "string" && req.confirmation.trim().length > 0
+                ? req.confirmation.trim().slice(0, 128)
+                : undefined;
+            const service = await discoverService(pi, context, PROFILES_SERVICE_CHANNEL, isProfilesService, timeoutMs);
+            if (!service) {
+                return {
+                    reqId,
+                    ok: false,
+                    action,
+                    profiles: { available: false, items: [] },
+                    error: "Profiles owner unavailable for this session",
+                };
+            }
+            try {
+                const raw = await service.apply({ profile, mode, ...(confirmation ? { confirmation } : {}) });
+                const saved = readSavedProfilesSummary(env, homeDir);
+                const profiles = {
+                    available: true,
+                    active: raw?.status === "applied" ? profile : saved.active,
+                    items: saved.items,
+                };
+                if (raw?.status === "confirmation_required") {
+                    const profileResult = {
+                        status: "confirmation_required",
+                        profile,
+                        mode,
+                        title: truncateStr(String(raw.title ?? "Confirm profile change"), 200),
+                        message: truncateStr(String(raw.message ?? ""), 1000),
+                        confirmation: truncateStr(String(raw.confirmation ?? ""), 128),
+                    };
+                    return { reqId, ok: true, action, profiles, profileResult };
+                }
+                if (raw?.status === "applied") {
+                    return {
+                        reqId,
+                        ok: true,
+                        action,
+                        profiles,
+                        profileResult: { status: "applied", profile, mode, notes: projectProfileNotes(raw.notes) },
+                    };
+                }
+                if (raw?.status === "not_applied") {
+                    return {
+                        reqId,
+                        ok: false,
+                        action,
+                        profiles,
+                        profileResult: { status: "not_applied", profile, mode, notes: projectProfileNotes(raw.notes) },
+                        error: "Profile was not applied",
+                    };
+                }
+                if (raw?.status === "unknown_profile") {
+                    return {
+                        reqId,
+                        ok: false,
+                        action,
+                        profiles,
+                        profileResult: { status: "unknown_profile", profile, mode },
+                        error: "No saved profile with that name",
+                    };
+                }
+                if (raw?.status === "busy") {
+                    return {
+                        reqId,
+                        ok: false,
+                        action,
+                        profiles,
+                        profileResult: { status: "busy", profile, mode },
+                        error: "Another profile apply is in progress",
+                    };
+                }
+                return { reqId, ok: false, action, profiles, error: "Unexpected profile apply response" };
+            }
+            catch (err) {
+                return { reqId, ok: false, action, error: safeError(err) };
+            }
+            finally {
+                safeDispose(service);
+            }
+        }
+        case "clear_profile": {
+            const service = await discoverService(pi, context, PROFILES_SERVICE_CHANNEL, isProfilesService, timeoutMs);
+            if (!service || typeof service.clear !== "function") {
+                safeDispose(service);
+                return { reqId, ok: false, action, error: "Profiles clear unavailable for this session" };
+            }
+            try {
+                const raw = await service.clear();
+                const saved = readSavedProfilesSummary(env, homeDir);
+                const profiles = { available: true, active: saved.active, items: saved.items };
+                if (raw?.status === "cleared" || raw?.status === "unchanged") {
+                    return { reqId, ok: true, action, profiles, profileResult: { status: raw.status } };
+                }
+                return { reqId, ok: false, action, profiles, error: "Could not clear session profile" };
+            }
+            catch (err) {
+                return { reqId, ok: false, action, error: safeError(err) };
+            }
+            finally {
+                safeDispose(service);
+            }
+        }
+        case "list_sessions": {
+            const scope = req.sessionScope === "all" ? "all" : "project";
+            const sessions = await listSessionsState(context, scope, opts.sessionManager);
+            return {
+                reqId,
+                ok: sessions.available,
+                action,
+                sessions,
+                ...(sessions.available ? {} : { error: "Sessions unavailable for this agent" }),
+            };
+        }
+        case "switch_session": {
+            const sessionId = typeof req.sessionId === "string" ? req.sessionId.trim() : "";
+            if (!sessionId || sessionId.length > MAX_SESSION_ID_CHARS) {
+                return { reqId, ok: false, action, error: "Invalid sessionId" };
+            }
+            const sCtx = readSessionContext(context);
+            const sm = await resolveSessionManager(opts.sessionManager);
+            if (!sCtx || !sm || typeof sCtx.switchSession !== "function") {
+                return { reqId, ok: false, action, error: "In-place session switching is not available in this context" };
+            }
+            try {
+                const foundPath = sm.findById(sCtx.cwd, sessionId, sCtx.sessionDir);
+                if (!foundPath) {
+                    return { reqId, ok: false, action, error: "Session not found" };
+                }
+                await sCtx.switchSession(foundPath);
+                return { reqId, ok: true, action };
+            }
+            catch (err) {
+                return { reqId, ok: false, action, error: safeError(err) };
             }
         }
         default:

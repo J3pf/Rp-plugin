@@ -1,7 +1,12 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   AGENTS_SERVICE_CHANNEL,
   AGENTS_SERVICE_SCHEMA,
+  PROFILES_SERVICE_CHANNEL,
+  PROFILES_SERVICE_SCHEMA,
   REVIEW_SERVICE_CHANNEL,
   REVIEW_SERVICE_SCHEMA,
   YOLO_HOST_UI_CHANNEL,
@@ -294,5 +299,142 @@ describe("gentle-control", () => {
     expect(res.review?.available).toBe(false);
     await new Promise((r) => setTimeout(r, 50));
     expect(lateDispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles apply_profile confirmation flow, clear_profile, and whitelisted list_sessions/switch_session", async () => {
+    const tmpCfg = fs.mkdtempSync(path.join(os.tmpdir(), "rp-profiles-"));
+    try {
+      fs.writeFileSync(
+        path.join(tmpCfg, "profiles.json"),
+        JSON.stringify({
+          kind: "gentle-pi.agent_model_profiles",
+          version: 1,
+          active: "default",
+          profiles: { default: {}, "fast-local": {} },
+        }),
+      );
+
+      const profileDispose = vi.fn();
+      const applySpy = vi.fn(async ({ profile, confirmation }: { profile: string; confirmation?: string }) => {
+        if (!confirmation) {
+          return {
+            status: "confirmation_required" as const,
+            title: "Apply profile",
+            message: `Switch to ${profile}?`,
+            confirmation: "tok-123",
+          };
+        }
+        return {
+          status: "applied" as const,
+          notes: [{ level: "info" as const, text: "Applied cleanly" }],
+        };
+      });
+      const clearSpy = vi.fn(async () => ({ status: "cleared" as const }));
+
+      const pi = fakePi({
+        [PROFILES_SERVICE_CHANNEL]: ({ respond }) => {
+          respond({
+            schema: PROFILES_SERVICE_SCHEMA,
+            apply: applySpy,
+            clear: clearSpy,
+            dispose: profileDispose,
+          });
+        },
+      });
+
+      const switchSpy = vi.fn(async () => {});
+      const ctx = {
+        cwd: "/home/dev/RemotePi",
+        sessionManager: {
+          getCwd: () => "/home/dev/RemotePi",
+          getSessionDir: () => "/tmp/sessions",
+          getSessionId: () => "sess-1",
+        },
+        switchSession: switchSpy,
+      };
+      const sessionManager = {
+        list: async () => [
+          {
+            id: "sess-1",
+            cwd: "/home/dev/RemotePi",
+            path: "/secret/path/sess-1.jsonl",
+            name: "Main work",
+            modified: 1_760_342_400_000,
+            messageCount: 10,
+            firstMessage: "Build phase 4",
+          },
+          {
+            id: "sess-2",
+            cwd: "/home/dev/RemotePi",
+            modified: 1_760_342_500_000,
+            firstMessage: "Polish features",
+          },
+        ],
+        listAll: async () => [],
+        findById: (_cwd: string, id: string) => (id === "sess-2" ? "/tmp/sessions/sess-2.jsonl" : undefined),
+      };
+
+      const stateRes = await handleGentleControl(
+        pi,
+        ctx,
+        { reqId: "r-st", deviceId: "d1", action: "get_state" },
+        { redactContent: false, discoveryTimeoutMs: 20, env: { GENTLE_SHELL_CONFIG_HOME: tmpCfg }, sessionManager },
+      );
+      expect(stateRes.ok).toBe(true);
+      expect(stateRes.profiles).toEqual({ available: true, active: "default", items: ["default", "fast-local"] });
+      expect(stateRes.sessions?.available).toBe(true);
+      expect(stateRes.sessions?.canSwitch).toBe(true);
+      expect(stateRes.sessions?.items.map((s) => s.id)).toEqual(["sess-2", "sess-1"]);
+      expect(stateRes.sessions?.items[1]?.project).toBe("RemotePi");
+      expect((stateRes.sessions?.items[1] as any).path).toBeUndefined();
+      expect((stateRes.sessions?.items[1] as any).cwd).toBeUndefined();
+
+      const confirmRes = await handleGentleControl(
+        pi,
+        ctx,
+        { reqId: "r-p1", deviceId: "d1", action: "apply_profile", profile: "fast-local", profileMode: "session" },
+        { redactContent: false, discoveryTimeoutMs: 20, env: { GENTLE_SHELL_CONFIG_HOME: tmpCfg } },
+      );
+      expect(confirmRes.ok).toBe(true);
+      expect(confirmRes.profileResult?.status).toBe("confirmation_required");
+      expect(confirmRes.profileResult?.confirmation).toBe("tok-123");
+
+      const appliedRes = await handleGentleControl(
+        pi,
+        ctx,
+        {
+          reqId: "r-p2",
+          deviceId: "d1",
+          action: "apply_profile",
+          profile: "fast-local",
+          profileMode: "session",
+          confirmation: "tok-123",
+        },
+        { redactContent: false, discoveryTimeoutMs: 20, env: { GENTLE_SHELL_CONFIG_HOME: tmpCfg } },
+      );
+      expect(appliedRes.ok).toBe(true);
+      expect(appliedRes.profileResult?.status).toBe("applied");
+
+      const clearRes = await handleGentleControl(
+        pi,
+        ctx,
+        { reqId: "r-cl", deviceId: "d1", action: "clear_profile" },
+        { redactContent: false, discoveryTimeoutMs: 20, env: { GENTLE_SHELL_CONFIG_HOME: tmpCfg } },
+      );
+      expect(clearRes.ok).toBe(true);
+      expect(clearRes.profileResult?.status).toBe("cleared");
+      expect(profileDispose).toHaveBeenCalledTimes(4);
+
+      const swRes = await handleGentleControl(
+        pi,
+        ctx,
+        { reqId: "r-sw", deviceId: "d1", action: "switch_session", sessionId: "sess-2" },
+        { redactContent: false, discoveryTimeoutMs: 20, sessionManager },
+      );
+      expect(swRes.ok).toBe(true);
+      expect(switchSpy).toHaveBeenCalledWith("/tmp/sessions/sess-2.jsonl");
+    } finally {
+      fs.rmSync(tmpCfg, { recursive: true, force: true });
+    }
   });
 });

@@ -87,6 +87,7 @@ export class HostConnection {
   }
 
   start(): void {
+    this.discoverWorkspaces.warm(this.o.cfg, { redactContent: !!this.o.redactContent });
     void this.connect();
   }
 

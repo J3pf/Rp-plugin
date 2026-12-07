@@ -80,7 +80,17 @@ export type GentleMode = "normal" | "auto" | "yolo" | "super-yolo" | "unknown";
 export type GentlePermissionMode = "normal" | "auto" | "yolo" | "super-yolo";
 export type GentleReviewScope = "clone" | "global";
 export type GentleReviewWireScope = "enabled" | "disabled" | "unset" | "unknown";
-export type AgentControlAction = "get_state" | "set_permission_mode" | "set_review_mode" | "cancel_subagent";
+export type GentleProfileMode = "session" | "default";
+export type GentleSessionsScope = "project" | "all";
+export type AgentControlAction =
+  | "get_state"
+  | "set_permission_mode"
+  | "set_review_mode"
+  | "cancel_subagent"
+  | "apply_profile"
+  | "clear_profile"
+  | "list_sessions"
+  | "switch_session";
 
 export interface AgentControlRequestBody {
   reqId: string;
@@ -90,6 +100,11 @@ export interface AgentControlRequestBody {
   enabled?: boolean;
   scope?: GentleReviewScope;
   taskId?: string;
+  profile?: string;
+  profileMode?: GentleProfileMode;
+  confirmation?: string;
+  sessionScope?: GentleSessionsScope;
+  sessionId?: string;
 }
 
 export interface GentlePermissionsState {
@@ -144,6 +159,50 @@ export interface GentleSubagentCancelResult {
   changed: boolean;
 }
 
+export interface GentleProfileNote {
+  level: "info" | "warning" | "error";
+  text: string;
+}
+
+export interface GentleProfilesState {
+  available: boolean;
+  active?: string | null;
+  items: string[];
+}
+
+export interface GentleProfileApplyResult {
+  status:
+    | "applied"
+    | "not_applied"
+    | "confirmation_required"
+    | "cleared"
+    | "unchanged"
+    | "unknown_profile"
+    | "busy";
+  profile?: string;
+  mode?: GentleProfileMode;
+  title?: string;
+  message?: string;
+  confirmation?: string;
+  notes?: GentleProfileNote[];
+}
+
+export interface GentleSessionItem {
+  id: string;
+  name?: string;
+  modified: number;
+  messageCount?: number;
+  firstMessage: string;
+  project: string;
+  current: boolean;
+}
+
+export interface GentleSessionsState {
+  available: boolean;
+  canSwitch: boolean;
+  items: GentleSessionItem[];
+}
+
 export interface AgentControlResultBody {
   reqId: string;
   agentId?: string;
@@ -153,6 +212,9 @@ export interface AgentControlResultBody {
   review?: GentleReviewState;
   subagents?: GentleSubagentsState;
   cancelled?: GentleSubagentCancelResult;
+  profiles?: GentleProfilesState;
+  profileResult?: GentleProfileApplyResult;
+  sessions?: GentleSessionsState;
   error?: string;
 }
 export type PromptKind = "confirm" | "select" | "input" | "questionnaire";

@@ -210,24 +210,46 @@ export async function discoverGentleWorkspaces(
   return filterAndProject(cfg, candidates, platform);
 }
 
-export function createWorkspaceDiscoverer(ttlMs = 5_000) {
+export interface WorkspaceDiscoverer {
+  (cfg: HostConfig, opts?: DiscoverWorkspacesOpts): Promise<HostWorkspace[]>;
+  warm(cfg: HostConfig, opts?: DiscoverWorkspacesOpts): void;
+}
+
+export function createWorkspaceDiscoverer(ttlMs = 5_000): WorkspaceDiscoverer {
   let cached: { at: number; items: HostWorkspace[] } | null = null;
   let inFlight: Promise<HostWorkspace[]> | null = null;
 
-  return async (cfg: HostConfig, opts: DiscoverWorkspacesOpts = {}): Promise<HostWorkspace[]> => {
-    if (opts.redactContent) return [];
-    const now = Date.now();
-    if (cached && now - cached.at < ttlMs) return cached.items;
+  const refresh = (cfg: HostConfig, opts: DiscoverWorkspacesOpts = {}): Promise<HostWorkspace[]> => {
     if (inFlight) return inFlight;
     inFlight = discoverGentleWorkspaces(cfg, opts)
       .then((items) => {
         cached = { at: Date.now(), items };
         return items;
       })
-      .catch(() => [])
+      .catch(() => cached?.items ?? [])
       .finally(() => {
         inFlight = null;
       });
     return inFlight;
   };
+
+  const fn = (async (cfg: HostConfig, opts: DiscoverWorkspacesOpts = {}): Promise<HostWorkspace[]> => {
+    if (opts.redactContent) return [];
+    const now = Date.now();
+    if (cached) {
+      if (now - cached.at >= ttlMs) {
+        // Stale-while-revalidate: return cached immediately and refresh in background.
+        void refresh(cfg, opts);
+      }
+      return cached.items;
+    }
+    return refresh(cfg, opts);
+  }) as WorkspaceDiscoverer;
+
+  fn.warm = (cfg: HostConfig, opts: DiscoverWorkspacesOpts = {}): void => {
+    if (opts.redactContent) return;
+    void refresh(cfg, opts);
+  };
+
+  return fn;
 }
