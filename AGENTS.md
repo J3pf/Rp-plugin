@@ -1,21 +1,29 @@
 # AGENTS.md — Rp-plugin
 
-Extension for the [Pi](https://github.com/earendil-works/pi) coding agent and companion cross-platform desktop daemon (`rp-host`). Enables mobile interaction, command execution, live terminal streaming, and local git diff review.
+Extension for the [Pi](https://github.com/earendil-works/pi) coding agent (`@j3pf/pi-rp`) and companion cross-platform desktop daemon (`rp-host`). Connects native Pi sessions and bridged external agents (Antigravity/AGY, Claude Code, Codex, OpenCode) to the RemotePi mobile app over a central relay or Direct Mode (`/rp serve`) with optional `enc1` end-to-end sealing.
 
 ## Tech Stack & Architecture
 
-- **Runtime**: Node.js >= 22.19, TypeScript (`tsc -p tsconfig.build.json`).
-- **Target OS**: Linux (systemd `--user`), macOS (`launchd`), Windows (Task Scheduler with `conhost.exe --headless`).
-- **Core Components**:
-  - `src/extension/`: Pi extension hooking into `session_start`, `ui_prompt_start`, questions, and tool execution events.
-  - `src/host/`: The `rp-host` daemon process that maintains WebSocket communication with the relay, executes host tools (`git.ts`, `quota.ts`, `herdr-bridge.ts`, `agy-transcript.ts`), manages session backends (`backends/herdr.ts`, `tmux.ts`, `windows.ts`) and bridges (`bridge/agy-hooks.ts`, `external-metadata.ts`), and configures OS autostart (`service.ts`).
-  - `src/shared/`: Shared wire protocol types, HTTP/proxy helpers, platform path discovery, and bounded LRU utilities.
+- **Runtime**: Node.js >= 22.19, TypeScript (`tsc -p tsconfig.build.json`), Vitest.
+- **Target OS**: Linux (`systemd --user` with linger), macOS (`launchd`), Windows (Task Scheduler XML with `conhost.exe --headless`).
+
+### Component Map
+
+| Area | Modules | Responsibility |
+|---|---|---|
+| **`src/extension/`** | `index.ts`, `runtime.ts`, `connection.ts`, `commands.ts`, `config.ts`, `compat.ts`, `host-autostart.ts`, `forwarder.ts`, `snapshot.ts`, `status.ts`, `attachments.ts`, `inbound.ts` | Pi lifecycle hooks, WS + HTTP long-poll transport, `/rp` commands, event forwarding, snapshots, inbound delivery (`delivery/`), and dialog/question mirroring (`prompts/`). |
+| **`src/extension/` (v2 & telemetry)** | `direct.ts`, `sealing.ts`, `subagents.ts`, `todos.ts`, `comm.ts`, `osc7501.ts` | Direct Mode `/rp serve` bootstrap and v2 QR URI builder, `enc1` outbound sealing & device pin/re-pair state, `SubagentTracker`, gentle-pi todo sync, `CommTracker` (Agent Mesh), and OSC 7501 terminal status emission (Rex/Ghostty). |
+| **`src/host/` (core & tools)** | `main.ts`, `config.ts`, `connection.ts`, `manager.ts`, `runner.ts`, `service.ts`, `validate.ts`, `git.ts`, `quota.ts`, `files.ts`, `file-export.ts`, `terminal.ts`, `tunnel.ts` | `rp-host` CLI/daemon, relay `/ws/host` RPC dispatch, OS autostart, git diff/discard & `.rp-worktrees/` management, `piquota` polling, bounded file browser (`host.files.list`/`host.file.read`), 25 MiB file export (`host.file_export`), live terminal snapshot/input (`host.term.*`), and localhost dev-server HTTP tunnel (`host.tunnel.http.*`). |
+| **`src/host/backends/`** | `types.ts`, `herdr.ts`, `rex.ts`, `tmux.ts`, `windows.ts` | Session spawn/kill backends (`HerdrBackend`, `RexBackend`, tmux, Windows Terminal / console). |
+| **`src/host/bridge/` & transcripts** | `herdr-bridge.ts`, `agy-transcript.ts`, `claude-transcript.ts`, `codex-transcript.ts`, `bridge/multiplexer.ts`, `bridge/rex-adapter.ts`, `bridge/herdr-discovery.ts`, `bridge/transcript-reader.ts`, `bridge/external-metadata.ts`, `bridge/agy-hooks.ts`, `bridge/claude-hooks.ts`, `bridge/gate-server.ts`, `bridge/agy-ask-question.ts`, `bridge/agy-normalize.ts`, `bridge/agy-paths.ts` | External agent bridging (`HerdrAdapter`, `RexAdapter`), `AgentTranscriptReader` contract with structured JSONL readers (`AgyTranscriptReader`, `ClaudeTranscriptReader`, `CodexTranscriptReader`) and terminal-only fallback (OpenCode), AGY & Claude Code `PreToolUse` mobile gate hooks (`~/.claude/settings.json` installer preserves non-RP hooks) over `AgyGateServer` IPC, and AGY `ask_question` mirroring. |
+| **`src/host/serve/`** | `index.ts`, `relay.ts`, `supervisor.ts`, `tunnel.ts` | Direct Mode embedded `single-host` relay stack (`rp-host serve` / `/rp serve`): loopback port allocation, supervised relay & tunnel child processes (`cloudflared`, `tailscale` Funnel, `none`). |
+| **`src/shared/`** | `protocol.ts`, `http.ts`, `platform.ts`, `util.ts`, `e2e/{directory,identity,seal}.ts`, `media-upload.ts` | Wire protocol v1/v2 types, proxy-aware HTTP/WS helpers, OS paths, bounded LRU/atomic-write utilities, standalone P-256 `enc1` E2E sealing, and `AgentMediaUploader` (`agent_media` inline image uploads to `POST /v1/blobs`). |
 
 ## Sibling Repositories & Cross-Repo Contracts
 
-- **Relay & Canonical Protocol ([`J3pf/Rp-relay`](https://github.com/J3pf/Rp-relay), sibling `../Rp-relay`)**: Canonical source for wire schemas and fixtures (`docs/PROTOCOLO.md`, `packages/protocol/`). Keep `src/shared/protocol.ts` compatible and regenerate/verify `test/fixtures/protocol/*.json` via `npm run fixtures` and `test/contract.test.ts`.
-- **Mobile Client ([`J3pf/Rp-app`](https://github.com/J3pf/Rp-app), sibling `../Rp-app`)**: Android & iOS Compose Multiplatform app consuming agent streams, `activeTask`, `gitDirty`, context usage (`contextTokens`/`contextWindow`/`contextPercent`), subagents, `piquota` machine quotas, and `host.*` RPCs.
-- **Distribution**: Distributed via Git refs (`git:github.com/J3pf/Rp-plugin@vX.Y.Z`) and GitHub Releases rather than public npm.
+- **Relay & Canonical Protocol ([`J3pf/Rp-relay`](https://github.com/J3pf/Rp-relay), sibling `../Rp-relay`)**: Canonical source for wire schemas and fixtures (`docs/PROTOCOLO.md`, `docs/PROTOCOLO-V2.md`, `packages/protocol/`). Keep `src/shared/protocol.ts` and `src/shared/e2e/` wire-compatible and regenerate/verify `test/fixtures/protocol/*.json` via `npm run fixtures` and `test/contract.test.ts`.
+- **Mobile Client ([`J3pf/Rp-app`](https://github.com/J3pf/Rp-app), sibling `../Rp-app`)**: Android & iOS Compose Multiplatform app consuming agent streams, `enc1` sealed envelopes, `activeTask`, `gitDirty`, context usage (`contextTokens`/`contextWindow`/`contextPercent`), subagents, todos, Agent Mesh `CommEvent`, `piquota` quotas, inline `image_ref` media, and `host.*` RPCs.
+- **Distribution**: Distributed via Git refs (`git:github.com/J3pf/Rp-plugin@vX.Y.Z`) and GitHub Releases rather than public npm. Neither `@j3pf/pi-rp` nor `@j3pf/rp-relay` is published on npm.
 
 ## Commands
 
@@ -23,36 +31,47 @@ Extension for the [Pi](https://github.com/earendil-works/pi) coding agent and co
 # Install dependencies
 npm install
 
-# Run all tests
-npm test
-
-# Run unit tests only
-npm run test:unit
-
-# Run typecheck without emitting files
+# Typecheck without emitting files
 npm run typecheck
 
-# Build extension and host daemon
+# Build extension and host daemon (updates committed dist/)
 npm run build
+
+# Run full test suite
+npm test
+
+# Run unit tests only (excludes tmux/TUI/RPC e2e suites)
+npm run test:unit
+
+# Regenerate protocol contract fixtures
+npm run fixtures
 ```
 
 ## Boundaries & Non-Obvious Conventions
 
-1. **Path Traversal & Security**:
-   - Host filesystem commands (like `git_diff` and `git_discard`) MUST strictly validate paths against the authorized `roots` array configured in `host.json`.
-   - Prevent any directory traversal (`..`) outside authorized workspace boundaries.
+1. **Path Traversal, Root Confinement & Secret Filtering**:
+   - Every host filesystem and media path MUST resolve via `realpathSync` and stay confined inside authorized roots using Windows case-safe checks (`isInside` / `resolveWithinRoots` in `src/host/validate.ts`, `isInsideRoot` in `src/shared/media-upload.ts`).
+   - This confinement applies across `git.ts` (`host.git_diff`, `host.git_discard`, `.rp-worktrees/` creation on `host.spawn` with `worktree`, and `host.worktree.remove`), `files.ts` (`host.files.list`, `host.file.read`), `file-export.ts` (`host.file_export`), and `media-upload.ts` (`AgentMediaUploader`).
+   - Enforce `isBlockedSecretPath` (denylisting `.env*`, SSH/GPG/AWS/Docker/Git/RP/Pi directories, keystores, `.pem`/`.key`, etc.) and `O_NOFOLLOW` + `dev`/`ino` TOCTOU checks on file export and media uploads.
+   - `host.worktree.remove` MUST only remove linked git worktrees located directly under a `.rp-worktrees/` directory inside `cfg.roots`, refusing dirty worktrees unless `force: true`.
+   - `tunnel.ts` MUST bind only to loopback (`127.0.0.1`/`::1`), allow only actively discovered dev ports, and strip sensitive headers (`authorization`, `cookie`, `set-cookie`).
+   - Respect `redactContent`: disable file browsing/reading/export, terminal capture/input, tunnel proxying, and diff bodies when enabled.
 2. **Daemon Resilience & Non-Blocking Execution**:
-   - The Pi extension hooks must never block or crash the user's interactive Pi terminal session if the relay or `rp-host` daemon is offline.
-   - Background service installation or repair checks are strictly throttled (e.g. once every 10 minutes maximum).
-3. **Patch Limits**:
-   - Git diff outputs must be bounded in size (e.g., maximum file count and patch byte budget) to prevent mobile client memory exhaustion and WebSocket payload bloat.
+   - Extension hooks must never block or crash the user's interactive Pi terminal session if the relay or `rp-host` daemon is offline.
+   - Background service installation or repair checks are throttled (at most once every 10 minutes).
+   - `installClaudeHooks` (`src/host/bridge/claude-hooks.ts`) MUST preserve all existing `~/.claude/settings.json` keys and non-RP hooks, and refuse to clobber malformed JSON.
+3. **Payload & Patch Limits**:
+   - Keep git diffs, file listings/reads, terminal captures (32 KiB tail), file exports (25 MiB), and inline media uploads (12 MiB raw read, 5 MiB upload cap, >500 KB optional downscale) strictly bounded.
 4. **Configuration & Secrets**:
-   - Never commit `host.json` if it contains private tokens or specific local directory paths.
-
+   - Never commit `host.json`, `config.json`, or `machine.key` containing private tokens, keys, or local directory paths.
 5. **Committed `dist/`**:
-   - Pi installs git packages with `--omit=dev` and runs no build, so `dist/` is versioned and `bin/rp-host.mjs` imports it.
-   - Run `npm run build` and commit `dist/` together with any change under `src/`; `test/dist-entry.test.ts` fails if a module is missing.
+   - Pi installs git packages with `--omit=dev` and runs no build step, so `dist/` is versioned and `bin/rp-host.mjs` imports it.
+   - Always run `npm run build` and keep `dist/` in sync with any change under `src/`; `test/dist-entry.test.ts` fails if built modules are missing or out of sync.
 
 ## Verification Before Turn End
 
-Always run `npm run typecheck && npm test` and ensure all suites pass before completing changes.
+Always run the full verification chain and ensure all suites pass (and `dist/` is rebuilt whenever `src/` changes):
+
+```bash
+npm run typecheck && npm run build && npm test
+```

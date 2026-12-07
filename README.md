@@ -1,213 +1,232 @@
 # rp-plugin
 
-Pi package (`@j3pf/pi-rp`) que conecta cada sesión de [Pi](https://github.com/earendil-works/pi) a tu relay **RP**: transmite la
-actividad del agente al móvil, recibe mensajes y adjuntos, y lleva **preguntas y autorizaciones** al teléfono (responde la
-terminal o el móvil, la primera respuesta gana). Funciona con `gentle-shell`/gentle-pi y dentro de herdr. Incluye `rp-host`
-para lanzar agentes nuevos desde el móvil (en herdr, tmux o Windows Terminal).
+Paquete de [Pi](https://github.com/earendil-works/pi) (`@j3pf/pi-rp`) y demonio de escritorio multiplataforma (`rp-host`) que conectan sesiones nativas de Pi y agentes externos (Antigravity/AGY, Claude Code, Codex y OpenCode) a la app móvil **RemotePi**, mediante un relay central o en **Modo directo** (`/rp serve`) con cifrado de extremo a extremo (`enc1`).
 
-> Estado: **implementado** (extensión + `rp-host`, **`v0.4.7`**). Verificado contra **Pi 1.5.2** y **gentle-pi 4.8.0** reales; ver
-> [docs/spikes](docs/spikes/README.md) para casos particulares (Windows corporativo, escenarios de `herdr`).
-> Repos hermanos: [`Rp-relay`](https://github.com/J3pf/Rp-relay) (servidor relay + contrato canónico [`docs/PROTOCOLO.md`](https://github.com/J3pf/Rp-relay/blob/main/docs/PROTOCOLO.md)) · [`Rp-app`](https://github.com/J3pf/Rp-app) (app móvil Android e iOS).
+> **Estado**: implementado (extensión + `rp-host`, **`v0.7.0`**). Requiere **Node.js ≥ 22.19**. Compatible con **Pi 1.5.x** y **gentle-pi `^5.0.0`** (rango probado `>=4.0.0 <6.0.0`).
+> **Repositorios hermanos**: [`Rp-relay`](https://github.com/J3pf/Rp-relay) (contratos [`docs/PROTOCOLO.md`](https://github.com/J3pf/Rp-relay/blob/main/docs/PROTOCOLO.md) y [`docs/PROTOCOLO-V2.md`](https://github.com/J3pf/Rp-relay/blob/main/docs/PROTOCOLO-V2.md)) · [`Rp-app`](https://github.com/J3pf/Rp-app) (app móvil Android e iOS).
+> **Distribución**: ni `@j3pf/pi-rp` ni `@j3pf/rp-relay` se publican en npm; las versiones oficiales se distribuyen por tags/GitHub Releases y GHCR.
+
+---
 
 ## Instalación (por cada PC)
 
-### Desde la release oficial de GitHub (Recomendado)
+### Desde GitHub Releases (recomendado)
+
 ```bash
 # Pi estándar (~/.pi/agent)
-pi install git:github.com/J3pf/Rp-plugin@v0.4.7
+pi install git:github.com/J3pf/Rp-plugin@v0.7.0
 
-# gentle-shell (~/.gentle-shell/agent) — verificado: reenvía git: a su entorno aislado
-gentle-shell install git:github.com/J3pf/Rp-plugin@v0.4.7
+# gentle-shell (~/.gentle-shell/agent)
+gentle-shell install git:github.com/J3pf/Rp-plugin@v0.7.0
 ```
 
-### Alternativa offline (desde tarball de la release)
-Pi registra la ruta local de la carpeta donde se instala; para evitar perder el paquete si se limpian carpetas temporales o de descargas, descomprime el `.tgz` en una ubicación permanente (ej. `~/.pi/agent/packages/j3pf-pi-rp-0.4.7`):
+### Alternativa offline (tarball de la release)
+
+Pi registra la ruta local donde se instala el paquete; descomprime el `.tgz` en una ubicación permanente (por ejemplo, `~/.pi/agent/packages/j3pf-pi-rp-0.7.0`):
+
 ```bash
-mkdir -p ~/.pi/agent/packages/j3pf-pi-rp-0.4.7
-tar -xzf j3pf-pi-rp-0.4.7.tgz -C ~/.pi/agent/packages/j3pf-pi-rp-0.4.7 --strip-components=1
-cd ~/.pi/agent/packages/j3pf-pi-rp-0.4.7 && npm install --omit=dev
-cd ~/.pi/agent && pi install ./packages/j3pf-pi-rp-0.4.7
+mkdir -p ~/.pi/agent/packages/j3pf-pi-rp-0.7.0
+tar -xzf j3pf-pi-rp-0.7.0.tgz -C ~/.pi/agent/packages/j3pf-pi-rp-0.7.0 --strip-components=1
+cd ~/.pi/agent/packages/j3pf-pi-rp-0.7.0 && npm install --omit=dev
+cd ~/.pi/agent && pi install ./packages/j3pf-pi-rp-0.7.0
 ```
 
-### O desde código fuente local
+### Desde código fuente local
+
 ```bash
 git clone https://github.com/J3pf/Rp-plugin.git
 cd Rp-plugin && npm install && npm run build
 pi install .
 ```
 
-### Actualización desde una versión previa
+### Actualización desde una versión anterior
 
-#### Caso 1: Actualización de una instalación `git:` existente (lo más común)
-`pi install` actualiza el clon en el directorio del agente, hace checkout del nuevo tag y reemplaza la entrada en `settings.json` automáticamente:
+- **Instalación `git:` existente**: vuelve a ejecutar `pi install git:github.com/J3pf/Rp-plugin@v0.7.0` (o con `gentle-shell install`). Pi actualiza el clon y el registro automáticamente.
+  > **Advertencia**: no ejecutes `pi remove` con un ref anterior (`@vX.Y.Z`). Pi identifica el paquete por repositorio, no por tag; `pi remove` desinstala el plugin por completo.
+- **Migración desde una ruta local previa**: instala primero `git:github.com/J3pf/Rp-plugin@v0.7.0`, elimina la ruta antigua desde `~/.pi/agent` con `pi remove ./packages/j3pf-pi-rp-...` y reinicia tus sesiones de Pi. Actualiza el servicio de host con `rp-host install` (o permite que la auto-reparación lo migre al iniciar Pi).
+
+### Inicio rápido (emparejamiento)
+
+Dentro de Pi (`pi` o `gentle-shell`):
+
 ```bash
-# Para Pi estándar
-pi install git:github.com/J3pf/Rp-plugin@v0.4.7
+# Con un relay existente
+/rp pair https://tu-relay.ejemplo.com CODIGO_EMPAREJAMIENTO --name "Mi PC" --context personal
+/rp doctor
 
-# Para gentle-shell
-gentle-shell install git:github.com/J3pf/Rp-plugin@v0.4.7
-
-# Confirmar actualización y reiniciar sesiones de Pi
-pi list
-```
-> ⚠️ **ADVERTENCIA IMPORTANTE:** **NO** ejecutes `pi remove` con el ref anterior (ej. `pi remove git:github.com/J3pf/Rp-plugin@v0.2.2`). Pi empareja paquetes por repositorio y no por versión/ref; ejecutar `pi remove` **desinstalaría por completo el plugin**.
-
-#### Caso 2: Migración desde una ruta local previa (ej. `./packages/j3pf-pi-rp-0.2.1`)
-`pi remove` aplica únicamente para limpiar entradas locales anteriores y evitar que ambas versiones carguen al mismo tiempo:
-1. **Instala la nueva versión primero** (para no quedar sin plugin si la red falla):
-   ```bash
-   pi install git:github.com/J3pf/Rp-plugin@v0.4.7
-   ```
-2. **Elimina la ruta local anterior situándote en `~/.pi/agent`**:
-   ```bash
-   pi list
-   cd ~/.pi/agent && pi remove ./packages/j3pf-pi-rp-0.2.1
-   ```
-3. **Reinicia tus sesiones de Pi**. Para actualizar el servicio del host en la máquina, ejecuta `rp-host install` (o deja que la auto-reparación lo migre en el siguiente inicio).
-
-### Emparejamiento
-Una vez instalado, abre Pi (`pi` o `gentle-shell`) y ejecuta:
-```bash
-/rp pair http://IP_O_DOMINIO_DEL_RELAY:8787 CODIGO_EMPAREJAMIENTO --name "Mi PC" --context personal
-/rp doctor                                 # comprueba red, proxy, CA y conectividad
+# O sin servidor propio (Modo directo: relay embebido + túnel + QR v2)
+/rp serve
 ```
 
-> Guía detallada y solución de problemas en [docs/INSTALACION.md](docs/INSTALACION.md). Requiere Node ≥ 22.19.
+> Guía detallada por sistema operativo y solución de problemas en [docs/INSTALACION.md](docs/INSTALACION.md).
 
-## Qué hace
+---
 
-| Función | Dónde |
+## Arquitectura y capacidades
+
+### Extensión Pi (`src/extension/` y `src/shared/`)
+
+| Capacidad | Módulos |
 |---|---|
-| Conexión WS (con proxy) + respaldo HTTP long-poll, reconexión, cola acotada | `src/extension/connection.ts` |
-| Eventos de Pi → `agent.event` (coalescidos, truncados, `redactContent`) y snapshot | `forwarder.ts`, `snapshot.ts`, `status.ts` |
-| Espejo de diálogos (`select/confirm/input`) + carrera terminal ⇄ móvil | `prompts/mirror.ts`, `prompts/broker.ts` |
-| Adaptadores de `ask_user` (@eko24ive/pi-ask) y `ask_user_choice` / `ask_user_question` (gentle-pi) (`custom()`) | `prompts/adapters/` |
-| Autorizaciones propias (si no hay gentle-pi) y herramienta `rp_ask_user` condicional | `prompts/gate.ts`, `prompts/askUser.ts` |
-| Mensajes del móvil: `api`, **`interactive`** (teclea en la TUI → autoriza en modo Auto), `herdr`, comandos | `delivery/` |
-| Comandos slash e inspección de terminal: `/model`, `/thinking` y `/term` (live pane peek) | `src/extension/delivery/slash-commands.ts`, `src/host/` |
-| Adjuntos (imágenes inline, resto en el inbox con ruta citada) | `attachments.ts` |
-| Agent Mesh: telemetría de comunicación inter-agente (`intercom` y `orchestrator_send_message` entrante/saliente → `CommEvent`) | `src/extension/comm.ts` |
-| Comandos `/rp pair\|status\|doctor\|on\|off\|gate\|test\|unpair` | `commands.ts` |
-| `rp-host`: autostart per-OS (systemd linger/PATH, Task Scheduler XML PT0S/batteries/restart, launchd bootstrap/logs), auto-repair on Pi `session_start`, `rp-host doctor` | `src/host/`, `src/extension/host-autostart.ts` |
-| `rp-host`: backends de sesión (`herdr`, `tmux`, `windows`) y lanzadores para Pi, **Antigravity (AGY)**, Claude Code y Codex | `src/host/backends/`, `src/host/bridge/` |
-| `rp-host`: puente de sesiones **AGY** (detección de topic inicial filtrando confirmaciones cortas, subagentes async y transcripts hijos, logs live en segundo plano y ventana de contexto por familia de modelo vía `resolveAgyContextWindow`) | `src/host/agy-transcript.ts`, `src/host/herdr-bridge.ts` |
-| `rp-host`: telemetría en vivo de `activeTask`, estado Git (`gitDirty`), uso de contexto por sesión y cuotas de IA (`piquota --json`) hacia `rp-relay` | `src/host/git.ts`, `src/host/quota.ts`, `src/host/herdr-bridge.ts` |
-| Consentimiento de review de gentle-pi respondible desde el móvil (espejo guardado del componente: acciones, `Effect:` y cuerpo renderizado; la respuesta se entrega por el `done` del propio componente) | `src/extension/prompts/adapters/review-consent.ts` |
-| Sincronía de ciclo de vida con herdr en ambos sentidos: cerrar el panel lo borra de la app (`agent.closed`) y olvidar el agente en la app cierra su panel (`host.herdr_close` → `herdr pane close`) | `src/host/herdr-bridge.ts`, `src/host/connection.ts` |
+| Transporte WS (con proxy) + respaldo HTTP long-poll, reconexión y cola acotada | `src/extension/connection.ts`, `src/shared/http.ts` |
+| Eventos de Pi → `agent.event` (coalescidos, truncados, `redactContent`), snapshots y estado | `forwarder.ts`, `snapshot.ts`, `status.ts` |
+| Espejo de diálogos (`select`/`confirm`/`input`) y carrera terminal ⇄ móvil | `prompts/mirror.ts`, `prompts/broker.ts`, `prompts/classify.ts` |
+| Adaptadores de `ask_user`, `ask_user_choice` / `ask_user_question` (`gentle-pi ^5.0.0`) y consentimiento de review | `prompts/adapters/` (`review-consent.ts`, `gentle-ask-user-*.ts`, `pi-ask-user.ts`) |
+| Autorizaciones propias (sin `gentle-pi`) y herramienta `rp_ask_user` condicional | `prompts/gate.ts`, `prompts/askUser.ts` |
+| Entrega de mensajes del móvil (`api`, `interactive`, `herdr`) y comandos slash (`/model`, `/thinking`, `/term`) | `delivery/` |
+| Adjuntos entrantes (imágenes inline, resto en inbox) y subida inline de media del agente (`agent_media` → `/v1/blobs`) | `attachments.ts`, `src/shared/media-upload.ts` (`AgentMediaUploader`) |
+| Subagentes, tareas Todo de `gentle-pi`, Agent Mesh (`intercom` / `orchestrator_send_message`) y estado OSC 7501 (Rex/Ghostty) | `subagents.ts`, `todos.ts`, `comm.ts`, `osc7501.ts` |
+| Modo directo (`/rp serve`), cifrado E2E `enc1` (ECDH P-256 + HKDF-SHA256 + AES-256-GCM) y confianza de dispositivos | `direct.ts`, `sealing.ts`, `src/shared/e2e/{directory,identity,seal}.ts` |
 
-Documentos: [INSTALACION](docs/INSTALACION.md) (instalación y troubleshooting) · [PLAN-PLUGIN](docs/PLAN-PLUGIN.md) (plan + estado de implementación) · [RESILIENCIA](docs/RESILIENCIA.md) ·
-[COMPATIBILIDAD](docs/COMPATIBILIDAD.md) · [ARQUITECTURA](docs/ARQUITECTURA.md) · [QA manual](docs/QA.md) ·
-[Spikes](docs/spikes/README.md) · contrato de red: [`Rp-relay/docs/PROTOCOLO.md`](https://github.com/J3pf/Rp-relay/blob/main/docs/PROTOCOLO.md) · repos hermanos: [`Rp-relay`](https://github.com/J3pf/Rp-relay) · [`Rp-app`](https://github.com/J3pf/Rp-app).
+### Demonio `rp-host`, puentes y herramientas (`src/host/`)
 
-## Configuración
+| Capacidad | Detalle y módulos |
+|---|---|
+| Backends de sesión | `herdr` (`backends/herdr.ts`), **Rex** (`backends/rex.ts`), `tmux` (`backends/tmux.ts`) y Windows Terminal/consola (`backends/windows.ts`). |
+| Puentes de multiplexores | `HerdrAdapter` (`bridge/multiplexer.ts`, `bridge/herdr-discovery.ts`) y **`RexAdapter`** (`bridge/rex-adapter.ts`, descubrimiento con `rex ls`/`block ls`/`process` + OSC 7501 y eventos live `rex events --all --json`). |
+| Lectores estructurados de transcripts (`AgentTranscriptReader`) | **AGY** (`agy-transcript.ts`, `bridge/agy-normalize.ts`, `bridge/agy-paths.ts`: topic, subagentes async, logs en segundo plano y ventana por modelo); **Claude Code** (`claude-transcript.ts`: herramientas, subagentes, rotación de sesión y media inline); **Codex** (`codex-transcript.ts`: `rollout-*.jsonl`, herramientas, turnos, tokens, modelo, rotación y media inline). |
+| Respaldo terminal-only (**OpenCode** y otros agentes) | Cuando no existe transcript JSONL estructurado, el puente mantiene detección de estado, contexto de terminal, entrega de prompts y terminal live (`herdr-bridge.ts`, `bridge/external-metadata.ts`). |
+| Hooks `PreToolUse` (gate móvil) | **Claude Code** (`bridge/claude-hooks.ts`, instala en `~/.claude/settings.json` preservando ajustes y hooks ajenos a RP) y **AGY** (`bridge/agy-hooks.ts`), coordinados por `AgyGateServer` (`bridge/gate-server.ts`, socket Unix / named pipe autenticado). |
+| Preguntas interactivas de AGY | Espejo bidireccional de `ask_question` hacia el móvil con inyección de pulsaciones en la TUI (`bridge/agy-ask-question.ts`). |
+| Explorador remoto de archivos | `host.files.list` y `host.file.read` acotados a `roots` y filtrados contra secretos (`files.ts`, `validate.ts`). |
+| Exportación de archivos PC → móvil | `host.file_export`: sube archivos validados (hasta 25 MiB) a `POST /v1/blobs` con protección `O_NOFOLLOW` e inode/dev (`file-export.ts`). |
+| Terminal interactiva en vivo | `host.term.snapshot` (tail de 32 KiB sin ANSI + ETag) y `host.term.input` con lista blanca de teclas (`terminal.ts`). |
+| Túnel HTTP para servidores dev locales | `host.tunnel.http.req` / `.res` / `.chunk`: proxy exclusivamente por loopback a puertos dev descubiertos, filtrando cabeceras sensibles (`tunnel.ts`). |
+| Git diff, discard y worktrees aislados | `host.git_diff`, `host.git_discard`, creación de worktree en `.rp-worktrees/` vía `host.spawn` (con `worktree`) y limpieza segura vía `host.worktree.remove` (`git.ts`). |
+| Telemetría, cuotas y ciclo de vida | `activeTask`, `gitDirty`, uso de contexto, cuotas de IA vía `piquota --json` (`quota.ts`) y sincronía bidireccional de cierre de paneles (`host.herdr_close`). |
+| Stack embebido de Modo directo | `serve/{index,relay,supervisor,tunnel}.ts`: relay `single-host` y túnel (`cloudflared`, `tailscale`, `none`) supervisados como procesos hijos. |
 
-`~/.config/rp/config.json` (Windows: `%APPDATA%\rp\config.json`; respeta `XDG_CONFIG_HOME`; permisos 600). La escribe
-`/rp pair`; el resto es opcional (valores por defecto entre paréntesis):
+---
 
-```jsonc
-{
-  "redactContent": false,                  // true: sólo estados/preguntas/respuestas, sin transcript
-  "gate": { "mode": "auto-detect",         // auto-detect|off|dangerous|writes|all (auto-detect: off con gentle-pi)
-            "dangerousPatterns": ["\\brm\\s+-[a-z]*r", "\\bsudo\\b"], "alwaysAllowTools": ["read","grep","find","ls"],
-            "useAnnotations": true, "approverWaitMs": 5000 },
-  "mirrorDialogs": true,
-  "delivery": { "method": "auto", "interactive": true },   // auto|api|interactive|herdr
-  "subagents": "skip",                     // skip|connect
-  "hostAutostart": true,                    // false: no comprobar/reparar el servicio rp-host al iniciar Pi
-  "inboxDir": null
-}
-```
-Variables: `RP_RELAY_URL`, `RP_DISABLED=1`, `RP_CONFIG`, `RP_DEBUG=1`; flags de Pi `--rp-off`, `--rp-spawn-id` y `--rp-no-auto-host` (omite el autostart para esa ejecución).
-`rp-host` usa `host.json` (mismo directorio). Las carpetas que el teléfono puede explorar se gestionan con `rp-host roots` (`list`, `add <ruta>`, `remove <ruta>`); si no configuras ninguna, usa las carpetas de proyectos habituales que existan (`~/Projects`, `~/dev`, `~/code`, …) y, si no hay ninguna, `rp-host doctor` y la app te piden ejecutar `rp-host roots add <ruta>`. Campos: `roots`, `backend`, `launchers`, `defaultLauncher`, `herdrSession`, `quotaEnabled`, `quotaCommand`, `quotaIntervalSec`, `serve`.
+## Comandos
 
-```bash
-rp-host init
-rp-host install
-rp-host doctor       # diagnostica el servicio y devuelve error si hay problemas
-rp-host status
-```
+### Comandos `/rp` dentro de Pi (`src/extension/commands.ts`)
 
-### Modo directo (`/rp serve`)
+| Subcomando | Descripción |
+|---|---|
+| `/rp pair <url> <código> [--name N] [--context C]` | Empareja la PC contra un relay remoto y guarda las credenciales en `config.json`. |
+| `/rp serve [--tunnel cloudflared\|tailscale\|none] [--funnel] [--data-dir ruta] [--name N] [--context C] [--relay-path ruta] [--relay-command cmd]` | Arranca Modo directo (relay embebido + túnel + emparejamiento local) y dibuja el QR v2. Usa `/rp serve help` para ver opciones en terminal. |
+| `/rp status` | Muestra estado de conexión, endpoint actual y huella de máquina. |
+| `/rp doctor` | Comprueba red, proxy, certificados CA, versión de `gentle-pi` y conectividad al relay. |
+| `/rp on` / `/rp off` | Activa o detiene la conexión RP (y el stack de Modo directo en `/rp off`). |
+| `/rp gate [auto-detect\|off\|dangerous\|writes\|all]` | Consulta o cambia el modo de autorización móvil. |
+| `/rp test` | Envía una prueba de extremo a extremo hacia el relay/móvil. |
+| `/rp unpair` | Desempareja la máquina y apaga el stack directo si está activo. |
+| `/rp device trust` | Lista los dispositivos cifrados fijados con sus huellas SHA-256 completas. |
+| `/rp device re-pair <deviceId>` | Confirma interactivamente el reemplazo de la clave fijada de un dispositivo. |
 
-Si no tienes dónde montar el relay, `/rp serve` levanta uno embebido detrás de un túnel y te da un QR para el móvil:
+### Comandos CLI de `rp-host` (`src/host/main.ts`)
 
-```bash
-/rp serve                 # cloudflared (por defecto)
-/rp serve --funnel        # Tailscale Funnel
-/rp serve --tunnel none   # sin túnel, sólo para probar en local
-/rp serve --data-dir ~/.rp-direct --name "Mi PC"
-/rp serve --relay-path ~/Projects/J3pf/Rp-relay/dist/cli/index.js   # relay desde un clon concreto
-/rp serve help            # uso y opciones, dentro de la terminal
-```
+| Subcomando | Descripción |
+|---|---|
+| `rp-host run` *(por defecto)* | Conecta al relay por `/ws/host`, atiende RPCs `host.*`, ejecuta el puente de agentes externos y limpia el inbox expirado. |
+| `rp-host serve [opciones]` | Inicia el relay embebido y el túnel en primer plano e imprime una línea JSON con `publicUrl`, `port`, `dataDir` y `tunnel`. Opciones: `--tunnel <cloudflared\|tailscale\|none>`, `--no-tunnel`, `--data-dir <ruta>`, `--relay-command <cmd>`, `--relay-path <ruta>`. |
+| `rp-host install` | Instala el servicio de usuario del SO (systemd `--user` / Task Scheduler / launchd) y configura (best-effort) los hooks `PreToolUse` de AGY y Claude Code. |
+| `rp-host uninstall` | Elimina el servicio de usuario instalado. |
+| `rp-host status` | Imprime en JSON la configuración de host, backends detectados, backend por defecto y agentes lanzados. |
+| `rp-host doctor [--json]` | Diagnostica servicio, linger en Linux, rutas de Node/script y carpetas `roots`; devuelve código de salida `1` si hay problemas. |
+| `rp-host roots [list \| add <ruta> \| remove <ruta>]` | Gestiona las carpetas de proyectos autorizadas para exploración, lectura, exportación y git desde el móvil. |
+| `rp-host init` | Crea un `host.json` por defecto si no existe. |
+| `rp-host agy-hook` | Punto de entrada del hook `PreToolUse` de Antigravity CLI (lee evento por stdin y escribe decisión JSON en stdout). |
+| `rp-host claude-hook` | Punto de entrada del hook `PreToolUse` de Claude Code (lee evento por stdin y escribe `hookSpecificOutput` en stdout). |
 
-Qué hace, en orden: crea (o reutiliza) el par de claves P-256 de esta máquina en `<data-dir>/machine.key` con permisos `600`; levanta el túnel y el relay embebido; empareja **esta PC** contra su propio relay por loopback y guarda `machineId`/`machineToken` en `<data-dir>/machine.json` (por eso un reinicio no vuelve a emparejar, y la URL puede cambiar sin perder la PC); pide un código de dispositivo de 10 minutos y pinta el QR v2 en la conversación:
+---
 
-```
+## Modo directo y cifrado E2E (`enc1`)
+
+### Cómo funciona `/rp serve` y `rp-host serve`
+
+Si no dispones de un servidor VPS para el relay, `/rp serve` (desde Pi) o `rp-host serve` (desde CLI) levanta un relay embebido con perfil `single-host` en un puerto libre de loopback detrás de un túnel supervisado (`cloudflared` por defecto, `tailscale` Funnel con `--funnel`, o `none` para pruebas locales):
+
+1. Genera o reutiliza el par de claves P-256 de la máquina en `<data-dir>/machine.key` (permisos `600`).
+2. Arranca el túnel y escribe `<data-dir>/relay.json` con la `publicUrl` obtenida.
+3. Lanza el relay como proceso hijo supervisado hasta que responda `/healthz`.
+4. Empareja esta PC contra su relay local (guardando `machineId`/`machineToken` en `<data-dir>/machine.json`) y pinta el QR v2:
+
+```text
 rp://pair?u=<publicUrl>&c=<código>&k=direct&f=<huella>&n=<nombre>
 ```
 
-`k=direct` y `f` (huella de la clave de máquina) hacen que la app fije la identidad del endpoint antes de enviar nada: si la clave no coincide, el emparejamiento se rechaza. La app necesita volver a escanear el QR cuando la URL pública cambia; `/rp serve` lo avisa y `/rp status` muestra el endpoint y la huella actuales. `/rp off` y `/rp unpair` apagan el stack.
+La app fija la identidad del endpoint mediante `k=direct` y la huella `f` antes de enviar credenciales. Si cambia la URL pública del túnel, basta con volver a escanear el QR sin re-emparejar la máquina.
 
-#### Cifrado de extremo a extremo (`enc1`)
+#### Requisito del binario de `rp-relay`
 
-Cuando el móvil anuncia la capacidad `enc1`, la máquina sella el contenido antes de que salga del proceso:
+`@j3pf/rp-relay` **no está publicado en npm**. Para usar Modo directo necesitas disponer de `rp-relay` en el `PATH` o apuntar a una instalación local compilada:
 
-- **Qué se sella**: título, mensaje y etiquetas de opciones de `prompt.open`; `preview` de `prompt.settled`; `text`/`preview`/`detail` de `agent.event`; `lastPreview` de `agent.snapshot`; y el **cuerpo entero del push**, una copia por dispositivo.
-- **Qué no se sella**: ids, tipos, `kind`, `category`, `danger`, estados, horas y tamaños. El relay los necesita para enrutar, guardar y paginar.
-- **Claves**: una clave por par (dispositivo, máquina) con `ECDH P-256` + `HKDF-SHA256` + `AES-256-GCM`; el par se direcciona con el AAD (`keyIdEmisor`, tipo, id), nunca con claves distintas por sentido. El `keyId` de cada clave es la huella de 22 caracteres que va en el QR.
-- **Push**: cada dispositivo recibe su propia copia sellada, así que la notificación conserva título, agente, máquina y opciones. El relay sólo reenvía cadenas opacas.
-- **Degradación**: sin clave de dispositivo (v1) o con más de un dispositivo `enc1` (el `prompt.open` sólo puede llevar un título), el contenido viaja en claro y la UI lo marca; el push por dispositivo sigue sellado siempre que haya claves. El fan-out conversacional multi-dispositivo está en `odd/tasks/multi-endpoint.md`.
+- Descarga una release oficial de [`J3pf/Rp-relay`](https://github.com/J3pf/Rp-relay/releases) (o la imagen de GHCR para despliegue en contenedor), o clona y compila el repositorio localmente (`git clone https://github.com/J3pf/Rp-relay.git && cd Rp-relay && npm install && npm run build`).
+- Pasa `--relay-path /ruta/a/Rp-relay/dist/cli/index.js` o `--relay-command <cmd>`, o configúralo de forma persistente en `host.json` (`serve.relayPath` / `serve.relayCommand`) o mediante `RP_SERVE_RELAY_COMMAND`.
 
-La máquina NO depende de `@j3pf/rp-protocol`: replica la cripto en `src/shared/e2e/` y se valida contra el mismo vector de interoperabilidad que la app.
+Variables equivalentes para Modo directo: `RP_SERVE_TUNNEL`, `RP_SERVE_RELAY_COMMAND`, `RP_SERVE_DATA_DIR`.
 
-### Modo directo por CLI (`rp-host serve`)
+### Cifrado de extremo a extremo (`enc1`)
 
-Conecta el móvil sin montar un relay propio: `rp-host serve` levanta un relay **embebido** detrás de un túnel automático y publica su URL. El relay corre como proceso hijo porque su base de datos (`better-sqlite3`) es nativa y no debe entrar como dependencia de una extensión de Pi; el túnel corre como segundo proceso hijo supervisado.
+Cuando el móvil anuncia la capacidad `enc1`, la máquina sella el contenido sensible antes de salir del proceso mediante `src/shared/e2e/` (sin depender de `@j3pf/rp-protocol` y validado contra los vectores compartidos con `Rp-app` y `Rp-relay`):
 
-```bash
-rp-host serve                                  # cloudflared (por defecto): URL https://…trycloudflare.com
-rp-host serve --tunnel tailscale               # Tailscale Funnel: URL https://<nodo>.<tailnet>.ts.net
-rp-host serve --tunnel none                    # sin túnel: sólo http://127.0.0.1:<puerto> (pruebas locales)
-rp-host serve --data-dir ~/.rp-direct           # dónde viven la config y los datos del relay embebido
-rp-host serve --relay-command "rp-relay"        # cómo lanzar el relay (por defecto, `rp-relay` del PATH)
-rp-host serve --relay-path /ruta/rp-relay/dist/cli/index.js   # o apuntar a un clon/instalación concreta
+- **Campos sellados**: título, mensaje y etiquetas de opciones de `prompt.open`; `preview` de `prompt.settled`; `text`/`preview`/`detail` de `agent.event`; `lastPreview` de `agent.snapshot`; y el cuerpo completo de cada notificación push (una copia sellada por dispositivo).
+- **Metadatos en claro**: identificadores, tipos, `kind`, `category`, `danger`, estados, marcas de tiempo y tamaños necesarios para enrutar y paginar en el relay.
+- **Criptografía**: `ECDH P-256` + `HKDF-SHA256` (`rp-e2e-v1`) + `AES-256-GCM` con AAD por emisor/tipo/id. La primera clave de cada dispositivo se confía al primer uso y puede auditarse o rotarse con `/rp device trust` y `/rp device re-pair <deviceId>`.
+- **Degradación**: sin claves de dispositivo (v1) o con múltiples dispositivos `enc1` simultáneos para contenido conversacional, el stream viaja en claro y la interfaz lo indica; los push por dispositivo siguen sellados siempre que existan claves fijadas.
+
+---
+
+## Configuración
+
+### Extensión (`config.json`)
+
+Ubicación: `~/.config/rp/config.json` (Windows: `%APPDATA%\rp\config.json`; respeta `XDG_CONFIG_HOME`; permisos `600`). La crea `/rp pair` o `/rp serve`; los valores opcionales son:
+
+```jsonc
+{
+  "redactContent": false,                  // true: solo estados/preguntas/respuestas; deshabilita files, export, terminal, tunnel y diffs
+  "gate": {
+    "mode": "auto-detect",                 // auto-detect|off|dangerous|writes|all (auto-detect: off con gentle-pi)
+    "dangerousPatterns": ["\\brm\\s+-[a-z]*r", "\\bsudo\\b"],
+    "alwaysAllowTools": ["read", "grep", "find", "ls"],
+    "useAnnotations": true,
+    "approverWaitMs": 5000
+  },
+  "mirrorDialogs": true,
+  "delivery": { "method": "auto", "interactive": true }, // auto|api|interactive|herdr
+  "subagents": "skip",                     // skip|connect
+  "hostAutostart": true,                   // false: desactiva comprobación/reparación automática de rp-host
+  "inboxDir": null
+}
 ```
 
-Al arrancar escribe una única línea JSON en stdout, pensada para que la extensión pinte el QR de emparejamiento:
+Variables de entorno: `RP_RELAY_URL`, `RP_DISABLED=1`, `RP_CONFIG`, `RP_DEBUG=1`. Flags de Pi: `--rp-off`, `--rp-spawn-id`, `--rp-no-auto-host`.
 
-```json
-{"publicUrl":"https://x.trycloudflare.com","port":60109,"dataDir":"/home/tu/rp/direct","tunnel":"cloudflared"}
-```
+### Demonio de host (`host.json`)
 
-Orden de arranque: se elige un puerto libre en loopback, se levanta el túnel (su URL hace falta antes que la config del relay), se escribe `<data-dir>/relay.json` con perfil `single-host` y `publicUrl` del túnel, y se arranca el relay hasta que responde `/healthz`. Si el relay no llega a estar sano, se cierra el túnel y no queda ningún proceso huérfano. `Ctrl-C`/`SIGTERM` apaga el relay y el túnel en orden.
+Ubicado en el mismo directorio que `config.json`. Campos soportados: `roots`, `backend` (`auto|herdr|rex|tmux|wt|console`), `launchers`, `defaultLauncher`, `herdrSession`, `rexServer`, `quotaEnabled`, `quotaCommand`, `quotaIntervalSec`, `serve` (`tunnel`, `relayCommand`, `relayPath`, `dataDir`).
 
-Requiere el relay instalado aparte (`npm i -g @j3pf/rp-relay`) salvo que uses `--relay-path`. Campos de `host.json`: `serve.tunnel` (`cloudflared`|`tailscale`|`none`), `serve.relayCommand`, `serve.relayPath`, `serve.dataDir`. Variables equivalentes: `RP_SERVE_TUNNEL`, `RP_SERVE_RELAY_COMMAND`, `RP_SERVE_DATA_DIR`.
+Si no configuras `roots`, `rp-host` autodetecta carpetas habituales (`~/proyectos`, `~/Projects`, `~/dev`, `~/code`, etc.); si no encuentra ninguna, `rp-host doctor` solicita añadir una con `rp-host roots add <ruta>`.
 
-Después de emparejar el PC con `/rp pair`, `rp-host install` configura el servicio de usuario para cada SO. Linux usa systemd `--user` con PATH capturado y lingering; Windows importa una tarea XML (UTF-16LE con BOM) ejecutada de forma invisible mediante `conhost.exe --headless` (sin ventanas emergentes, sin límite de duración de 72h, con reinicios y ejecución en batería, evitando scripts .vbs propensos a bloqueos corporativos); macOS instala un agente launchd con PATH y logs. Al iniciar una sesión Pi (`session_start`), la extensión comprueba el servicio y, si falta, está obsoleto o no corre, intenta instalarlo/repararlo o iniciarlo en segundo plano sin bloquear ni hacer fallar Pi. La comprobación se limita a una vez cada 10 minutos.
+### Autostart del servicio por SO
 
-El autostart está habilitado por defecto. Para deshabilitarlo de forma persistente, configura `"hostAutostart": false` en `~/.config/rp/config.json` (Windows: `%APPDATA%\rp\config.json`); para omitirlo solo en una ejecución, inicia Pi con `--rp-no-auto-host`. Consulta [la guía de instalación](docs/INSTALACION.md) para los detalles por sistema operativo y diagnóstico.
+Tras emparejar la PC, `rp-host install` configura el servicio de usuario:
+- **Linux**: `systemd --user` con `PATH` capturado y lingering.
+- **Windows**: tarea XML (UTF-16LE con BOM) ejecutada en segundo plano con `conhost.exe --headless` (sin ventanas emergentes ni límite de 72 h, habilitada en batería y con reinicio automático).
+- **macOS**: agente `launchd` con `PATH` y logs dedicados.
 
-## Desarrollo
+Al iniciar una sesión de Pi (`session_start`), la extensión verifica el servicio como máximo una vez cada 10 minutos y lo repara o inicia en segundo plano sin bloquear Pi.
+
+---
+
+## Desarrollo y documentación adicional
 
 ```bash
 npm install
 npm run typecheck && npm run build
-npm run test:unit       # unidad, conexión/resiliencia, contrato, host, Pi real (SDK + proveedor simulado)
-npm run test:e2e        # TUI real en tmux + gentle-shell/gentle-pi reales (necesita tmux)
-GENTLE_AI_BIN=/ruta/gentle-ai npx vitest run test/gentle-ai-sync.test.ts   # regresión A1 (binario Go de gentle-ai)
-npm run fixtures        # regenera test/fixtures/protocol/*.json (compartidos con rp-relay / rp-app)
+npm test                # suite completa (unidad + contrato + integración)
+npm run test:unit       # excluye pruebas E2E de TUI/tmux/RPC
+npm run test:e2e        # TUI real en tmux + gentle-shell/gentle-pi reales
+npm run fixtures        # regenera test/fixtures/protocol/*.json
 ```
 
-El protocolo (v1) está replicado en `src/shared/protocol.ts` y validado por `test/contract.test.ts` (y `test/contract.ts`) contra `PROTOCOLO.md`
-mientras `@j3pf/rp-protocol` no esté publicado.
+> **Nota sobre `dist/`**: Pi instala paquetes Git con `--omit=dev` sin ejecutar compilación, por lo que `dist/` se mantiene versionado junto con `src/`. Ejecuta siempre `npm run build` antes de confirmar cambios.
 
-## Referencias investigadas
+### Documentación del proyecto
 
-- Pi (`earendil-works/pi`, base investigada v1.2.0; verificado contra **v1.5.2**): `packages/coding-agent/docs/{extensions,packages,rpc,rpc-extension-ui,json,security,sessions}.md`,
-  `src/core/extensions/{types,runner}.ts`, `src/modes/{interactive/interactive-mode,rpc/rpc-mode}.ts`,
-  ejemplos `permission-gate.ts`, `question.ts`, `notify.ts`, `send-user-message.ts`.
-- [Remote Pi](https://github.com/jacobaraujo7/remote_pi) (Flutter + relay Rust + extensión Pi): emparejamiento QR, aprobaciones vía
-  `@eko24ive/pi-ask`; **sin push real** — es la principal carencia que este proyecto cubre.
-- [Happy](https://github.com/slopus/happy) / Happier (happier-dev): wrapper de CLI + servidor Fastify/Socket.IO con cifrado E2E.
-- [Moshi](https://getmoshi.app/docs): terminal móvil + hook en el host que genera bandeja de aprobaciones y push.
-- [gentle-shell / gentle-pi](https://github.com/Gentleman-Programming/gentle-shell) (probado hasta **4.8.0**), [gentle-ai](https://github.com/Gentleman-Programming/gentle-ai), [herdr](https://github.com/herdrdev/herdr) 0.9.3: entorno del usuario, ver `docs/COMPATIBILIDAD.md`.
+- [INSTALACION](docs/INSTALACION.md) · [ARQUITECTURA](docs/ARQUITECTURA.md) · [PLAN-PLUGIN](docs/PLAN-PLUGIN.md) · [RESILIENCIA](docs/RESILIENCIA.md) · [COMPATIBILIDAD](docs/COMPATIBILIDAD.md) · [QA manual](docs/QA.md) · [Spikes](docs/spikes/README.md)
+- Contratos de red en `Rp-relay`: [`PROTOCOLO.md`](https://github.com/J3pf/Rp-relay/blob/main/docs/PROTOCOLO.md) · [`PROTOCOLO-V2.md`](https://github.com/J3pf/Rp-relay/blob/main/docs/PROTOCOLO-V2.md)
+- Referencias: [Pi](https://github.com/earendil-works/pi) (`1.5.x`), [gentle-shell / gentle-pi](https://github.com/Gentleman-Programming/gentle-shell) (`^5.0.0`), [gentle-ai](https://github.com/Gentleman-Programming/gentle-ai), [herdr](https://github.com/herdrdev/herdr), Superlogical Rex.
