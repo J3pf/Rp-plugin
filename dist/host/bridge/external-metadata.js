@@ -6,10 +6,10 @@ import { DatabaseSync } from "node:sqlite";
 import { MODEL_CHANGE_RE, readTailBuffer, resolveAgyTranscriptPath } from "./agy-paths.js";
 import { LruMap, SAFE_CONV_ID_RE } from "../../shared/util.js";
 export { MODEL_CHANGE_RE };
-const CLAUDE_DEFAULT_WINDOW = 200_000;
-const CLAUDE_1M_WINDOW = 1_000_000;
-const CODEX_DEFAULT_WINDOW = 258_400;
-function resolveClaudeContextWindow(model) {
+export const CLAUDE_DEFAULT_WINDOW = 200_000;
+export const CLAUDE_1M_WINDOW = 1_000_000;
+export const CODEX_DEFAULT_WINDOW = 258_400;
+export function resolveClaudeContextWindow(model) {
     if (!model)
         return CLAUDE_DEFAULT_WINDOW;
     return /\[1m\]|\b1m\b/i.test(model) ? CLAUDE_1M_WINDOW : CLAUDE_DEFAULT_WINDOW;
@@ -321,6 +321,36 @@ function readCodexFileMetadata(filePath) {
     }
     codexFileMetaCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, usage, model });
     return { usage, model };
+}
+export function findCodexSessionJsonl(cwd, sessionId, home = os.homedir()) {
+    try {
+        const cacheKey = `${home}\0${cwd ? path.resolve(cwd) : ""}\0${sessionId ?? ""}`;
+        const now = Date.now();
+        const cachedDir = codexDirCache.get(cacheKey);
+        if (cachedDir && now - cachedDir.checkedAt < EXTERNAL_DIR_SCAN_TTL_MS) {
+            if (cachedDir.filePath !== null) {
+                if (statFileMeta(cachedDir.filePath))
+                    return cachedDir.filePath;
+            }
+            else {
+                return null;
+            }
+        }
+        let found = null;
+        for (const full of collectRecentCodexSessionFiles(home)) {
+            if (sessionId && !path.basename(full).includes(sessionId))
+                continue;
+            if (!sessionId && cwd && !matchesCodexCwd(full, cwd))
+                continue;
+            found = full;
+            break;
+        }
+        codexDirCache.set(cacheKey, { filePath: found, checkedAt: now });
+        return found;
+    }
+    catch {
+        return null;
+    }
 }
 function readCodexJsonlMetadata(cwd, sessionId, home) {
     try {

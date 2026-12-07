@@ -58,6 +58,7 @@ import {
   type AgyAskQuestionSpec,
   type PendingAgyAskQuestion,
 } from "./bridge/agy-ask-question.ts";
+import type { AgentTranscriptReader } from "./bridge/transcript-reader.ts";
 import { isInside } from "./validate.ts";
 
 export {
@@ -190,7 +191,7 @@ function mediaUriToPath(uri: unknown): string | null {
  * Stateful incremental reader for an agy `transcript.jsonl` file.
  * Produces SnapshotEntries for initial history and live AgentEventPayloads on new lines.
  */
-export class AgyTranscriptReader {
+export class AgyTranscriptReader implements AgentTranscriptReader {
   private offset = 0;
   private remainder = "";
   private lastStepIndex = -1;
