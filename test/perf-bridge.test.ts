@@ -325,29 +325,19 @@ describe("S1 bridge performance & battery optimizations", () => {
       expect(readdirSpy.mock.calls.length).toBe(readdirsAfterFirst);
     });
 
-    it("relaxes non-watcher idle polling to 20s and active pollPaneFallback to 2s without duplicate JSONL scan", async () => {
+    it("relaxes non-watcher idle polling to 20s and active pollPaneFallback to 2s for terminal-only agents", async () => {
       vi.useFakeTimers();
       const home = mkTmp("rp-perf02-pacing-");
       const homeSpy = vi.spyOn(os, "homedir").mockReturnValue(home);
       const cwd = path.join(home, "repo");
       fs.mkdirSync(cwd, { recursive: true });
-      const slug = path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, "-");
-      const projDir = path.join(home, ".claude", "projects", slug);
-      fs.mkdirSync(projDir, { recursive: true });
-      fs.writeFileSync(
-        path.join(projDir, "c-pace.jsonl"),
-        JSON.stringify({
-          type: "assistant",
-          message: { model: "claude-sonnet-4-5", usage: { input_tokens: 20_000, output_tokens: 0 } },
-        }) + "\n",
-      );
 
       let paneReads = 0;
       const transports = new Map<string, FakeTransport>();
       const session = new BridgedAgentSession(
         {
-          agent: "claude",
-          sessionId: "c-pace",
+          agent: "opencode",
+          sessionId: "o-pace",
           status: "idle",
           cwd,
           paneId: "w1:p1",
@@ -386,8 +376,8 @@ describe("S1 bridge performance & battery optimizations", () => {
 
         // Transition to working -> active pollPaneFallback runs every 2s (NOT 900ms)
         session.updateFromHerdr({
-          agent: "claude",
-          sessionId: "c-pace",
+          agent: "opencode",
+          sessionId: "o-pace",
           status: "working",
           cwd,
           paneId: "w1:p1",
