@@ -16,8 +16,13 @@ import { pluginVersion } from "../extension/version.ts";
 import { parseJson } from "./backends/herdr.ts";
 import { run as realRun, type Runner } from "./runner.ts";
 import { AgyTranscriptReader, resolveAgyTranscriptPath, type ContextUsageInfo } from "./agy-transcript.ts";
+import { ClaudeTranscriptReader } from "./claude-transcript.ts";
+import { CodexTranscriptReader } from "./codex-transcript.ts";
+import type { AgentTranscriptReader } from "./bridge/transcript-reader.ts";
 import { readGitHeadAndDirty } from "./git.ts";
 import {
+  findClaudeProjectJsonl,
+  findCodexSessionJsonl,
   parseTerminalContextUsage,
   readExternalAgentContextUsage,
   readExternalAgentMetadata,
@@ -110,6 +115,7 @@ interface BridgedSessionDeps {
   idlePollIntervalMs?: number;
   askQuestionStepDelayMs?: number;
   retireOnly?: boolean;
+  homeDir?: string;
   onSessionClosedByCommand?: (sessionKey: string, paneId: string) => void;
 }
 
@@ -128,7 +134,7 @@ export class BridgedAgentSession {
   private disposed = false;
   private git: { branch: string | null; dirty: boolean } | null = null;
   private gitInFlight: Promise<void> | null = null;
-  private transcriptReader: AgyTranscriptReader | null = null;
+  private transcriptReader: AgentTranscriptReader | null = null;
   private lastTerminalSnapshot = "";
   private lastTerminalSnapshotTs = 0;
   private initialFallbackDone = false;
@@ -196,20 +202,15 @@ export class BridgedAgentSession {
         if (this.info.cwd) roots.push(this.info.cwd);
         const inbox = resolveInboxDir(this.d.cfg);
         if (inbox) roots.push(inbox);
-        const brain = this.transcriptReader?.getConversationBrainDir();
+        const brain = this.transcriptReader?.getConversationBrainDir?.();
         if (brain) roots.push(brain);
         return roots;
       },
       onError: (m) => this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] media upload: ${m}`),
     });
 
-    if (!d.retireOnly && info.agent === "agy" && info.sessionId) {
-      try {
-        const canonical = resolveAgyTranscriptPath(info.sessionId);
-        this.transcriptReader = this.createAgyTranscriptReader(canonical);
-      } catch {
-        this.transcriptReader = null;
-      }
+    if (!d.retireOnly) {
+      this.transcriptReader = this.createTranscriptReaderForInfo(info);
     }
 
     this.broker = new Broker({
@@ -253,6 +254,45 @@ export class BridgedAgentSession {
     return this.info.sessionId;
   }
 
+  private createTranscriptReaderForInfo(info: HerdrDiscoveredAgent): AgentTranscriptReader | null {
+    const home = this.d.homeDir ?? os.homedir();
+    if (info.agent === "agy" && info.sessionId) {
+      try {
+        const canonical = resolveAgyTranscriptPath(info.sessionId, home);
+        return this.createAgyTranscriptReader(canonical);
+      } catch {
+        return null;
+      }
+    }
+    if (info.agent === "claude" && info.cwd) {
+      const target = findClaudeProjectJsonl(info.cwd, info.sessionId, home);
+      if (target) {
+        return new ClaudeTranscriptReader(target, () => this.d.cfg.redactContent);
+      }
+      return null;
+    }
+    if (info.agent === "codex" && (info.cwd || info.sessionId)) {
+      const target = findCodexSessionJsonl(info.cwd, info.sessionId, home);
+      if (target) {
+        return new CodexTranscriptReader(target, () => this.d.cfg.redactContent);
+      }
+      return null;
+    }
+    return null;
+  }
+
+  private tryAttachTranscriptReader(info: HerdrDiscoveredAgent = this.info): boolean {
+    if (this.transcriptReader || this.d.retireOnly) return false;
+    const reader = this.createTranscriptReaderForInfo(info);
+    if (!reader) return false;
+    this.transcriptReader = reader;
+    this.setupFileWatcher();
+    if (this.conn.connected && this.initialSnapshotSent) {
+      this.sendSnapshot(false);
+    }
+    return true;
+  }
+
   private createAgyTranscriptReader(transcriptPath: string): AgyTranscriptReader {
     return new AgyTranscriptReader(
       transcriptPath,
@@ -285,7 +325,7 @@ export class BridgedAgentSession {
         .uploadFile(item.filePath)
         .then((ref) => {
           if (!ref || this.disposed || this.d.cfg.redactContent || !this.transcriptReader) return;
-          const ev = this.transcriptReader.attachUploadedMedia(item.eid, item.filePath, ref);
+          const ev = this.transcriptReader.attachUploadedMedia?.(item.eid, item.filePath, ref) ?? null;
           if (ev && this.conn.connected && this.initialSnapshotSent) {
             this.scheduleMediaSnapshotRefresh();
           }
@@ -408,12 +448,18 @@ export class BridgedAgentSession {
 
   private syncModelIfChanged(): void {
     if (!this.conn.connected || !this.initialSnapshotSent) return;
+    const transcriptModel = this.transcriptReader?.getLastModel();
+    if (transcriptModel && (this.info.agent === "claude" || this.info.agent === "codex")) {
+      const provider = this.info.agent === "claude" ? "anthropic" : "openai";
+      this.applyExternalModel({ provider, id: transcriptModel }, false);
+      return;
+    }
     const { model: nextModel, uncertain } = readExternalAgentModelWithState(
       this.info.agent,
       this.info.cwd,
       this.info.sessionId,
-      undefined,
-      this.transcriptReader ? { knownTranscriptModel: this.transcriptReader.getLastModel() } : undefined,
+      this.d.homeDir,
+      this.transcriptReader ? { knownTranscriptModel: transcriptModel } : undefined,
     );
     this.applyExternalModel(nextModel, uncertain);
   }
@@ -505,15 +551,11 @@ export class BridgedAgentSession {
     const seqChanged = next.stateChangeSeq !== this.lastStateSeq;
     this.lastStateSeq = next.stateChangeSeq;
 
-    if (!this.info.sessionId && next.sessionId && next.agent === "agy") {
-      try {
-        const tPath = resolveAgyTranscriptPath(next.sessionId);
-        this.info.sessionId = next.sessionId;
-        this.transcriptReader = this.createAgyTranscriptReader(tPath);
-        this.setupFileWatcher();
-      } catch {
-        /* ignore invalid sessionId */
-      }
+    if (!this.info.sessionId && next.sessionId) {
+      this.info.sessionId = next.sessionId;
+    }
+    if (!this.transcriptReader) {
+      this.tryAttachTranscriptReader({ ...this.info, ...next });
     }
 
     if (next.status !== "idle" && next.status !== "done") {
@@ -693,7 +735,7 @@ export class BridgedAgentSession {
     this.initialSnapshotSent = true;
     if (this.transcriptReader) {
       let hadRunning = false;
-      let snap: ReturnType<AgyTranscriptReader["readSnapshot"]>;
+      let snap: ReturnType<AgentTranscriptReader["readSnapshot"]>;
       let lastActivityAt: number | null = null;
       try {
         hadRunning = this.hasRunningTranscriptWork();
@@ -753,11 +795,12 @@ export class BridgedAgentSession {
   private setupFileWatcher(): void {
     if (this.watcher || !this.transcriptReader) return;
     const dir = path.dirname(this.transcriptReader.transcriptPath);
+    const targetName = path.basename(this.transcriptReader.transcriptPath);
     if (!fs.existsSync(dir)) return;
     try {
       this.watcher = fs.watch(dir, { persistent: false }, (_event, filename) => {
         if (this.disposed) return;
-        if (filename && filename !== "transcript.jsonl") return;
+        if (filename && filename !== targetName) return;
         if (this.watchDebounce) return;
         this.watchDebounce = setTimeout(() => {
           this.watchDebounce = null;
@@ -780,7 +823,7 @@ export class BridgedAgentSession {
 
   private dedupeSubagentUpdates(
     events: Record<string, unknown>[],
-    subagents: ReturnType<AgyTranscriptReader["getSubagents"]>,
+    subagents: ReturnType<AgentTranscriptReader["getSubagents"]>,
     snapshotToolIds: Set<string>,
   ): Record<string, unknown>[] {
     const byId = new Map<string, Record<string, unknown>>();
@@ -890,6 +933,11 @@ export class BridgedAgentSession {
     if (this.pollInFlight) return this.pollInFlight;
     const p = (async () => {
       try {
+        if (!this.transcriptReader && (this.info.agent === "claude" || this.info.agent === "codex")) {
+          if (this.tryAttachTranscriptReader()) {
+            return;
+          }
+        }
         if (this.transcriptReader) {
           this.drainTranscriptEvents(true);
           return;
@@ -1247,7 +1295,7 @@ export class BridgedAgentSession {
    * immediately when resolved locally in the terminal.
    */
   private reconcileAskQuestion(): void {
-    if (this.disposed || !this.transcriptReader) return;
+    if (this.disposed || !this.transcriptReader?.getPendingAskQuestion) return;
     const pending = this.transcriptReader.getPendingAskQuestion();
 
     if (this.activeAskQuestion && (!pending || pending.key !== this.activeAskQuestion.key)) {
@@ -1290,7 +1338,7 @@ export class BridgedAgentSession {
     } catch (e) {
       this.d.onLog?.(`ask_question disk sync error: ${errMsg(e)}`);
     }
-    return this.transcriptReader.getPendingAskQuestion()?.key === key;
+    return this.transcriptReader.getPendingAskQuestion?.()?.key === key;
   }
 
   private handleAskQuestionRemoteAnswer(

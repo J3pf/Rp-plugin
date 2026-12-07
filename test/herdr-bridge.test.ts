@@ -3127,4 +3127,181 @@ describe("agy background run_command tasks", () => {
       vi.useRealTimers();
     }
   });
+
+  it("bridges Claude Code and Codex sessions using structured JSONL transcript readers", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "rp-bridge-claude-codex-"));
+    try {
+    const cwd = path.join(home, "workspace");
+    fs.mkdirSync(cwd, { recursive: true });
+
+    // 1. Claude Code JSONL with tool_use + Agent subagent
+    const slug = path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, "-");
+    const claudeDir = path.join(home, ".claude", "projects", slug);
+    fs.mkdirSync(claudeDir, { recursive: true });
+    const claudePath = path.join(claudeDir, "claude-sess-1.jsonl");
+    fs.writeFileSync(
+      claudePath,
+      [
+        JSON.stringify({
+          uuid: "u-1",
+          timestamp: "2026-12-06T20:00:00Z",
+          type: "user",
+          message: { role: "user", content: "Inspect auth module" },
+        }),
+        JSON.stringify({
+          uuid: "a-1",
+          timestamp: "2026-12-06T20:00:02Z",
+          type: "assistant",
+          message: {
+            role: "assistant",
+            model: "claude-opus-4-6[1m]",
+            usage: { input_tokens: 100_000, output_tokens: 5_000 },
+            content: [
+              { type: "thinking", thinking: "Checking auth" },
+              { type: "tool_use", id: "tu-sub", name: "Agent", input: { subagent_type: "research", description: "Audit auth" } },
+            ],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const cfg: RpConfig = { ...DEFAULT_CONFIG, relayUrl: "https://relay.example.com", machineId: "m1", machineToken: "tok" };
+    const tc = { instance: null as FakeTransport | null };
+    const claudeSession = new BridgedAgentSession(
+      {
+        agent: "claude",
+        sessionId: "claude-sess-1",
+        status: "working",
+        cwd,
+        paneId: "pane-claude",
+        tabId: "tab-c",
+        workspaceId: "ws-1",
+        title: "claude",
+        stateChangeSeq: 1,
+      },
+      {
+        relayUrl: "https://relay.example.com",
+        machineId: "m1",
+        token: "tok",
+        cfg,
+        herdrSession: null,
+        runner: async () => ({ code: 0, stdout: "{}", stderr: "" }),
+        connectionFactory: (opts) =>
+          new Connection({
+            ...opts,
+            transportFactory: (_name, handlers) => {
+              const ft = new FakeTransport("ws", handlers);
+              tc.instance = ft;
+              return ft;
+            },
+          }),
+        homeDir: home,
+        activePollIntervalMs: 60_000,
+      },
+    );
+
+    try {
+      tc.instance!.open();
+      tc.instance!.receive({ v: 1, id: "w1", t: "agent.welcome", ts: Date.now(), d: { serverTime: Date.now(), lastSeq: null, pendingAnswers: [] } });
+      const snap = tc.instance!.sent.find((e) => e.t === "agent.snapshot");
+      expect(snap).toBeDefined();
+      const entries = (snap!.d as any).entries as any[];
+      expect(entries.some((e) => e.kind === "user")).toBe(true);
+      expect(entries.some((e) => e.kind === "assistant" && Array.isArray(e.msg?.content) && e.msg.content.some((b: any) => b.type === "toolCall" && b.name === "subagent_run"))).toBe(true);
+      expect(tc.instance!.sent.some((e) => e.t === "agent.event" && (e.d as any).e?.type === "subagent_update" && (e.d as any).e?.status === "running")).toBe(true);
+
+      // Append tool_result completing the Claude subagent
+      fs.appendFileSync(
+        claudePath,
+        JSON.stringify({
+          uuid: "u-2",
+          timestamp: "2026-12-06T20:00:10Z",
+          type: "user",
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-sub", content: "Auth clean" }] },
+        }) + "\n",
+      );
+      await claudeSession.pollTranscriptNow();
+      expect(tc.instance!.sent.some((e) => e.t === "agent.event" && (e.d as any).e?.type === "subagent_update" && (e.d as any).e?.status === "completed")).toBe(true);
+    } finally {
+      claudeSession.stop();
+    }
+
+    // 2. Codex JSONL with turn_context + function_call + function_call_output
+    const codexDir = path.join(home, ".codex", "sessions", "2026", "12", "06");
+    fs.mkdirSync(codexDir, { recursive: true });
+    const codexPath = path.join(codexDir, "rollout-2026-12-06T20-00-00-codex-sess-1.jsonl");
+    fs.writeFileSync(
+      codexPath,
+      [
+        JSON.stringify({ timestamp: "2026-12-06T20:00:00Z", type: "session_meta", payload: { cwd } }),
+        JSON.stringify({ timestamp: "2026-12-06T20:00:01Z", type: "turn_context", payload: { model: "gpt-5.6-sol" } }),
+        JSON.stringify({ timestamp: "2026-12-06T20:00:02Z", type: "event_msg", payload: { type: "user_message", message: "Run unit tests" } }),
+        JSON.stringify({
+          timestamp: "2026-12-06T20:00:03Z",
+          type: "response_item",
+          payload: { type: "function_call", call_id: "fc-1", name: "exec_command", arguments: JSON.stringify({ cmd: "npm test" }) },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const tx = { instance: null as FakeTransport | null };
+    const codexSession = new BridgedAgentSession(
+      {
+        agent: "codex",
+        sessionId: "codex-sess-1",
+        status: "working",
+        cwd,
+        paneId: "pane-codex",
+        tabId: "tab-x",
+        workspaceId: "ws-1",
+        title: "codex",
+        stateChangeSeq: 1,
+      },
+      {
+        relayUrl: "https://relay.example.com",
+        machineId: "m1",
+        token: "tok",
+        cfg,
+        herdrSession: null,
+        runner: async () => ({ code: 0, stdout: "{}", stderr: "" }),
+        connectionFactory: (opts) =>
+          new Connection({
+            ...opts,
+            transportFactory: (_name, handlers) => {
+              const ft = new FakeTransport("ws", handlers);
+              tx.instance = ft;
+              return ft;
+            },
+          }),
+        homeDir: home,
+        activePollIntervalMs: 60_000,
+      },
+    );
+
+    try {
+      tx.instance!.open();
+      tx.instance!.receive({ v: 1, id: "w2", t: "agent.welcome", ts: Date.now(), d: { serverTime: Date.now(), lastSeq: null, pendingAnswers: [] } });
+      const snap = tx.instance!.sent.find((e) => e.t === "agent.snapshot");
+      expect(snap).toBeDefined();
+      const entries = (snap!.d as any).entries as any[];
+      expect(entries.some((e) => e.kind === "user")).toBe(true);
+      expect(entries.some((e) => e.kind === "assistant" && Array.isArray(e.msg?.content) && e.msg.content.some((b: any) => b.type === "toolCall" && b.name === "bash"))).toBe(true);
+
+      fs.appendFileSync(
+        codexPath,
+        JSON.stringify({
+          timestamp: "2026-12-06T20:00:08Z",
+          type: "response_item",
+          payload: { type: "function_call_output", call_id: "fc-1", output: "Process exited with code 0\nAll passed" },
+        }) + "\n",
+      );
+      await codexSession.pollTranscriptNow();
+      expect(tx.instance!.sent.some((e) => e.t === "agent.event" && (e.d as any).e?.type === "tool_execution_end" && (e.d as any).e?.toolCallId === "fc-1")).toBe(true);
+    } finally {
+      codexSession.stop();
+    }
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
 });
