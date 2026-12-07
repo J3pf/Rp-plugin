@@ -289,11 +289,13 @@ function readSessionContext(context) {
     if (!cwd)
         return null;
     const sessionDir = typeof call("getSessionDir") === "string" ? call("getSessionDir") : undefined;
+    const usesDefaultRaw = call("usesDefaultSessionDir");
+    const usesDefault = typeof usesDefaultRaw === "boolean" ? usesDefaultRaw : undefined;
     const currentId = typeof call("getSessionId") === "string" ? call("getSessionId") : "";
     const switchSession = typeof ctx.switchSession === "function"
         ? (sessionPath) => ctx.switchSession.call(ctx, sessionPath)
         : undefined;
-    return { cwd, sessionDir, currentId, switchSession };
+    return { cwd, sessionDir, usesDefault, currentId, switchSession };
 }
 async function listSessionsState(context, scope, override) {
     const sCtx = readSessionContext(context);
@@ -301,7 +303,9 @@ async function listSessionsState(context, scope, override) {
     if (!sCtx || !sm)
         return { available: false, canSwitch: false, items: [] };
     try {
-        const rawList = scope === "all" ? await sm.listAll(sCtx.sessionDir) : await sm.list(sCtx.cwd, sCtx.sessionDir);
+        const rawList = scope === "all"
+            ? await sm.listAll(sCtx.usesDefault === false ? sCtx.sessionDir : undefined)
+            : await sm.list(sCtx.cwd, sCtx.sessionDir);
         const items = [];
         if (Array.isArray(rawList)) {
             for (const entry of rawList) {
@@ -643,13 +647,17 @@ export async function handleGentleControl(pi, context, req, opts) {
                     items: saved.items,
                 };
                 if (raw?.status === "confirmation_required") {
+                    const confirmationToken = typeof raw.confirmation === "string" ? truncateStr(raw.confirmation.trim(), 128) : "";
+                    if (!confirmationToken) {
+                        return { reqId, ok: false, action, profiles, error: "Profile confirmation token missing" };
+                    }
                     const profileResult = {
                         status: "confirmation_required",
                         profile,
                         mode,
                         title: truncateStr(String(raw.title ?? "Confirm profile change"), 200),
                         message: truncateStr(String(raw.message ?? ""), 1000),
-                        confirmation: truncateStr(String(raw.confirmation ?? ""), 128),
+                        confirmation: confirmationToken,
                     };
                     return { reqId, ok: true, action, profiles, profileResult };
                 }
@@ -749,7 +757,10 @@ export async function handleGentleControl(pi, context, req, opts) {
                 if (!foundPath) {
                     return { reqId, ok: false, action, error: "Session not found" };
                 }
-                await sCtx.switchSession(foundPath);
+                const outcome = await sCtx.switchSession(foundPath);
+                if (outcome && typeof outcome === "object" && outcome.cancelled === true) {
+                    return { reqId, ok: false, action, error: "Session switch was cancelled" };
+                }
                 return { reqId, ok: true, action };
             }
             catch (err) {

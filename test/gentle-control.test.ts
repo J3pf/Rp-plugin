@@ -14,7 +14,9 @@ import {
 } from "../src/extension/gentle-control.ts";
 import { parseGentleMode } from "../src/extension/environment.ts";
 import { routeInbound } from "../src/extension/inbound.ts";
+import { Runtime } from "../src/extension/runtime.ts";
 import { envelope } from "../src/shared/protocol.ts";
+import { baseConfig, makeCtx, makePi, noEnv, waitUntil } from "./helpers.ts";
 
 function fakePi(handlers: Record<string, (data: any) => void>) {
   return {
@@ -436,5 +438,225 @@ describe("gentle-control", () => {
     } finally {
       fs.rmSync(tmpCfg, { recursive: true, force: true });
     }
+  });
+
+  it("returns cancelled error when switchSession resolves with { cancelled: true } (JD-C1)", async () => {
+    const ctx = {
+      cwd: "/home/dev/RemotePi",
+      sessionManager: {
+        getCwd: () => "/home/dev/RemotePi",
+        getSessionDir: () => "/tmp/sessions",
+        getSessionId: () => "sess-1",
+      },
+      switchSession: vi.fn(async () => ({ cancelled: true })),
+    };
+    const sessionManager = {
+      list: async () => [],
+      listAll: async () => [],
+      findById: (_cwd: string, id: string) => (id === "sess-2" ? "/tmp/sessions/sess-2.jsonl" : undefined),
+    };
+    const res = await handleGentleControl(
+      { events: { emit: vi.fn() } },
+      ctx,
+      { reqId: "r-cancel-sw", deviceId: "d1", action: "switch_session", sessionId: "sess-2" },
+      { redactContent: false, discoveryTimeoutMs: 20, sessionManager },
+    );
+    expect(res).toEqual({
+      reqId: "r-cancel-sw",
+      ok: false,
+      action: "switch_session",
+      error: "Session switch was cancelled",
+    });
+  });
+
+  it("flushes switch_session result once before conn.stop() when Runtime disposes during switch (JD-C1)", async () => {
+    const events: Array<{ op: string; t?: string; d?: any }> = [];
+    let onMessage!: (env: any) => void;
+    const fakeConn = {
+      connected: true,
+      transportName: "ws" as const,
+      start: vi.fn(),
+      stop: vi.fn(() => events.push({ op: "stop" })),
+      send: (t: string, d: any) => events.push({ op: "send", t, d }),
+      sendDirect: (t: string, d: any) => events.push({ op: "sendDirect", t, d }),
+      whenConnected: async () => true,
+    };
+    const { pi } = makePi();
+    let resolveSwitch!: (v: unknown) => void;
+    const ctx = makeCtx({ sessionId: "sess-old" });
+    ctx.sessionManager.getCwd = () => "/home/dev/RemotePi";
+    ctx.sessionManager.getSessionDir = () => "/tmp/sessions";
+    ctx.switchSession = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveSwitch = resolve;
+        }),
+    );
+    const sessionManager = {
+      list: async () => [],
+      listAll: async () => [],
+      findById: (_cwd: string, id: string) => (id === "sess-new" ? "/tmp/sessions/sess-new.jsonl" : undefined),
+    };
+
+    const rt = new Runtime(pi, ctx, baseConfig("http://127.0.0.1:1"), noEnv, "startup", {
+      connectionFactory: (opts) => {
+        onMessage = opts.onMessage;
+        return fakeConn as any;
+      },
+      detectTheme: () => null,
+      sessionManager,
+    });
+    rt.start();
+
+    onMessage(envelope("agent.control", { reqId: "r-sw-dispose", deviceId: "d1", action: "switch_session", sessionId: "sess-new" }));
+    await waitUntil(() => ctx.switchSession.mock.calls.length === 1, 2000, "switchSession called");
+
+    await rt.dispose();
+    resolveSwitch({ cancelled: false });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const results = events.filter((e) => e.op === "sendDirect" && e.t === "agent.control.result");
+    expect(results).toHaveLength(1);
+    expect(results[0]!.d).toEqual({
+      reqId: "r-sw-dispose",
+      agentId: rt.agentId,
+      ok: true,
+      action: "switch_session",
+    });
+    const resultIdx = events.indexOf(results[0]!);
+    const stopIdx = events.findIndex((e) => e.op === "stop");
+    expect(stopIdx).toBeGreaterThan(resultIdx);
+  });
+
+  it("propagates set_permission_mode safely on longpoll and ws and attaches agentId to agent.control.result (JD-S1, JD-S2)", async () => {
+    for (const transport of ["longpoll", "ws"] as const) {
+      const sentDirect: Array<{ t: string; d: any }> = [];
+      let onMessage!: (env: any) => void;
+      const fakeConn = {
+        connected: true,
+        transportName: transport,
+        start: vi.fn(),
+        stop: vi.fn(),
+        send: vi.fn(),
+        sendDirect: (t: string, d: any) => sentDirect.push({ t, d }),
+        whenConnected: async () => true,
+      };
+      const { pi, events } = makePi();
+      let mode = "normal";
+      events.on(YOLO_HOST_UI_CHANNEL, ({ respond }: any) => {
+        respond({
+          read: async () => (mode === "yolo" || mode === "super-yolo" ? "ON" : "OFF"),
+          readSnapshot: async () => ({ yolo: "ON", mode, defaultMode: "normal" }),
+          setMode: async (m: string) => {
+            mode = m;
+            return true;
+          },
+          toggle: async () => {},
+          observe: () => () => {},
+          dispose: vi.fn(),
+        });
+      });
+
+      const rt = new Runtime(pi, makeCtx({ sessionId: `sess-${transport}` }), baseConfig("http://127.0.0.1:1"), noEnv, "startup", {
+        connectionFactory: (opts) => {
+          onMessage = opts.onMessage;
+          return fakeConn as any;
+        },
+        detectTheme: () => null,
+      });
+      rt.start();
+
+      onMessage(envelope("agent.control", { reqId: `r-mode-${transport}`, deviceId: "d1", action: "set_permission_mode", mode: "super-yolo" }));
+      await waitUntil(() => sentDirect.some((m) => m.t === "agent.control.result"), 2000, "control result");
+
+      const statusMsg = sentDirect.find((m) => m.t === "agent.statuses");
+      expect(statusMsg?.d?.items?.["gentle:mode"]).toBe("Permissions: SUPER-YOLO");
+
+      const helloMsg = sentDirect.find((m) => m.t === "agent.hello");
+      if (transport === "longpoll") {
+        expect(helloMsg).toBeUndefined();
+      } else {
+        expect(helloMsg).toBeDefined();
+        expect(helloMsg?.d?.gentle?.mode).toBe("super-yolo");
+      }
+
+      const resultMsg = sentDirect.find((m) => m.t === "agent.control.result");
+      expect(resultMsg?.d).toMatchObject({
+        reqId: `r-mode-${transport}`,
+        agentId: rt.agentId,
+        ok: true,
+        action: "set_permission_mode",
+      });
+
+      await rt.dispose();
+    }
+  });
+
+  it("passes undefined to listAll when usesDefaultSessionDir is true or absent, and sessionDir when false (JD-S6)", async () => {
+    const listAll = vi.fn(async () => []);
+    const sessionManager = {
+      list: vi.fn(async () => []),
+      listAll,
+      findById: () => undefined,
+    };
+
+    const defaultCtx = {
+      cwd: "/home/dev/RemotePi",
+      sessionManager: {
+        getCwd: () => "/home/dev/RemotePi",
+        getSessionDir: () => "/home/dev/.pi/sessions/--home-dev-RemotePi--",
+        getSessionId: () => "s1",
+        usesDefaultSessionDir: () => true,
+      },
+    };
+    await handleGentleControl(
+      { events: { emit: vi.fn() } },
+      defaultCtx,
+      { reqId: "r-all-default", deviceId: "d1", action: "list_sessions", sessionScope: "all" },
+      { redactContent: false, discoveryTimeoutMs: 20, sessionManager },
+    );
+    expect(listAll).toHaveBeenLastCalledWith(undefined);
+
+    const customCtx = {
+      cwd: "/home/dev/RemotePi",
+      sessionManager: {
+        getCwd: () => "/home/dev/RemotePi",
+        getSessionDir: () => "/custom/sessions",
+        getSessionId: () => "s1",
+        usesDefaultSessionDir: () => false,
+      },
+    };
+    await handleGentleControl(
+      { events: { emit: vi.fn() } },
+      customCtx,
+      { reqId: "r-all-custom", deviceId: "d1", action: "list_sessions", sessionScope: "all" },
+      { redactContent: false, discoveryTimeoutMs: 20, sessionManager },
+    );
+    expect(listAll).toHaveBeenLastCalledWith("/custom/sessions");
+  });
+
+  it("rejects confirmation_required when profile confirmation token is blank (JD-S4)", async () => {
+    const pi = fakePi({
+      [PROFILES_SERVICE_CHANNEL]: ({ respond }) => {
+        respond({
+          schema: PROFILES_SERVICE_SCHEMA,
+          apply: async () => ({
+            status: "confirmation_required" as const,
+            title: "Confirm",
+            message: "Apply?",
+            confirmation: "   ",
+          }),
+          dispose: vi.fn(),
+        });
+      },
+    });
+    const res = await handleGentleControl(
+      pi,
+      {},
+      { reqId: "r-blank-tok", deviceId: "d1", action: "apply_profile", profile: "fast-local", profileMode: "session" },
+      { redactContent: false, discoveryTimeoutMs: 20, env: {}, homeDir: "/nonexistent-rp-test-home" },
+    );
+    expect(res.ok).toBe(false);
+    expect(res.error).toBe("Profile confirmation token missing");
   });
 });

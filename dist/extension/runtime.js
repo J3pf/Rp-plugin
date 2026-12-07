@@ -72,6 +72,8 @@ export class Runtime {
     everConnected = false;
     lastCtx;
     detectTheme;
+    sessionManager;
+    pendingSwitchControlReqId = null;
     initialBranch = null;
     cachedToolCount = -1;
     cachedToolMap = null;
@@ -100,6 +102,7 @@ export class Runtime {
         this.herdrBlocker = new HerdrBlocker(pi.events, !!env.herdr);
         this.osc7501 = new Osc7501Emitter({ app: env.launcher === "gentle-shell" ? "gentle-shell" : "pi" });
         this.detectTheme = opts.detectTheme ?? (() => detectActiveTheme());
+        this.sessionManager = opts.sessionManager;
         this.statuses = new StatusTracker((status, detail) => {
             this.conn.send("agent.status", { status, ...(detail ? { detail } : {}) });
             const openPrompt = status === "waiting_input" ? this.broker.openPrompts()[0] : undefined;
@@ -325,6 +328,9 @@ export class Runtime {
             return;
         this.disposed = true;
         const hadOpenPrompts = this.broker.openCount > 0;
+        const pendingSwitchReqId = this.pendingSwitchControlReqId;
+        this.pendingSwitchControlReqId = null;
+        const shouldSendSwitchResult = !!pendingSwitchReqId && this.conn.connected;
         const shouldSendClosed = closeInHerdr && !!this.env.herdr?.paneId && this.conn.connected;
         this.comm.reset();
         try {
@@ -339,6 +345,14 @@ export class Runtime {
             this.statuses.dispose();
             this.mirror.uninstall();
             this.osc7501.clear();
+            if (shouldSendSwitchResult && pendingSwitchReqId) {
+                this.conn.sendDirect("agent.control.result", {
+                    reqId: pendingSwitchReqId,
+                    agentId: this.agentId,
+                    ok: true,
+                    action: "switch_session",
+                });
+            }
             if (shouldSendClosed) {
                 this.conn.sendDirect("agent.closed", { reason: "pane_closed" });
             }
@@ -358,8 +372,8 @@ export class Runtime {
             }
         }
         finally {
-            if (hadOpenPrompts || shouldSendClosed) {
-                // give the socket a tick to flush prompt.resolved / agent.closed before closing
+            if (hadOpenPrompts || shouldSendClosed || shouldSendSwitchResult) {
+                // give the socket a tick to flush prompt.resolved / agent.closed / agent.control.result before closing
                 await new Promise((r) => {
                     const t = setTimeout(r, 50);
                     t.unref?.();
@@ -464,7 +478,7 @@ export class Runtime {
             for (const w of this.dialogWaiters.splice(0))
                 w.resolve(true);
         const kind = ev?.kind;
-        if (kind === "custom" || kind === "editor") {
+        if (kind === "custom" || (kind === "editor" && !this.mirror.dialogs)) {
             let track;
             if (active) {
                 track = !this.adapters.active() && !this.broker.hasAdapterPrompt();
@@ -510,20 +524,41 @@ export class Runtime {
     async handleControl(req) {
         if (this.disposed)
             return;
-        const res = await handleGentleControl(this.pi, this.lastCtx, req, {
-            redactContent: this.cfg.redactContent,
-        });
+        const isSwitch = req.action === "switch_session";
+        if (isSwitch) {
+            this.pendingSwitchControlReqId = req.reqId;
+        }
+        let res;
+        try {
+            res = await handleGentleControl(this.pi, this.lastCtx, req, {
+                redactContent: this.cfg.redactContent,
+                ...(this.sessionManager !== undefined ? { sessionManager: this.sessionManager } : {}),
+            });
+        }
+        finally {
+            if (isSwitch && this.pendingSwitchControlReqId === req.reqId) {
+                this.pendingSwitchControlReqId = null;
+            }
+        }
         if (this.disposed)
             return;
         if (req.action === "set_permission_mode" && res.ok && res.permissions?.mode) {
-            this.statuses.gentleMode = res.permissions.mode;
+            const mode = res.permissions.mode;
+            this.statuses.observe("gentle:mode", `Permissions: ${mode.toUpperCase()}`);
+            this.statuses.gentleMode = mode;
             this.statuses.sawGentleStatus = true;
             if (this.conn?.connected) {
-                this.conn.sendDirect("agent.hello", this.makeHello());
+                const items = this.filterStatuses(this.statuses.snapshot());
+                if (Object.keys(items).length) {
+                    this.conn.sendDirect("agent.statuses", { items });
+                }
+                if (this.conn.transportName === "ws") {
+                    this.conn.sendDirect("agent.hello", this.makeHello());
+                }
             }
         }
         if (this.conn?.connected) {
-            this.conn.sendDirect("agent.control.result", res);
+            this.conn.sendDirect("agent.control.result", { ...res, agentId: this.agentId });
         }
     }
     onWelcome(w) {

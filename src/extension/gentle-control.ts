@@ -345,6 +345,7 @@ async function resolveSessionManager(override?: SessionManagerOwner | null): Pro
 function readSessionContext(context: unknown): {
   cwd: string;
   sessionDir?: string;
+  usesDefault?: boolean;
   currentId: string;
   switchSession?: (sessionPath: string) => Promise<unknown>;
 } | null {
@@ -362,12 +363,14 @@ function readSessionContext(context: unknown): {
   const cwd = (typeof call("getCwd") === "string" ? (call("getCwd") as string) : undefined) ?? (typeof ctx.cwd === "string" ? ctx.cwd : "");
   if (!cwd) return null;
   const sessionDir = typeof call("getSessionDir") === "string" ? (call("getSessionDir") as string) : undefined;
+  const usesDefaultRaw = call("usesDefaultSessionDir");
+  const usesDefault = typeof usesDefaultRaw === "boolean" ? usesDefaultRaw : undefined;
   const currentId = typeof call("getSessionId") === "string" ? (call("getSessionId") as string) : "";
   const switchSession =
     typeof ctx.switchSession === "function"
       ? (sessionPath: string) => (ctx.switchSession as (p: string) => Promise<unknown>).call(ctx, sessionPath)
       : undefined;
-  return { cwd, sessionDir, currentId, switchSession };
+  return { cwd, sessionDir, usesDefault, currentId, switchSession };
 }
 
 async function listSessionsState(
@@ -379,7 +382,10 @@ async function listSessionsState(
   const sm = await resolveSessionManager(override);
   if (!sCtx || !sm) return { available: false, canSwitch: false, items: [] };
   try {
-    const rawList = scope === "all" ? await sm.listAll(sCtx.sessionDir) : await sm.list(sCtx.cwd, sCtx.sessionDir);
+    const rawList =
+      scope === "all"
+        ? await sm.listAll(sCtx.usesDefault === false ? sCtx.sessionDir : undefined)
+        : await sm.list(sCtx.cwd, sCtx.sessionDir);
     const items: GentleSessionItem[] = [];
     if (Array.isArray(rawList)) {
       for (const entry of rawList) {
@@ -739,13 +745,18 @@ export async function handleGentleControl(
           items: saved.items,
         };
         if (raw?.status === "confirmation_required") {
+          const confirmationToken =
+            typeof raw.confirmation === "string" ? truncateStr(raw.confirmation.trim(), 128) : "";
+          if (!confirmationToken) {
+            return { reqId, ok: false, action, profiles, error: "Profile confirmation token missing" };
+          }
           const profileResult: GentleProfileApplyResult = {
             status: "confirmation_required",
             profile,
             mode,
             title: truncateStr(String(raw.title ?? "Confirm profile change"), 200),
             message: truncateStr(String(raw.message ?? ""), 1000),
-            confirmation: truncateStr(String(raw.confirmation ?? ""), 128),
+            confirmation: confirmationToken,
           };
           return { reqId, ok: true, action, profiles, profileResult };
         }
@@ -844,7 +855,10 @@ export async function handleGentleControl(
         if (!foundPath) {
           return { reqId, ok: false, action, error: "Session not found" };
         }
-        await sCtx.switchSession(foundPath);
+        const outcome = await sCtx.switchSession(foundPath);
+        if (outcome && typeof outcome === "object" && (outcome as { cancelled?: unknown }).cancelled === true) {
+          return { reqId, ok: false, action, error: "Session switch was cancelled" };
+        }
         return { reqId, ok: true, action };
       } catch (err) {
         return { reqId, ok: false, action, error: safeError(err) };

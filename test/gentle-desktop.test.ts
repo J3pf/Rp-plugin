@@ -464,4 +464,58 @@ describe("Gentle Shell Desktop compatibility (Phase 1)", () => {
     expect(redactedEmitted).toHaveLength(1);
     expect(redactedEmitted[0].result).toBeUndefined();
   });
+
+  it("Runtime.terminalWait skips editor events when mirror.dialogs is true and tracks them when false (JD-S3)", async () => {
+    const makeRuntime = (mirrorDialogs: boolean) => {
+      const sent: Array<{ t: string; d: any }> = [];
+      const fakeConn = {
+        connected: true,
+        transportName: "ws" as const,
+        start: vi.fn(),
+        stop: vi.fn(),
+        send: (t: string, d: any) => sent.push({ t, d }),
+        sendDirect: (t: string, d: any) => sent.push({ t, d }),
+        whenConnected: async () => true,
+      };
+      const pi = {
+        getAllTools: () => [],
+        registerTool: vi.fn(),
+        sendUserMessage: vi.fn(),
+        appendEntry: vi.fn(),
+        getFlag: () => undefined,
+        events: { emit: vi.fn(), on: vi.fn() },
+      } as any;
+      const ctx = fakeCtx();
+      const env = detectStaticEnv({});
+      const rt = new Runtime(pi, ctx, baseConfig("http://127.0.0.1:1", { mirrorDialogs }), env, "startup", {
+        connectionFactory: () => fakeConn as any,
+        detectTheme: () => null,
+      });
+      rt.start();
+      return { rt, sent };
+    };
+
+    const mirrored = makeRuntime(true);
+    expect(mirrored.rt.mirror.dialogs).toBe(true);
+    mirrored.rt.terminalWait({ kind: "editor", title: "Edit notes" }, true);
+    mirrored.rt.terminalWait({ kind: "editor", title: "Edit notes" }, false);
+    expect(mirrored.sent.filter((m) => m.t === "agent.event" && m.d?.e?.type === "terminal_wait")).toHaveLength(0);
+    // Custom dialogs are still tracked when mirror.dialogs is true
+    mirrored.rt.terminalWait({ kind: "custom", title: "Custom" }, true);
+    mirrored.rt.terminalWait({ kind: "custom", title: "Custom" }, false);
+    expect(mirrored.sent.filter((m) => m.t === "agent.event" && m.d?.e?.type === "terminal_wait")).toHaveLength(2);
+    await mirrored.rt.dispose();
+
+    const unmirrored = makeRuntime(false);
+    expect(unmirrored.rt.mirror.dialogs).toBe(false);
+    unmirrored.rt.terminalWait({ kind: "editor", title: "Edit notes" }, true);
+    expect(unmirrored.rt.statuses.current).toBe("waiting_input");
+    unmirrored.rt.terminalWait({ kind: "editor", title: "Edit notes" }, false);
+    expect(unmirrored.rt.statuses.current).toBe("idle");
+    const unmirroredWaits = unmirrored.sent.filter((m) => m.t === "agent.event" && m.d?.e?.type === "terminal_wait");
+    expect(unmirroredWaits).toHaveLength(2);
+    expect(unmirroredWaits[0]!.d.e).toMatchObject({ type: "terminal_wait", kind: "editor", active: true });
+    expect(unmirroredWaits[1]!.d.e).toMatchObject({ type: "terminal_wait", kind: "editor", active: false });
+    await unmirrored.rt.dispose();
+  });
 });
