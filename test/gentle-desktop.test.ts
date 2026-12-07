@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { detectStaticEnv, isEphemeralRpcPrewarm } from "../src/extension/environment.ts";
+import { Forwarder, LIMITS, normalizeMessage } from "../src/extension/forwarder.ts";
 import { Broker } from "../src/extension/prompts/broker.ts";
 import { Classifier } from "../src/extension/prompts/classify.ts";
 import { installMirror } from "../src/extension/prompts/mirror.ts";
@@ -403,5 +404,64 @@ describe("Gentle Shell Desktop compatibility (Phase 1)", () => {
     expect(ctx.ui.notify).toHaveBeenCalledWith("Answered from phone", "info");
 
     await rt.dispose();
+  });
+
+  it("Forwarder and normalizeMessage preserve gentle_ui structured details up to 64 KiB and strip under redaction", () => {
+    const rows = Array.from({ length: 360 }, (_, i) => ({
+      id: `row-${i}`,
+      cells: { name: `Test suite item number ${i} with descriptive label`, status: i % 2 === 0 ? "passing" : "failing", duration: `${i * 12}ms` },
+    }));
+    const surface = {
+      id: "flaky-tests",
+      version: 2,
+      kind: "table",
+      title: "Flaky tests",
+      spec: {
+        columns: [
+          { key: "name", label: "Test", type: "text", align: "left" },
+          { key: "status", label: "Status", type: "status", align: "left" },
+          { key: "duration", label: "Duration", type: "number", align: "right" },
+        ],
+        rows,
+      },
+    };
+    const surfaceBytes = Buffer.byteLength(JSON.stringify(surface), "utf8");
+    expect(surfaceBytes).toBeGreaterThan(LIMITS.resultMaxBytes);
+    expect(surfaceBytes).toBeLessThan(LIMITS.gentleUiDetailsMaxBytes);
+
+    const emitted: any[] = [];
+    const fwd = new Forwarder({ send: (e) => emitted.push(e), redact: false });
+    fwd.handle("tool_execution_end", {
+      toolCallId: "tc-genui-1",
+      toolName: "gentle_ui",
+      isError: false,
+      result: { content: [{ type: "text", text: "Shown table" }], details: surface },
+    });
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].result.details).toEqual(surface);
+    expect(emitted[0].truncated).toBeUndefined();
+
+    // Snapshot / message_end normalization also preserves gentle_ui toolResult details up to 64 KiB
+    const normalized = normalizeMessage({
+      role: "toolResult",
+      toolCallId: "tc-genui-1",
+      toolName: "gentle_ui",
+      content: [{ type: "text", text: "Shown table" }],
+      details: surface,
+    });
+    expect(normalized.details).toEqual(surface);
+    expect(normalized.truncated).toBeUndefined();
+
+    // Redacted mode still strips gentle_ui result completely
+    const redactedEmitted: any[] = [];
+    const redactedFwd = new Forwarder({ send: (e) => redactedEmitted.push(e), redact: true });
+    redactedFwd.handle("tool_execution_end", {
+      toolCallId: "tc-genui-2",
+      toolName: "gentle_ui",
+      isError: false,
+      result: { content: [{ type: "text", text: "Secret table" }], details: surface },
+    });
+    expect(redactedEmitted).toHaveLength(1);
+    expect(redactedEmitted[0].result).toBeUndefined();
   });
 });

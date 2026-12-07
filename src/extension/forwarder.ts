@@ -33,6 +33,7 @@ export const LIMITS = {
   updateIntervalMs: 500,
   updateMaxBytes: 8 * 1024,
   resultMaxBytes: 32 * 1024,
+  gentleUiDetailsMaxBytes: 64 * 1024,
   thinkingMaxBytes: 16 * 1024,
   toolArgsMaxBytes: 16 * 1024,
   summaryMaxBytes: 16 * 1024,
@@ -220,7 +221,11 @@ export function normalizeMessage(
     }
   }
   if (msg.details !== undefined) {
-    const d = truncateJsonValue(msg.details, maxTextBytes);
+    const detailsBudget =
+      msg.role === "toolResult" && msg.toolName === "gentle_ui"
+        ? Math.max(maxTextBytes, LIMITS.gentleUiDetailsMaxBytes)
+        : maxTextBytes;
+    const d = truncateJsonValue(msg.details, detailsBudget);
     if (d.truncated) {
       const c = clone();
       c.details = d.value;
@@ -234,6 +239,7 @@ export function normalizeToolResult(
   result: any,
   maxBytes: number,
   resolveImageBlock?: ImageBlockResolver,
+  detailsMaxBytes = maxBytes,
 ): { result: any; truncated: boolean } {
   if (!result || typeof result !== "object") {
     if (typeof result === "string") {
@@ -252,7 +258,7 @@ export function normalizeToolResult(
     });
   }
   if (out.details !== undefined) {
-    const d = truncateJsonValue(out.details, maxBytes);
+    const d = truncateJsonValue(out.details, detailsMaxBytes);
     if (d.truncated) {
       out.details = d.value;
       truncated = true;
@@ -465,7 +471,14 @@ export class Forwarder {
       ...(ev?.parentToolCallId ? { parentToolCallId: ev.parentToolCallId } : {}),
     };
     if (this.d.redact) return this.d.send(base);
-    const { result, truncated } = normalizeToolResult(ev?.result, LIMITS.resultMaxBytes, this.d.resolveImageBlock);
+    const detailsMaxBytes =
+      ev?.toolName === "gentle_ui" ? LIMITS.gentleUiDetailsMaxBytes : LIMITS.resultMaxBytes;
+    const { result, truncated } = normalizeToolResult(
+      ev?.result,
+      LIMITS.resultMaxBytes,
+      this.d.resolveImageBlock,
+      detailsMaxBytes,
+    );
     this.d.send({ ...base, result, ...(truncated ? { truncated: true } : {}) });
   }
 

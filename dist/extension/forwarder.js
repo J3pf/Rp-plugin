@@ -21,6 +21,7 @@ export const LIMITS = {
     updateIntervalMs: 500,
     updateMaxBytes: 8 * 1024,
     resultMaxBytes: 32 * 1024,
+    gentleUiDetailsMaxBytes: 64 * 1024,
     thinkingMaxBytes: 16 * 1024,
     toolArgsMaxBytes: 16 * 1024,
     summaryMaxBytes: 16 * 1024,
@@ -206,7 +207,10 @@ export function normalizeMessage(msg, maxTextBytes = LIMITS.resultMaxBytes, opts
         }
     }
     if (msg.details !== undefined) {
-        const d = truncateJsonValue(msg.details, maxTextBytes);
+        const detailsBudget = msg.role === "toolResult" && msg.toolName === "gentle_ui"
+            ? Math.max(maxTextBytes, LIMITS.gentleUiDetailsMaxBytes)
+            : maxTextBytes;
+        const d = truncateJsonValue(msg.details, detailsBudget);
         if (d.truncated) {
             const c = clone();
             c.details = d.value;
@@ -215,7 +219,7 @@ export function normalizeMessage(msg, maxTextBytes = LIMITS.resultMaxBytes, opts
     }
     return out;
 }
-export function normalizeToolResult(result, maxBytes, resolveImageBlock) {
+export function normalizeToolResult(result, maxBytes, resolveImageBlock, detailsMaxBytes = maxBytes) {
     if (!result || typeof result !== "object") {
         if (typeof result === "string") {
             const t = truncateBytes(result, maxBytes);
@@ -234,7 +238,7 @@ export function normalizeToolResult(result, maxBytes, resolveImageBlock) {
         });
     }
     if (out.details !== undefined) {
-        const d = truncateJsonValue(out.details, maxBytes);
+        const d = truncateJsonValue(out.details, detailsMaxBytes);
         if (d.truncated) {
             out.details = d.value;
             truncated = true;
@@ -433,7 +437,8 @@ export class Forwarder {
         };
         if (this.d.redact)
             return this.d.send(base);
-        const { result, truncated } = normalizeToolResult(ev?.result, LIMITS.resultMaxBytes, this.d.resolveImageBlock);
+        const detailsMaxBytes = ev?.toolName === "gentle_ui" ? LIMITS.gentleUiDetailsMaxBytes : LIMITS.resultMaxBytes;
+        const { result, truncated } = normalizeToolResult(ev?.result, LIMITS.resultMaxBytes, this.d.resolveImageBlock, detailsMaxBytes);
         this.d.send({ ...base, result, ...(truncated ? { truncated: true } : {}) });
     }
     dispose() {
