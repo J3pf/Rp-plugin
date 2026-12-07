@@ -91,6 +91,23 @@ describe("Claude Code PreToolUse hook", () => {
       "/nonexistent/rp-gate.sock",
     );
     expect(offline.hookSpecificOutput.permissionDecision).toBe("ask");
+
+    // Non-object JSON, missing/empty/non-string tool_name, and non-string tool_input.command must NEVER fail open
+    for (const badInput of [
+      "null",
+      "[]",
+      "\"Bash\"",
+      "{}",
+      JSON.stringify({ session_id: "c1", tool_input: { command: "rm -rf /" } }),
+      JSON.stringify({ session_id: "c1", tool_name: "   ", tool_input: { command: "rm -rf /" } }),
+      JSON.stringify({ session_id: "c1", tool_name: 123, tool_input: { command: "rm -rf /" } }),
+      JSON.stringify({ session_id: "c1", tool_name: "Bash", tool_input: { command: { x: 1 } } }),
+      JSON.stringify({ session_id: "c1", tool_name: "Bash", tool_input: { command: ["rm", "-rf", "/"] } }),
+      JSON.stringify({ session_id: "c1", tool_name: "Bash", tool_input: ["rm -rf /"] }),
+    ]) {
+      const res = await runClaudeHook(cfg, badInput, "/nonexistent/rp-gate.sock");
+      expect(res.hookSpecificOutput.permissionDecision, `expected ask for ${badInput}`).toBe("ask");
+    }
   });
 
   it("authenticates dangerous Bash commands against AgyGateServer with agent='claude' and relays allow/deny decisions", async () => {
@@ -209,7 +226,13 @@ describe("Claude Code PreToolUse hook", () => {
       "'/usr/local/bin/node' '/opt/rp/v2/main.js' claude-hook PreToolUse",
     );
 
-    // Corrupt settings.json must throw instead of clobbering user config
+    // Corrupt settings.json or malformed hooks structure must throw instead of clobbering user config
+    fs.writeFileSync(settingsFile, JSON.stringify({ hooks: "not-an-object" }));
+    expect(() => installClaudeHooks("/usr/bin/node", "/opt/rp/main.js", home, "linux")).toThrow();
+
+    fs.writeFileSync(settingsFile, JSON.stringify({ hooks: { PreToolUse: "not-an-array" } }));
+    expect(() => installClaudeHooks("/usr/bin/node", "/opt/rp/main.js", home, "linux")).toThrow();
+
     fs.writeFileSync(settingsFile, "{corrupt json");
     expect(() => installClaudeHooks("/usr/bin/node", "/opt/rp/main.js", home, "linux")).toThrow();
     expect(fs.readFileSync(settingsFile, "utf8")).toBe("{corrupt json");

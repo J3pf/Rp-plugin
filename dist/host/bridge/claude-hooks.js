@@ -30,12 +30,21 @@ export async function runClaudeHook(cfg, stdinText, sockPath = gateSocketPath())
     catch {
         return toClaudeHookOutput({ decision: "ask", reason: "RP: invalid hook input (malformed JSON)" });
     }
-    const rawToolName = String(payload?.tool_name ?? "");
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+        return toClaudeHookOutput({ decision: "ask", reason: "RP: invalid hook input (expected JSON object)" });
+    }
+    const rec = payload;
+    if (typeof rec.tool_name !== "string" || !rec.tool_name.trim()) {
+        return toClaudeHookOutput({ decision: "ask", reason: "RP: tool name not identified; confirm in terminal" });
+    }
+    const rawToolName = rec.tool_name.trim();
     if (rawToolName !== "Bash") {
         return toClaudeHookOutput({ decision: "allow" });
     }
-    const toolInput = payload?.tool_input && typeof payload.tool_input === "object" ? payload.tool_input : {};
-    const command = String(toolInput.command ?? "").trim();
+    const toolInput = rec.tool_input && typeof rec.tool_input === "object" && !Array.isArray(rec.tool_input)
+        ? rec.tool_input
+        : null;
+    const command = toolInput && typeof toolInput.command === "string" ? toolInput.command.trim() : "";
     if (!command) {
         return toClaudeHookOutput({ decision: "ask", reason: "RP: command not identified; confirm in terminal" });
     }
@@ -48,13 +57,13 @@ export async function runClaudeHook(cfg, stdinText, sockPath = gateSocketPath())
     if (!dec.ask) {
         return toClaudeHookOutput({ decision: "allow" });
     }
-    const sessionId = typeof payload?.session_id === "string" ? payload.session_id.trim() : "";
+    const sessionId = typeof rec.session_id === "string" ? rec.session_id.trim() : "";
     if (!sessionId || !SAFE_CONV_ID_RE.test(sessionId)) {
         return toClaudeHookOutput({ decision: "ask", reason: "RP: dangerous command detected" });
     }
     const paneId = process.env.HERDR_PANE_ID || process.env.REX_BLOCK || "";
-    const cwd = typeof payload?.cwd === "string" && payload.cwd.trim() ? [payload.cwd.trim()] : undefined;
-    const transcriptPath = typeof payload?.transcript_path === "string" ? payload.transcript_path : undefined;
+    const cwd = typeof rec.cwd === "string" && rec.cwd.trim() ? [rec.cwd.trim()] : undefined;
+    const transcriptPath = typeof rec.transcript_path === "string" ? rec.transcript_path : undefined;
     const decision = await requestGateSocketDecision(cfg.machineToken, {
         conversationId: sessionId,
         paneId,
@@ -90,9 +99,15 @@ export function installClaudeHooks(nodePath, scriptPath, home = os.homedir(), pl
         }
         current = parsed;
     }
-    const hooksObj = current.hooks && typeof current.hooks === "object" && !Array.isArray(current.hooks)
+    if (current.hooks !== undefined && (!current.hooks || typeof current.hooks !== "object" || Array.isArray(current.hooks))) {
+        throw new Error(`Invalid Claude settings.json hooks object: ${settingsFile}`);
+    }
+    const hooksObj = current.hooks && typeof current.hooks === "object"
         ? { ...current.hooks }
         : {};
+    if (hooksObj.PreToolUse !== undefined && !Array.isArray(hooksObj.PreToolUse)) {
+        throw new Error(`Invalid Claude settings.json hooks.PreToolUse array: ${settingsFile}`);
+    }
     const existingPre = Array.isArray(hooksObj.PreToolUse) ? [...hooksObj.PreToolUse] : [];
     const hookCommand = formatHookCommand(nodePath, scriptPath, "claude-hook", platform);
     const rpEntry = {
