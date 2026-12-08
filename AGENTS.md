@@ -56,6 +56,7 @@ npm run fixtures
    - `host.worktree.remove` MUST only remove linked git worktrees located directly under a `.rp-worktrees/` directory inside `cfg.roots`, refusing dirty worktrees unless `force: true`.
    - `tunnel.ts` MUST bind only to loopback (`127.0.0.1`/`::1`), allow only actively discovered dev ports, and strip sensitive headers (`authorization`, `cookie`, `set-cookie`).
    - Respect `redactContent`: disable file browsing/reading/export, Engram memory queries, workspace discovery, Gentle Control actions (`agent.control`), terminal capture/input, tunnel proxying, and diff bodies when enabled.
+   - **Engram HTTP prerequisite**: `memory.ts` (`host.memory.query`) talks to Engram's HTTP API (`ENGRAM_URL` or `http://127.0.0.1:7437`, enforcing loopback-only `http:` or `https:`, no credentials/query/hash, `redirect: "error"`, 512 KiB response cap, fail-closed project scoping). Because `engram mcp` uses stdio and opens no port, the host needs `engram run -d` or `engram serve 7437` (e.g., `engram-http.service`) running for mobile memory browsing.
 2. **Daemon Resilience & Non-Blocking Execution**:
    - Extension hooks must never block or crash the user's interactive Pi terminal session if the relay or `rp-host` daemon is offline.
    - Background service installation or repair checks are throttled (at most once every 10 minutes).

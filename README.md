@@ -60,6 +60,19 @@ Dentro de Pi (`pi` o `gentle-shell`):
 
 > Guía detallada por sistema operativo y solución de problemas en [docs/INSTALACION.md](docs/INSTALACION.md).
 
+### Memoria Engram remota (`host.memory.query`)
+
+Los agentes de IA usan Engram por **MCP (`engram mcp`, transporte stdio)**, que accede directo al SQLite local y **no abre ningún puerto HTTP**. Para navegar la memoria Engram desde el teléfono (**Memoria Engram…** en cualquier agente online), el servidor HTTP de Engram debe estar corriendo en la PC (por defecto `http://127.0.0.1:7437`, configurable con `ENGRAM_URL` en loopback o `https://`):
+
+```bash
+# Opción rápida (daemon en segundo plano gestionado por Engram)
+engram run -d
+
+# O como servicio systemd --user persistente en Linux (~/.config/systemd/user/engram-http.service):
+# ExecStart=/ruta/a/engram serve 7437
+systemctl --user enable --now engram-http.service
+```
+
 ---
 
 ## Arquitectura y capacidades
@@ -70,8 +83,10 @@ Dentro de Pi (`pi` o `gentle-shell`):
 |---|---|
 | Transporte WS (con proxy) + respaldo HTTP long-poll, reconexión y cola acotada | `src/extension/connection.ts`, `src/shared/http.ts` |
 | Eventos de Pi → `agent.event` (coalescidos, truncados, `redactContent`), snapshots y estado | `forwarder.ts`, `snapshot.ts`, `status.ts` |
-| Espejo de diálogos (`select`/`confirm`/`input`) y carrera terminal ⇄ móvil | `prompts/mirror.ts`, `prompts/broker.ts`, `prompts/classify.ts` |
+| Espejo de diálogos (`select`/`confirm`/`input`/`editor`) y carrera terminal ⇄ móvil | `prompts/mirror.ts`, `prompts/broker.ts`, `prompts/classify.ts` |
 | Adaptadores de `ask_user`, `ask_user_choice` / `ask_user_question` (`gentle-pi ^5.0.0`) y consentimiento de review | `prompts/adapters/` (`review-consent.ts`, `gentle-ask-user-*.ts`, `pi-ask-user.ts`) |
+| Compatibilidad con Gentle Shell Desktop (`prewarm()` sin fantasmas, badge `desktop`, widget `gentle-agents` y `gentle_ui` hasta 64 KiB) | `environment.ts`, `index.ts`, `forwarder.ts`, `subagents.ts` |
+| **Gentle Control Plane** (`agent.control`): permisos (`normal`/`auto`/`yolo`/`super-yolo`), modo revisión RDD, perfiles de modelos, sesiones recientes y cancelación de subagentes vía owner-services en proceso | `gentle-control.ts`, `runtime.ts`, `inbound.ts` |
 | Autorizaciones propias (sin `gentle-pi`) y herramienta `rp_ask_user` condicional | `prompts/gate.ts`, `prompts/askUser.ts` |
 | Entrega de mensajes del móvil (`api`, `interactive`, `herdr`) y comandos slash (`/model`, `/thinking`, `/term`) | `delivery/` |
 | Adjuntos entrantes (imágenes inline, resto en inbox) y subida inline de media del agente (`agent_media` → `/v1/blobs`) | `attachments.ts`, `src/shared/media-upload.ts` (`AgentMediaUploader`) |
@@ -89,6 +104,8 @@ Dentro de Pi (`pi` o `gentle-shell`):
 | Hooks `PreToolUse` (gate móvil) | **Claude Code** (`bridge/claude-hooks.ts`, instala en `~/.claude/settings.json` preservando ajustes y hooks ajenos a RP) y **AGY** (`bridge/agy-hooks.ts`), coordinados por `AgyGateServer` (`bridge/gate-server.ts`, socket Unix / named pipe autenticado). |
 | Preguntas interactivas de AGY | Espejo bidireccional de `ask_question` hacia el móvil con inyección de pulsaciones en la TUI (`bridge/agy-ask-question.ts`). |
 | Explorador remoto de archivos | `host.files.list` y `host.file.read` acotados a `roots` y filtrados contra secretos (`files.ts`, `validate.ts`). |
+| Memoria persistente Engram | `host.memory.query`: puente endurecido hacia la API HTTP local de Engram (`ENGRAM_URL` o `http://127.0.0.1:7437`, fail-closed por proyecto y bloqueado con `redactContent`) (`memory.ts`). |
+| Workspaces de Gentle Shell Desktop | Descubrimiento con caché warm vía `gsd workspace list --json` (sin shell) o fallback `workspaces.json`, confinado a `roots` en `host.dirs` (`workspaces.ts`). |
 | Exportación de archivos PC → móvil | `host.file_export`: sube archivos validados (hasta 25 MiB) a `POST /v1/blobs` con protección `O_NOFOLLOW` e inode/dev (`file-export.ts`). |
 | Terminal interactiva en vivo | `host.term.snapshot` (tail de 32 KiB sin ANSI + ETag) y `host.term.input` con lista blanca de teclas (`terminal.ts`). |
 | Túnel HTTP para servidores dev locales | `host.tunnel.http.req` / `.res` / `.chunk`: proxy exclusivamente por loopback a puertos dev descubiertos, filtrando cabeceras sensibles (`tunnel.ts`). |
