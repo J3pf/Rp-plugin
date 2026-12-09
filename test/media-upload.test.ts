@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   lookupInboxBlobMeta,
   parseMobileAttachmentPaths,
@@ -18,6 +18,7 @@ import {
   isInsideRoot,
   MAX_UPLOAD_IMAGE_BYTES,
   sniffRasterImage,
+  uploadAgentMediaBlob,
 } from "../src/shared/media-upload.ts";
 
 // Valid 1x1 PNG (67 bytes)
@@ -666,5 +667,99 @@ describe("media-upload", () => {
     resolvers[1]!();
     await Promise.all([p0, p1, p2]);
     expect(startTimes["rl-2.png"]! - rateLimitedAt).toBeGreaterThanOrEqual(120);
+  });
+
+  it("preserves full Retry-After values up to 65s from HTTP 429 responses and caps oversized values", async () => {
+    const responses = ["45", "300"];
+    const server = http.createServer((_req, res) => {
+      const retryAfter = responses.shift() ?? "45";
+      res.writeHead(429, {
+        "Content-Type": "application/json",
+        "Retry-After": retryAfter,
+      });
+      res.end(JSON.stringify({ error: { code: "rate_limited", message: "demasiadas peticiones" } }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("expected numeric port");
+    const relayUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      await expect(
+        uploadAgentMediaBlob({
+          relayUrl,
+          token: "rpm_test",
+          agentId: "m1:ra",
+          buf: TINY_PNG,
+          mime: "image/png",
+          filename: "a.png",
+        }),
+      ).rejects.toMatchObject({ status: 429, retryAfterMs: 45_000 });
+
+      await expect(
+        uploadAgentMediaBlob({
+          relayUrl,
+          token: "rpm_test",
+          agentId: "m1:ra",
+          buf: TINY_PNG,
+          mime: "image/png",
+          filename: "b.png",
+        }),
+      ).rejects.toMatchObject({ status: 429, retryAfterMs: 65_000 });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("waits the full 45s Retry-After window instead of retrying early at 15s", async () => {
+    const root = makeTmp("rp-media-429-window-");
+    const filePath = path.join(root, "window.png");
+    fs.writeFileSync(filePath, Buffer.concat([TINY_PNG, Buffer.from([199])]));
+
+    const baseTime = Date.now() + 500;
+    vi.useFakeTimers();
+    vi.setSystemTime(baseTime);
+
+    try {
+      const attemptTimes: number[] = [];
+      const errors: string[] = [];
+      const uploader = new AgentMediaUploader({
+        relayUrl: "http://127.0.0.1:9",
+        token: "rpm_test",
+        agentId: "m1:win",
+        redact: () => false,
+        allowedRoots: () => [root],
+        onError: (m) => errors.push(m),
+        uploadFn: async ({ buf, mime }) => {
+          attemptTimes.push(Date.now());
+          if (attemptTimes.length === 1) {
+            const err: any = new Error("demasiadas peticiones");
+            err.status = 429;
+            err.retryAfterMs = 45_000;
+            throw err;
+          }
+          return {
+            blobId: "01WIN000000000000000000001",
+            sha256: crypto.createHash("sha256").update(buf).digest("hex"),
+            size: buf.length,
+            mime,
+          };
+        },
+      });
+
+      const pending = uploader.uploadFile(filePath);
+      await vi.advanceTimersByTimeAsync(15_500);
+      expect(attemptTimes).toHaveLength(1);
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      const ref = await pending;
+
+      expect(ref?.blobId).toBe("01WIN000000000000000000001");
+      expect(errors).toEqual([]);
+      expect(attemptTimes).toHaveLength(2);
+      expect(attemptTimes[1]! - attemptTimes[0]!).toBeGreaterThanOrEqual(45_000);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

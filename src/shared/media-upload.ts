@@ -355,18 +355,20 @@ export class MediaUploadHttpError extends Error {
   }
 }
 
+export const MAX_RATE_LIMIT_WAIT_MS = 65_000; // Covers Rp-relay's 60s fixed rate-limit window + margin
+
 function parseRetryAfterMs(headerVal: string | string[] | undefined): number | undefined {
   const raw = Array.isArray(headerVal) ? headerVal[0] : headerVal;
   if (!raw) return undefined;
   const trimmed = raw.trim();
   if (/^\d+$/.test(trimmed)) {
     const secs = Number(trimmed);
-    if (Number.isFinite(secs) && secs >= 0) return Math.min(15_000, Math.max(500, secs * 1000));
+    if (Number.isFinite(secs) && secs >= 0) return Math.min(MAX_RATE_LIMIT_WAIT_MS, Math.max(500, secs * 1000));
   }
   const dateMs = Date.parse(trimmed);
   if (Number.isFinite(dateMs)) {
     const delta = dateMs - Date.now();
-    if (delta > 0) return Math.min(15_000, Math.max(500, delta));
+    if (delta > 0) return Math.min(MAX_RATE_LIMIT_WAIT_MS, Math.max(500, delta));
   }
   return undefined;
 }
@@ -691,7 +693,9 @@ export class AgentMediaUploader {
         while (attempt <= MAX_RATE_LIMIT_RETRIES) {
           const waitGlobal = globalRateLimitedUntilMs - Date.now();
           if (waitGlobal > 0) {
-            await sleepMs(Math.min(waitGlobal, 15_000));
+            await sleepMs(Math.min(waitGlobal, MAX_RATE_LIMIT_WAIT_MS));
+          } else if (globalRateLimitedUntilMs > 0) {
+            globalRateLimitedUntilMs = 0;
           }
           if (this.opts.redact()) return null;
           let deferredMs = 0;
@@ -702,7 +706,10 @@ export class AgentMediaUploader {
               if (this.opts.redact()) return { kind: "redacted" };
               const remainingCooldown = globalRateLimitedUntilMs - Date.now();
               if (remainingCooldown > 0) {
-                return { kind: "cooldown", waitMs: Math.min(remainingCooldown, 15_000) };
+                return { kind: "cooldown", waitMs: Math.min(remainingCooldown, MAX_RATE_LIMIT_WAIT_MS) };
+              }
+              if (globalRateLimitedUntilMs > 0) {
+                globalRateLimitedUntilMs = 0;
               }
               try {
                 const value = await this.uploadFn({
@@ -716,7 +723,7 @@ export class AgentMediaUploader {
                 if (status === 429) {
                   const retryMs =
                     typeof err?.retryAfterMs === "number" && Number.isFinite(err.retryAfterMs) && err.retryAfterMs > 0
-                      ? Math.min(15_000, err.retryAfterMs)
+                      ? Math.min(MAX_RATE_LIMIT_WAIT_MS, err.retryAfterMs)
                       : Math.min(15_000, 1_500 * 2 ** attempt);
                   globalRateLimitedUntilMs = Math.max(globalRateLimitedUntilMs, Date.now() + retryMs);
                 }
@@ -733,7 +740,7 @@ export class AgentMediaUploader {
           } catch (err: any) {
             const status = typeof err?.status === "number" ? err.status : 0;
             if (status === 429) {
-              const retryMs = Math.max(1, Math.min(15_000, globalRateLimitedUntilMs - Date.now()));
+              const retryMs = Math.max(1, Math.min(MAX_RATE_LIMIT_WAIT_MS, globalRateLimitedUntilMs - Date.now()));
               if (attempt < MAX_RATE_LIMIT_RETRIES) {
                 attempt++;
                 await sleepMs(retryMs);
