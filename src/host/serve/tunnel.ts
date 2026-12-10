@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { ChildSupervisor } from "./supervisor.ts";
 
-export type TunnelProviderName = "cloudflared" | "tailscale" | "none";
+export type TunnelProviderName = "cloudflared" | "tailscale" | "tailscale-serve" | "none";
 
 export interface TunnelRunner {
   (command: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }>;
@@ -12,11 +12,13 @@ export interface TunnelOptions {
   /** Port the embedded relay listens on, on loopback. */
   localPort: number;
   onLog: (line: string) => void;
+  /** Invoked when a quick tunnel (cloudflared) restarts with a new public URL. */
+  onUrlChange?: (newUrl: string) => void;
   /** Argv prefix for cloudflared instead of `["cloudflared"]`; tests point it at a fake. */
   command?: string[];
   /** How long to wait for the tunnel to report its public URL. */
   timeoutMs?: number;
-  /** Injected command runner for the `tailscale` provider. */
+  /** Injected command runner for the `tailscale` / `tailscale-serve` providers. */
   run?: TunnelRunner;
 }
 
@@ -56,6 +58,8 @@ export function funnelUrlFromDnsName(dnsName: string): string | null {
  */
 async function startCloudflared(opts: TunnelOptions): Promise<TunnelHandle> {
   const prefix = opts.command?.length ? opts.command : ["cloudflared"];
+  let currentUrl: string | null = null;
+  let initialReady = false;
   const supervisor = new ChildSupervisor({
     name: "cloudflared",
     command: prefix[0]!,
@@ -66,7 +70,14 @@ async function startCloudflared(opts: TunnelOptions): Promise<TunnelHandle> {
       "--url",
       `http://127.0.0.1:${opts.localPort}`,
     ],
-    onLog: opts.onLog,
+    onLog: (line) => {
+      opts.onLog(line);
+      const parsed = parseCloudflaredUrl(line);
+      if (parsed && initialReady && parsed !== currentUrl) {
+        currentUrl = parsed;
+        opts.onUrlChange?.(parsed);
+      }
+    },
     restart: { enabled: true, initialDelayMs: 1_000, maxDelayMs: 30_000, maxAttempts: 5, resetAfterMs: 60_000 },
   });
 
@@ -81,13 +92,25 @@ async function startCloudflared(opts: TunnelOptions): Promise<TunnelHandle> {
     );
     found = parseCloudflaredUrl(line);
   }
+  currentUrl = found;
+  initialReady = true;
 
   return {
     provider: "cloudflared",
-    publicUrl: found,
+    get publicUrl() {
+      return currentUrl!;
+    },
     stopped: () => !supervisor.isRunning(),
     stop: () => supervisor.stop(),
   };
+}
+
+async function teardownTailscaleFunnel(run: TunnelRunner, onLog: (line: string) => void): Promise<void> {
+  const off = await run("tailscale", ["funnel", "--https=443", "off"]);
+  if (off.code === 0) return;
+  onLog(`tailscale: scoped funnel teardown failed (${(off.stderr || off.stdout).trim() || `exit ${off.code}`}), falling back to reset`);
+  const reset = await run("tailscale", ["funnel", "reset"]);
+  if (reset.code !== 0) onLog(`tailscale: funnel reset failed (${(reset.stderr || reset.stdout).trim() || `exit ${reset.code}`})`);
 }
 
 /**
@@ -104,7 +127,7 @@ async function startTailscale(opts: TunnelOptions): Promise<TunnelHandle> {
   const dns = parseTailscaleDnsName(status.stdout);
   const publicUrl = dns ? funnelUrlFromDnsName(dns) : null;
   if (!publicUrl) {
-    await run("tailscale", ["funnel", "reset"]);
+    await teardownTailscaleFunnel(run, opts.onLog);
     throw new Error("tailscale funnel is up but `tailscale status --json` reported no DNS name");
   }
 
@@ -116,8 +139,39 @@ async function startTailscale(opts: TunnelOptions): Promise<TunnelHandle> {
     stop: async () => {
       if (stopped) return;
       stopped = true;
-      const off = await run("tailscale", ["funnel", "reset"]);
-      if (off.code !== 0) opts.onLog(`tailscale: funnel reset failed (${(off.stderr || off.stdout).trim() || `exit ${off.code}`})`);
+      await teardownTailscaleFunnel(run, opts.onLog);
+    },
+  };
+}
+
+/**
+ * Tailscale Serve (tailnet-private HTTPS): exposes the embedded relay only inside the user's
+ * tailnet without opening a public Funnel endpoint on the internet.
+ */
+async function startTailscaleServe(opts: TunnelOptions): Promise<TunnelHandle> {
+  const run = opts.run ?? defaultRunner;
+  const enable = await run("tailscale", ["serve", "--bg", String(opts.localPort)]);
+  if (enable.code !== 0) {
+    throw new Error(`tailscale serve failed: ${(enable.stderr || enable.stdout).trim() || `exit ${enable.code}`}`);
+  }
+  const status = await run("tailscale", ["status", "--json"]);
+  const dns = parseTailscaleDnsName(status.stdout);
+  const publicUrl = dns ? funnelUrlFromDnsName(dns) : null;
+  if (!publicUrl) {
+    await run("tailscale", ["serve", "--https=443", "off"]);
+    throw new Error("tailscale serve is up but `tailscale status --json` reported no DNS name");
+  }
+
+  let stopped = false;
+  return {
+    provider: "tailscale-serve",
+    publicUrl,
+    stopped: () => stopped,
+    stop: async () => {
+      if (stopped) return;
+      stopped = true;
+      const off = await run("tailscale", ["serve", "--https=443", "off"]);
+      if (off.code !== 0) opts.onLog(`tailscale: serve off failed (${(off.stderr || off.stdout).trim() || `exit ${off.code}`})`);
     },
   };
 }
@@ -128,12 +182,14 @@ export async function startTunnel(opts: TunnelOptions): Promise<TunnelHandle> {
       return startCloudflared(opts);
     case "tailscale":
       return startTailscale(opts);
+    case "tailscale-serve":
+      return startTailscaleServe(opts);
     case "none": {
       const publicUrl = `http://127.0.0.1:${opts.localPort}`;
       return { provider: "none", publicUrl, stopped: () => true, stop: async () => {} };
     }
     default:
-      throw new Error(`unknown tunnel provider "${String(opts.provider)}" (expected cloudflared, tailscale or none)`);
+      throw new Error(`unknown tunnel provider "${String(opts.provider)}" (expected cloudflared, tailscale, tailscale-serve or none)`);
   }
 }
 

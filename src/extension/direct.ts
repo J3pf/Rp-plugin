@@ -56,9 +56,13 @@ export interface DirectRequest {
   tunnel: TunnelProviderName;
   relayCommand?: string | null;
   relayPath?: string | null;
+  /** Loopback port to try first before falling back to an ephemeral OS port. */
+  preferredPort?: number;
   name?: string;
   context?: string;
   onLog: (line: string) => void;
+  /** Invoked when a quick tunnel restarts and receives a new public URL. */
+  onUrlChange?: (newUrl: string) => void;
   deps?: DirectDeps;
 }
 
@@ -147,8 +151,10 @@ export async function startDirectMode(req: DirectRequest): Promise<DirectRun> {
     tunnel: req.tunnel,
     relayCommand: req.relayCommand ?? null,
     relayPath: req.relayPath ?? null,
+    ...(req.preferredPort !== undefined ? { preferredPort: req.preferredPort } : {}),
     dataDir: req.dataDir,
     onLog: req.onLog,
+    ...(req.onUrlChange ? { onUrlChange: req.onUrlChange } : {}),
   });
   const localUrl = `http://127.0.0.1:${serve.port}`;
 
@@ -195,7 +201,9 @@ export async function startDirectMode(req: DirectRequest): Promise<DirectRun> {
     if (painted.code !== 0) throw new Error(`could not render the pairing QR: ${(painted.stderr || painted.stdout).trim() || `exit ${painted.code}`}`);
 
     return {
-      publicUrl: serve.publicUrl,
+      get publicUrl() {
+        return serve.publicUrl;
+      },
       localUrl,
       port: serve.port,
       dataDir: req.dataDir,

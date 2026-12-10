@@ -71,8 +71,10 @@ export async function startDirectMode(req) {
         tunnel: req.tunnel,
         relayCommand: req.relayCommand ?? null,
         relayPath: req.relayPath ?? null,
+        ...(req.preferredPort !== undefined ? { preferredPort: req.preferredPort } : {}),
         dataDir: req.dataDir,
         onLog: req.onLog,
+        ...(req.onUrlChange ? { onUrlChange: req.onUrlChange } : {}),
     });
     const localUrl = `http://127.0.0.1:${serve.port}`;
     try {
@@ -118,7 +120,9 @@ export async function startDirectMode(req) {
         if (painted.code !== 0)
             throw new Error(`could not render the pairing QR: ${(painted.stderr || painted.stdout).trim() || `exit ${painted.code}`}`);
         return {
-            publicUrl: serve.publicUrl,
+            get publicUrl() {
+                return serve.publicUrl;
+            },
             localUrl,
             port: serve.port,
             dataDir: req.dataDir,

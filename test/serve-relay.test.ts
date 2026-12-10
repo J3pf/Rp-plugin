@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -46,11 +47,22 @@ describe("relay config for the embedded single-host profile", () => {
     expect(cfg.backup).toEqual({ enabled: false, intervalMinutes: 1440, keepDays: 1 });
   });
 
-  it("picks a free loopback port", async () => {
+  it("picks a free loopback port and reuses preferredPort when available", async () => {
     const port = await pickFreePort();
     expect(port).toBeGreaterThan(0);
-    const probe = await pickFreePort();
-    expect(probe).toBeGreaterThan(0);
+    const reused = await pickFreePort("127.0.0.1", port);
+    expect(reused).toBe(port);
+
+    // If preferredPort is occupied, pickFreePort falls back to another free port.
+    const blocker = net.createServer();
+    await new Promise<void>((r) => blocker.listen(port, "127.0.0.1", r));
+    try {
+      const fallback = await pickFreePort("127.0.0.1", port);
+      expect(fallback).toBeGreaterThan(0);
+      expect(fallback).not.toBe(port);
+    } finally {
+      await new Promise<void>((r) => blocker.close(() => r()));
+    }
   });
 
   it("resolves the relay command from an explicit path, the config, or the PATH default", () => {
@@ -109,20 +121,27 @@ describe("startRelayProcess", () => {
     expect(relay.stopped()).toBe(true);
   });
 
-  it("fails with an install hint when the relay command is missing", async () => {
+  it("fails with an accurate GitHub Releases / --relay-path hint when the relay command is missing", async () => {
     const dir = tmp();
     const configPath = path.join(dir, "relay.json");
     fs.writeFileSync(configPath, JSON.stringify(buildRelayConfig({ publicUrl: "http://127.0.0.1:1", port: 1, dataDir: dir })));
 
-    await expect(
-      startRelayProcess({
+    let errMsg = "";
+    try {
+      await startRelayProcess({
         command: ["rp-relay-definitely-missing"],
         configPath,
         healthUrl: "http://127.0.0.1:1/healthz",
         onLog: () => {},
         timeoutMs: 2_000,
-      }),
-    ).rejects.toThrow(/npm i -g @j3pf\/rp-relay/);
+      });
+    } catch (err) {
+      errMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(errMsg).toContain("https://github.com/J3pf/Rp-relay/releases");
+    expect(errMsg).toContain("--relay-path");
+    expect(errMsg).toContain("RP_RELAY_PATH");
+    expect(errMsg).not.toContain("npm i -g @j3pf/rp-relay");
   });
 
   it("fails with the relay output when it never becomes healthy", async () => {

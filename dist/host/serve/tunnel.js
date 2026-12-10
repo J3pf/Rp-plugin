@@ -26,6 +26,8 @@ export function funnelUrlFromDnsName(dnsName) {
  */
 async function startCloudflared(opts) {
     const prefix = opts.command?.length ? opts.command : ["cloudflared"];
+    let currentUrl = null;
+    let initialReady = false;
     const supervisor = new ChildSupervisor({
         name: "cloudflared",
         command: prefix[0],
@@ -36,7 +38,14 @@ async function startCloudflared(opts) {
             "--url",
             `http://127.0.0.1:${opts.localPort}`,
         ],
-        onLog: opts.onLog,
+        onLog: (line) => {
+            opts.onLog(line);
+            const parsed = parseCloudflaredUrl(line);
+            if (parsed && initialReady && parsed !== currentUrl) {
+                currentUrl = parsed;
+                opts.onUrlChange?.(parsed);
+            }
+        },
         restart: { enabled: true, initialDelayMs: 1_000, maxDelayMs: 30_000, maxAttempts: 5, resetAfterMs: 60_000 },
     });
     await supervisor.start();
@@ -48,12 +57,25 @@ async function startCloudflared(opts) {
         });
         found = parseCloudflaredUrl(line);
     }
+    currentUrl = found;
+    initialReady = true;
     return {
         provider: "cloudflared",
-        publicUrl: found,
+        get publicUrl() {
+            return currentUrl;
+        },
         stopped: () => !supervisor.isRunning(),
         stop: () => supervisor.stop(),
     };
+}
+async function teardownTailscaleFunnel(run, onLog) {
+    const off = await run("tailscale", ["funnel", "--https=443", "off"]);
+    if (off.code === 0)
+        return;
+    onLog(`tailscale: scoped funnel teardown failed (${(off.stderr || off.stdout).trim() || `exit ${off.code}`}), falling back to reset`);
+    const reset = await run("tailscale", ["funnel", "reset"]);
+    if (reset.code !== 0)
+        onLog(`tailscale: funnel reset failed (${(reset.stderr || reset.stdout).trim() || `exit ${reset.code}`})`);
 }
 /**
  * Tailscale funnel: `tailscaled` keeps serving, so the child we supervise is the CLI itself.
@@ -69,7 +91,7 @@ async function startTailscale(opts) {
     const dns = parseTailscaleDnsName(status.stdout);
     const publicUrl = dns ? funnelUrlFromDnsName(dns) : null;
     if (!publicUrl) {
-        await run("tailscale", ["funnel", "reset"]);
+        await teardownTailscaleFunnel(run, opts.onLog);
         throw new Error("tailscale funnel is up but `tailscale status --json` reported no DNS name");
     }
     let stopped = false;
@@ -81,9 +103,39 @@ async function startTailscale(opts) {
             if (stopped)
                 return;
             stopped = true;
-            const off = await run("tailscale", ["funnel", "reset"]);
+            await teardownTailscaleFunnel(run, opts.onLog);
+        },
+    };
+}
+/**
+ * Tailscale Serve (tailnet-private HTTPS): exposes the embedded relay only inside the user's
+ * tailnet without opening a public Funnel endpoint on the internet.
+ */
+async function startTailscaleServe(opts) {
+    const run = opts.run ?? defaultRunner;
+    const enable = await run("tailscale", ["serve", "--bg", String(opts.localPort)]);
+    if (enable.code !== 0) {
+        throw new Error(`tailscale serve failed: ${(enable.stderr || enable.stdout).trim() || `exit ${enable.code}`}`);
+    }
+    const status = await run("tailscale", ["status", "--json"]);
+    const dns = parseTailscaleDnsName(status.stdout);
+    const publicUrl = dns ? funnelUrlFromDnsName(dns) : null;
+    if (!publicUrl) {
+        await run("tailscale", ["serve", "--https=443", "off"]);
+        throw new Error("tailscale serve is up but `tailscale status --json` reported no DNS name");
+    }
+    let stopped = false;
+    return {
+        provider: "tailscale-serve",
+        publicUrl,
+        stopped: () => stopped,
+        stop: async () => {
+            if (stopped)
+                return;
+            stopped = true;
+            const off = await run("tailscale", ["serve", "--https=443", "off"]);
             if (off.code !== 0)
-                opts.onLog(`tailscale: funnel reset failed (${(off.stderr || off.stdout).trim() || `exit ${off.code}`})`);
+                opts.onLog(`tailscale: serve off failed (${(off.stderr || off.stdout).trim() || `exit ${off.code}`})`);
         },
     };
 }
@@ -93,12 +145,14 @@ export async function startTunnel(opts) {
             return startCloudflared(opts);
         case "tailscale":
             return startTailscale(opts);
+        case "tailscale-serve":
+            return startTailscaleServe(opts);
         case "none": {
             const publicUrl = `http://127.0.0.1:${opts.localPort}`;
             return { provider: "none", publicUrl, stopped: () => true, stop: async () => { } };
         }
         default:
-            throw new Error(`unknown tunnel provider "${String(opts.provider)}" (expected cloudflared, tailscale or none)`);
+            throw new Error(`unknown tunnel provider "${String(opts.provider)}" (expected cloudflared, tailscale, tailscale-serve or none)`);
     }
 }
 function defaultRunner(command, args) {

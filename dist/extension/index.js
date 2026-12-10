@@ -3,6 +3,7 @@ import { detectStaticEnv, isEphemeralRpcPrewarm } from "./environment.js";
 import { FORWARDED_EVENTS } from "./forwarder.js";
 import { Runtime } from "./runtime.js";
 import { registerCommands } from "./commands.js";
+import { stopActiveDirect } from "./direct.js";
 import { ensureHostAutostart } from "./host-autostart.js";
 export default function rp(pi) {
     const env = detectStaticEnv(process.env);
@@ -68,7 +69,14 @@ export default function rp(pi) {
     });
     pi.on("session_shutdown", async () => {
         shuttingDown = true;
-        await enqueueLifecycle(() => stop(true, false));
+        await enqueueLifecycle(async () => {
+            try {
+                await stop(true, false);
+            }
+            finally {
+                await stopActiveDirect();
+            }
+        });
     });
     for (const name of FORWARDED_EVENTS)
         pi.on(name, (ev, ctx) => rt?.forward(name, ev, ctx));

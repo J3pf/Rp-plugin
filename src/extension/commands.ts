@@ -7,9 +7,9 @@ import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-c
 import { createRelayWebSocket, httpRequest, toHttpUrl, toWsUrl } from "../shared/http.ts";
 import { CLOSE } from "../shared/protocol.ts";
 import { configDir, machineKeyPath, piHomes } from "../shared/platform.ts";
-import { keyFingerprint, readDevicePins } from "../shared/e2e/identity.ts";
+import { keyFingerprint, loadOrCreateMachineIdentity, readDevicePins } from "../shared/e2e/identity.ts";
 import { errMsg, splitCommand } from "../shared/util.ts";
-import { GATE_MODES, updateConfigFile, type GateMode, type RpConfig } from "./config.ts";
+import { GATE_MODES, updateConfigFile, type GateMode, type PreviousRelayConfig, type RpConfig } from "./config.ts";
 import { setActiveDirect, startDirectMode, stopActiveDirect } from "./direct.ts";
 import { loadHostConfig } from "../host/config.ts";
 import { resolveServeSettings } from "../host/serve/index.ts";
@@ -32,7 +32,7 @@ export const PLUGIN_PACKAGE = "@j3pf/pi-rp";
 export const PLUGIN_GIT_SOURCE = "git:github.com/J3pf/Rp-plugin";
 
 /** Flags that take a value; everything else is a boolean switch. */
-const VALUE_FLAGS = ["name", "context", "tunnel", "data-dir", "relay-path", "relay-command"];
+const VALUE_FLAGS = ["name", "context", "tunnel", "data-dir", "relay-path", "relay-command", "port"];
 const SUBCOMMANDS = ["pair", "serve", "status", "doctor", "on", "off", "gate", "test", "unpair", "device"];
 const DEVICE_USAGE = [
   "RP device — confianza de dispositivos cifrados.",
@@ -177,7 +177,20 @@ async function cmdPair(h: CommandHooks, tokens: string[], ctx: ExtensionCommandC
   if (!name && ctx.hasUI) name = (await ctx.ui.input("Nombre de esta PC", os.hostname())) || os.hostname();
   if (!context && ctx.hasUI) context = (await ctx.ui.select("Contexto de esta PC", ["personal", "work", "otro…"])) ?? "personal";
   if (context === "otro…" && ctx.hasUI) context = (await ctx.ui.input("Contexto", "p. ej. cliente-x")) || "personal";
-  const r = await pairMachine(url, code.trim().toUpperCase(), { hostname: os.hostname(), name, context });
+  let pubkey: string | undefined;
+  try {
+    const keyFile = h.cfgPath ? path.join(path.dirname(h.cfgPath), "machine.key") : machineKeyPath();
+    pubkey = loadOrCreateMachineIdentity(keyFile).identity.pubkey;
+  } catch (err) {
+    ctx.ui.notify(`RP: no se pudo cargar la clave E2E (${errMsg(err)}); continuando sin cifrado de extremo a extremo.`, "warning");
+  }
+  const r = await pairMachine(url, code.trim().toUpperCase(), {
+    hostname: os.hostname(),
+    name,
+    context,
+    ...(pubkey ? { pubkey } : {}),
+  });
+  await stopActiveDirect();
   const saved = updateConfigFile(h.cfgPath, (c) => {
     c.relayUrl = url!.replace(/\/+$/, "");
     c.machineId = r.machineId;
@@ -205,13 +218,30 @@ const SERVE_USAGE = [
   "RP serve — modo directo: relay embebido detrás de un túnel, sin servidor propio.",
   "  /rp serve                              cloudflared (por defecto)",
   "  /rp serve --funnel                     Tailscale Funnel",
-  "  /rp serve --tunnel <cloudflared|tailscale|none>",
+  "  /rp serve --tunnel <cloudflared|tailscale|tailscale-serve|none>",
+  "  /rp serve --port <puerto>              puerto loopback preferido para el relay embebido",
   "  /rp serve --data-dir <ruta>            dónde viven las claves y los datos del relay",
   "  /rp serve --name <nombre> --context <personal|work>",
   "  /rp serve --relay-path <ruta>          relay desde un clon concreto (dist/cli/index.js)",
   "  /rp serve --relay-command <cmd>        cómo lanzar el relay (por defecto: rp-relay)",
+  "  --tunnel tailscale-serve expone HTTPS privado solo dentro de tu tailnet.",
   "  --tunnel none deja el relay sólo en loopback: sirve para probar en local, no para el móvil fuera de casa.",
 ].join("\n");
+
+function capturePreviousRelay(cfg: RpConfig): PreviousRelayConfig | null {
+  const existingDirectLoopback = cfg.direct && cfg.direct.port > 0 ? `http://127.0.0.1:${cfg.direct.port}` : null;
+  if (existingDirectLoopback && cfg.relayUrl === existingDirectLoopback) {
+    return cfg.direct?.previousRelay ? { ...cfg.direct.previousRelay } : null;
+  }
+  if (cfg.relayUrl || cfg.machineId || cfg.machineToken) {
+    return {
+      relayUrl: cfg.relayUrl,
+      machineId: cfg.machineId,
+      machineToken: cfg.machineToken,
+    };
+  }
+  return null;
+}
 
 async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx: ExtensionCommandContext): Promise<void> {
   if (tokens.some((t) => t === "help" || t === "--help" || t === "-h")) {
@@ -220,6 +250,18 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
   }
   const { flags } = parseFlags(tokens);
   const flagTunnel = typeof flags.tunnel === "string" ? flags.tunnel : flags.funnel ? "tailscale" : undefined;
+  let preferredPort: number | undefined;
+  if (flags.port !== undefined) {
+    const rawPort = typeof flags.port === "string" ? flags.port.trim() : "";
+    const parsedPort = Number(rawPort);
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      ctx.ui.notify(`RP serve: puerto inválido "${String(flags.port)}" (esperado 1–65535)`, "error");
+      return;
+    }
+    preferredPort = parsedPort;
+  } else if (typeof h.cfg.direct?.port === "number" && Number.isInteger(h.cfg.direct.port) && h.cfg.direct.port >= 1 && h.cfg.direct.port <= 65535) {
+    preferredPort = h.cfg.direct.port;
+  }
   const hostServe = loadHostConfig().cfg.serve;
   let settings: ReturnType<typeof resolveServeSettings>;
   try {
@@ -240,9 +282,43 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
     return;
   }
 
+  // Stop any previously active direct-mode stack before starting a new one so processes and ports never leak.
+  await stopActiveDirect();
+
+  const previousRelay = capturePreviousRelay(h.cfg);
   const name = typeof flags.name === "string" ? flags.name : (h.cfg.machine.name ?? os.hostname());
   const context = typeof flags.context === "string" ? flags.context : (h.cfg.machine.context ?? "personal");
   const previous = h.cfg.direct?.publicUrl;
+
+  let activeEntry: { publicUrl: string; stop: () => Promise<void> } | null = null;
+  let activeLocalUrl: string | null = null;
+  let directStopped = false;
+  const onUrlChange = (newUrl: string): void => {
+    if (directStopped) return;
+    if (activeEntry) activeEntry.publicUrl = newUrl;
+    try {
+      if (fs.existsSync(h.cfgPath)) {
+        const updated = updateConfigFile(h.cfgPath, (c) => {
+          if (activeLocalUrl && c.relayUrl !== activeLocalUrl) return;
+          if (c.direct) {
+            c.direct.publicUrl = newUrl;
+            c.direct.updatedAt = new Date().toISOString();
+          }
+        });
+        if (!activeLocalUrl || h.cfg.relayUrl === activeLocalUrl) {
+          h.cfg.direct = updated.direct;
+        }
+      }
+    } catch {
+      /* best-effort config update */
+    }
+    try {
+      ctx.ui.setStatus("rp", `RP: modo directo ${newUrl}`);
+      ctx.ui.notify(`RP: el túnel cambió de URL a ${newUrl}. Ejecuta /rp serve si necesitas un nuevo QR.`, "warning");
+    } catch {
+      /* ctx may be stale */
+    }
+  };
 
   ctx.ui.setStatus("rp", "RP: levantando modo directo…");
   ctx.ui.notify(`RP serve: arrancando relay embebido y túnel ${settings.tunnel} (puede tardar unos segundos)…`, "info");
@@ -254,9 +330,11 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
       tunnel: settings.tunnel,
       relayCommand: settings.relayCommand,
       relayPath: settings.relayPath,
+      ...(preferredPort !== undefined ? { preferredPort } : {}),
       name,
       context,
       onLog: (line) => process.stderr.write(`[rp serve] ${line}\n`),
+      onUrlChange,
     });
   } catch (e) {
     ctx.ui.setStatus("rp", undefined);
@@ -264,6 +342,7 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
     return;
   }
 
+  activeLocalUrl = run.localUrl;
   const saved = updateConfigFile(h.cfgPath, (c) => {
     // Esta PC habla con su propio relay por loopback: no hace falta salir al túnel.
     c.relayUrl = run.localUrl;
@@ -277,6 +356,7 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
       port: run.port,
       keyId: run.keyId,
       updatedAt: new Date().toISOString(),
+      ...(previousRelay ? { previousRelay } : {}),
     };
     c.enabled = true;
   });
@@ -304,7 +384,41 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
     display: true,
   });
 
-  setActiveDirect({ publicUrl: run.publicUrl, stop: run.stop });
+  const stopDirect = async (): Promise<void> => {
+    if (directStopped) return;
+    directStopped = true;
+    try {
+      await run.stop();
+    } finally {
+      if (previousRelay) {
+        try {
+          if (fs.existsSync(h.cfgPath)) {
+            const restored = updateConfigFile(h.cfgPath, (c) => {
+              if (c.relayUrl !== run.localUrl) return;
+              c.relayUrl = previousRelay.relayUrl;
+              c.machineId = previousRelay.machineId;
+              c.machineToken = previousRelay.machineToken;
+              if (c.direct) {
+                delete c.direct.previousRelay;
+              }
+            });
+            if (h.cfg.relayUrl === run.localUrl) {
+              Object.assign(h.cfg, {
+                relayUrl: restored.relayUrl,
+                machineId: restored.machineId,
+                machineToken: restored.machineToken,
+                direct: restored.direct,
+              });
+            }
+          }
+        } catch {
+          /* best-effort config restore */
+        }
+      }
+    }
+  };
+  activeEntry = { publicUrl: run.publicUrl, stop: stopDirect };
+  setActiveDirect(activeEntry);
   await h.stopRuntime();
   h.startRuntime(ctx);
 }

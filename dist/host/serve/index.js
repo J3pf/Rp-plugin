@@ -3,7 +3,7 @@ import path from "node:path";
 import { configDir } from "../../shared/platform.js";
 import { buildRelayConfig, pickFreePort, resolveRelayCommand, startRelayProcess, waitForHealth, writeRelayConfig, } from "./relay.js";
 import { startTunnel } from "./tunnel.js";
-export const TUNNEL_PROVIDERS = ["cloudflared", "tailscale", "none"];
+export const TUNNEL_PROVIDERS = ["cloudflared", "tailscale", "tailscale-serve", "none"];
 const PROVIDER_HINT = TUNNEL_PROVIDERS.join(", ");
 /**
  * Resolves the embedded stack settings: explicit environment overrides win over `host.json`,
@@ -20,7 +20,7 @@ export function resolveServeSettings(host, env = process.env, platform = process
     return {
         tunnel,
         relayCommand: env.RP_SERVE_RELAY_COMMAND ?? cfg.relayCommand ?? null,
-        relayPath: cfg.relayPath ?? null,
+        relayPath: cfg.relayPath ?? env.RP_SERVE_RELAY_PATH ?? env.RP_RELAY_PATH ?? null,
         dataDir: path.resolve(dataDir),
     };
 }
@@ -29,16 +29,31 @@ export function resolveServeSettings(host, env = process.env, platform = process
  * then the relay as a supervised child. A failure anywhere tears the whole stack down.
  */
 export async function startServe(o) {
-    const port = await pickFreePort(o.host ?? "127.0.0.1");
+    const port = await pickFreePort(o.host ?? "127.0.0.1", o.preferredPort);
+    const relayConfigPath = path.join(o.dataDir, "relay.json");
     const tunnel = await startTunnel({
         provider: o.tunnel,
         localPort: port,
         onLog: o.onLog,
+        onUrlChange: (newUrl) => {
+            try {
+                writeRelayConfig(relayConfigPath, buildRelayConfig({
+                    publicUrl: newUrl,
+                    port,
+                    dataDir: path.join(o.dataDir, "relay-data"),
+                    host: o.host,
+                    logLevel: o.logLevel,
+                }));
+            }
+            catch (err) {
+                o.onLog(`serve: failed to update relay.json with new tunnel URL: ${err.message}`);
+            }
+            o.onUrlChange?.(newUrl);
+        },
         command: o.tunnelCommand,
         run: o.tunnelRun,
         timeoutMs: o.tunnelTimeoutMs,
     });
-    const relayConfigPath = path.join(o.dataDir, "relay.json");
     let relay;
     try {
         writeRelayConfig(relayConfigPath, buildRelayConfig({
@@ -63,7 +78,9 @@ export async function startServe(o) {
     }
     let stopped = false;
     return {
-        publicUrl: tunnel.publicUrl,
+        get publicUrl() {
+            return tunnel.publicUrl;
+        },
         port,
         dataDir: o.dataDir,
         relayConfigPath,

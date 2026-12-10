@@ -5,6 +5,7 @@ import { detectStaticEnv, isEphemeralRpcPrewarm } from "./environment.ts";
 import { FORWARDED_EVENTS } from "./forwarder.ts";
 import { Runtime } from "./runtime.ts";
 import { registerCommands } from "./commands.ts";
+import { stopActiveDirect } from "./direct.ts";
 import { ensureHostAutostart } from "./host-autostart.ts";
 
 export default function rp(pi: ExtensionAPI): void {
@@ -75,7 +76,13 @@ export default function rp(pi: ExtensionAPI): void {
   });
   pi.on("session_shutdown", async () => {
     shuttingDown = true;
-    await enqueueLifecycle(() => stop(true, false));
+    await enqueueLifecycle(async () => {
+      try {
+        await stop(true, false);
+      } finally {
+        await stopActiveDirect();
+      }
+    });
   });
 
   for (const name of FORWARDED_EVENTS) pi.on(name as any, (ev: any, ctx: ExtensionContext) => rt?.forward(name, ev, ctx));

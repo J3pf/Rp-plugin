@@ -14,7 +14,8 @@ const HELP = `rp-host — create Pi agents from the RP phone app
 Usage: rp-host <command>
   run         Connect to the relay and serve spawn requests (default)
   serve       Direct mode: run an embedded relay behind a tunnel and print its public URL
-              --tunnel <cloudflared|tailscale|none>   tunnel provider (default from host.json)
+              --tunnel <cloudflared|tailscale|tailscale-serve|none>   tunnel provider (default from host.json)
+              --port <port>                           preferred loopback port for the embedded relay
               --data-dir <path>                       where the embedded relay keeps its data
               --relay-command <cmd>                   how to launch the relay (default: rp-relay)
               --relay-path <path>                     path to a relay dist/cli/index.js
@@ -159,6 +160,14 @@ export function parseServeArgs(argv) {
             }
             out.tunnel = normalized;
         }
+        else if (flag === "--port") {
+            const raw = value();
+            const parsed = Number(raw);
+            if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+                throw new Error(`invalid --port \"${raw}\" (expected integer 1-65535)`);
+            }
+            out.port = parsed;
+        }
         else if (flag === "--data-dir")
             out.dataDir = value();
         else if (flag === "--relay-command")
@@ -205,7 +214,11 @@ export async function main(argv, deps = {}) {
                 },
             }, process.env, process.platform);
             const runServe = deps.startServe ?? startServe;
-            const serve = await runServe({ ...settings, onLog: (m) => console.error(`[rp-host] ${m}`) });
+            const serve = await runServe({
+                ...settings,
+                ...(flags.port !== undefined ? { preferredPort: flags.port } : {}),
+                onLog: (m) => console.error(`[rp-host] ${m}`),
+            });
             // Machine-readable readiness line: the extension parses it to paint the pairing QR (T6).
             console.log(JSON.stringify({ publicUrl: serve.publicUrl, port: serve.port, dataDir: serve.dataDir, tunnel: serve.provider }));
             await (deps.waitForStop ?? waitForStopSignal)();

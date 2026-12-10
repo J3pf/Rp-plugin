@@ -15,7 +15,8 @@ const HELP = `rp-host — create Pi agents from the RP phone app
 Usage: rp-host <command>
   run         Connect to the relay and serve spawn requests (default)
   serve       Direct mode: run an embedded relay behind a tunnel and print its public URL
-              --tunnel <cloudflared|tailscale|none>   tunnel provider (default from host.json)
+              --tunnel <cloudflared|tailscale|tailscale-serve|none>   tunnel provider (default from host.json)
+              --port <port>                           preferred loopback port for the embedded relay
               --data-dir <path>                       where the embedded relay keeps its data
               --relay-command <cmd>                   how to launch the relay (default: rp-relay)
               --relay-path <path>                     path to a relay dist/cli/index.js
@@ -141,8 +142,8 @@ function waitForStopSignal(): Promise<void> {
 }
 
 /** Parses `serve` flags; an unknown tunnel provider fails with the accepted list. */
-export function parseServeArgs(argv: string[]): { tunnel?: string; dataDir?: string; relayCommand?: string; relayPath?: string } {
-  const out: { tunnel?: string; dataDir?: string; relayCommand?: string; relayPath?: string } = {};
+export function parseServeArgs(argv: string[]): { tunnel?: string; dataDir?: string; relayCommand?: string; relayPath?: string; port?: number } {
+  const out: { tunnel?: string; dataDir?: string; relayCommand?: string; relayPath?: string; port?: number } = {};
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
     const [flag, inline] = arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
@@ -158,6 +159,13 @@ export function parseServeArgs(argv: string[]): { tunnel?: string; dataDir?: str
         throw new Error(`unknown tunnel \"${tunnel}\" (expected ${TUNNEL_PROVIDERS.join(", ")})`);
       }
       out.tunnel = normalized;
+    } else if (flag === "--port") {
+      const raw = value();
+      const parsed = Number(raw);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+        throw new Error(`invalid --port \"${raw}\" (expected integer 1-65535)`);
+      }
+      out.port = parsed;
     } else if (flag === "--data-dir") out.dataDir = value();
     else if (flag === "--relay-command") out.relayCommand = value();
     else if (flag === "--relay-path") out.relayPath = value();
@@ -205,7 +213,11 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
         process.platform,
       );
       const runServe = deps.startServe ?? startServe;
-      const serve: ServeHandle = await runServe({ ...settings, onLog: (m) => console.error(`[rp-host] ${m}`) });
+      const serve: ServeHandle = await runServe({
+        ...settings,
+        ...(flags.port !== undefined ? { preferredPort: flags.port } : {}),
+        onLog: (m) => console.error(`[rp-host] ${m}`),
+      });
       // Machine-readable readiness line: the extension parses it to paint the pairing QR (T6).
       console.log(JSON.stringify({ publicUrl: serve.publicUrl, port: serve.port, dataDir: serve.dataDir, tunnel: serve.provider }));
       await (deps.waitForStop ?? waitForStopSignal)();

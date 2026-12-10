@@ -117,31 +117,52 @@ export class ChildSupervisor {
     }
     this.rejectLineWaiters(new Error(`${this.spec.name}: stopped`));
     const child = this.child;
-    if (!child || this.exited || child.exitCode !== null) {
+    if (!child || this.exited || child.exitCode !== null || child.signalCode !== null || typeof child.pid !== "number" || child.pid <= 0) {
+      this.child = null;
       this.resolveExitOnce();
       return;
     }
     await new Promise<void>((resolve) => {
+      let finished = false;
       const done = () => {
+        if (finished) return;
+        finished = true;
         clearTimeout(killTimer);
+        child.off("exit", done);
+        child.off("error", done);
         resolve();
       };
       const killTimer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          /* already gone */
-        }
+        this.signalChild(child, "SIGKILL");
         done();
       }, this.stopTimeoutMs);
+      killTimer.unref?.();
       child.once("exit", done);
-      try {
-        child.kill("SIGTERM");
-      } catch {
+      child.once("error", done);
+      if (!this.signalChild(child, "SIGTERM")) {
         done();
       }
     });
+    if (this.child === child) this.child = null;
     this.resolveExitOnce();
+  }
+
+  private signalChild(child: ChildProcess, sig: NodeJS.Signals): boolean {
+    const pid = child.pid;
+    if (typeof pid !== "number" || pid <= 0) return false;
+    if (process.platform !== "win32") {
+      try {
+        process.kill(-pid, sig);
+        return true;
+      } catch {
+        // Process group may already be gone or unavailable; fall back to signaling the direct child.
+      }
+    }
+    try {
+      return child.kill(sig);
+    } catch {
+      return false;
+    }
   }
 
   private spawnOnce(): void {
@@ -151,6 +172,7 @@ export class ChildSupervisor {
       cwd: this.spec.cwd,
       env: this.spec.env ?? process.env,
       stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
       windowsHide: true,
     });
     this.child = child;

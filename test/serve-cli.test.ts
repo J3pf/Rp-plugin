@@ -71,6 +71,16 @@ describe("resolveServeSettings", () => {
     expect(settings.dataDir).toBe("/from/env");
   });
 
+  it("accepts tailscale-serve and RP_RELAY_PATH in resolveServeSettings", () => {
+    const settings = resolveServeSettings(
+      { serve: { tunnel: "tailscale-serve" } },
+      { RP_RELAY_PATH: "/opt/rp-relay/dist/cli/index.js" } as NodeJS.ProcessEnv,
+      "linux",
+    );
+    expect(settings.tunnel).toBe("tailscale-serve");
+    expect(settings.relayPath).toBe("/opt/rp-relay/dist/cli/index.js");
+  });
+
   it("rejects an unknown tunnel provider instead of silently going direct", () => {
     expect(() => resolveServeSettings({ serve: {} }, { RP_SERVE_TUNNEL: "ngrok" } as NodeJS.ProcessEnv, "linux")).toThrow(
       /unknown serve.tunnel "ngrok"/,
@@ -161,7 +171,26 @@ describe("rp-host serve CLI", () => {
 
   it("rejects an unknown --tunnel value with the accepted list", async () => {
     await expect(main(["serve", "--tunnel", "ngrok"], { startServe: vi.fn(), waitForStop: async () => {} })).rejects.toThrow(
-      /cloudflared, tailscale, none/,
+      /cloudflared, tailscale, tailscale-serve, none/,
     );
+  });
+
+  it("forwards --port to startServe as preferredPort", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const dataDir = tmp();
+    const startMock = vi.fn(async () => ({
+      publicUrl: "http://127.0.0.1:4567",
+      port: 4567,
+      dataDir,
+      relayConfigPath: "",
+      provider: "none" as const,
+      stopped: () => true,
+      stop: async () => {},
+    }));
+    await main(["serve", "--data-dir", dataDir, "--tunnel", "none", "--port", "4567"], {
+      startServe: startMock as never,
+      waitForStop: async () => {},
+    });
+    expect(startMock).toHaveBeenCalledWith(expect.objectContaining({ preferredPort: 4567 }));
   });
 });

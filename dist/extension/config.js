@@ -69,12 +69,24 @@ export function normalizeConfig(raw) {
         direct: normalizeDirect(r.direct),
     };
 }
+function normalizePreviousRelay(raw) {
+    if (!raw || typeof raw !== "object")
+        return null;
+    const p = raw;
+    const relayUrl = typeof p.relayUrl === "string" && p.relayUrl ? p.relayUrl : null;
+    const machineId = typeof p.machineId === "string" ? p.machineId : null;
+    const machineToken = typeof p.machineToken === "string" ? p.machineToken : null;
+    if (!relayUrl && !machineId && !machineToken)
+        return null;
+    return { relayUrl, machineId, machineToken };
+}
 function normalizeDirect(raw) {
     if (!raw || typeof raw !== "object")
         return null;
     const d = raw;
     if (typeof d.publicUrl !== "string" || !d.publicUrl)
         return null;
+    const previousRelay = normalizePreviousRelay(d.previousRelay);
     return {
         publicUrl: d.publicUrl,
         tunnel: typeof d.tunnel === "string" ? d.tunnel : "cloudflared",
@@ -82,6 +94,7 @@ function normalizeDirect(raw) {
         port: typeof d.port === "number" ? d.port : 0,
         keyId: typeof d.keyId === "string" ? d.keyId : "",
         updatedAt: typeof d.updatedAt === "string" ? d.updatedAt : "",
+        ...(previousRelay ? { previousRelay } : {}),
     };
 }
 /** Sync, read-only load (the extension factory must not do I/O beyond this). Applies env overrides. */

@@ -20,7 +20,8 @@ export interface ServeConfigSlice {
   relayPath?: string | null;
 }
 
-const INSTALL_HINT = "install it with `npm i -g @j3pf/rp-relay`, or point serve.relayCommand / serve.relayPath at a checkout";
+const INSTALL_HINT =
+  "download rp-relay from https://github.com/J3pf/Rp-relay/releases, or pass --relay-path / set RP_RELAY_PATH (or serve.relayPath / serve.relayCommand in host.json)";
 
 export function buildRelayConfig(o: {
   publicUrl: string;
@@ -78,17 +79,28 @@ export function resolveRelayCommand(cfg: ServeConfigSlice, nodePath = process.ex
   return ["rp-relay"];
 }
 
-/** Asks the OS for an unused loopback port, so the tunnel can be pointed at it before the relay starts. */
-export function pickFreePort(host = "127.0.0.1"): Promise<number> {
+function tryBindPort(host: string, port: number): Promise<number> {
   return new Promise((resolve, reject) => {
     const server = net.createServer();
     server.once("error", reject);
-    server.listen(0, host, () => {
+    server.listen(port, host, () => {
       const address = server.address();
-      const port = typeof address === "object" && address ? address.port : 0;
-      server.close(() => (port > 0 ? resolve(port) : reject(new Error("could not allocate a free port"))));
+      const bound = typeof address === "object" && address ? address.port : 0;
+      server.close(() => (bound > 0 ? resolve(bound) : reject(new Error("could not allocate a free port"))));
     });
   });
+}
+
+/** Asks the OS for an unused loopback port, trying `preferredPort` first when provided and valid. */
+export async function pickFreePort(host = "127.0.0.1", preferredPort?: number): Promise<number> {
+  if (typeof preferredPort === "number" && Number.isInteger(preferredPort) && preferredPort >= 1 && preferredPort <= 65535) {
+    try {
+      return await tryBindPort(host, preferredPort);
+    } catch {
+      // Preferred port is busy or unavailable; fall back to an ephemeral port.
+    }
+  }
+  return tryBindPort(host, 0);
 }
 
 export async function waitForHealth(o: { url: string; timeoutMs?: number; intervalMs?: number }): Promise<void> {

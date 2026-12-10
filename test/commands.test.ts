@@ -4,12 +4,15 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { tokenize, parseFlags, pairMachine, pluginDeclaredIn, checkDeclared, formatChecks, runDoctor, formatStatus, registerCommands, PLUGIN_PACKAGE } from "../src/extension/commands.ts";
 import { normalizeConfig } from "../src/extension/config.ts";
-import { generateMachineIdentity, keyFingerprint } from "../src/shared/e2e/identity.ts";
+import { getActiveDirect, setActiveDirect, stopActiveDirect } from "../src/extension/direct.ts";
+import rpExtension from "../src/extension/index.ts";
+import { generateMachineIdentity, keyFingerprint, loadOrCreateMachineIdentity } from "../src/shared/e2e/identity.ts";
 import { FakeRelay, baseConfig, makeCtx, makePi, makeUi } from "./helpers.ts";
 
 let relay: FakeRelay | undefined;
 const deviceTestDirs: string[] = [];
 afterEach(async () => {
+  await stopActiveDirect();
   await relay?.stop();
   relay = undefined;
   for (const dir of deviceTestDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
@@ -146,12 +149,14 @@ describe("/rp command", () => {
     expect(commands.get("rp").getArgumentCompletions("p").map((c: any) => c.value)).toEqual(["pair"]);
     expect(commands.get("rp").getArgumentCompletions("zz")).toBeNull();
   });
-  it("pair: stores credentials (0600), updates the live config and starts the runtime", async () => {
+  it("pair: stores credentials (0600), sends machine pubkey, updates the live config and starts the runtime", async () => {
     relay = await new FakeRelay().start();
     relay.httpResponses.set("/v1/pair/machine", () => ({ status: 200, body: { machineId: "01M", machineToken: "T0K" } }));
     const s = setup();
     await s.run(`pair ${relay.url} abcd2345 --name "PC Empresa" --context work`);
     expect(relay.httpLog[0]!.body.code).toBe("ABCD2345");
+    const expectedPubkey = loadOrCreateMachineIdentity(path.join(path.dirname(s.cfgPath), "machine.key")).identity.pubkey;
+    expect(relay.httpLog[0]!.body.pubkey).toBe(expectedPubkey);
     const saved = JSON.parse(fs.readFileSync(s.cfgPath, "utf8"));
     expect(saved).toMatchObject({ relayUrl: relay.url, machineId: "01M", machineToken: "T0K", machine: { name: "PC Empresa", context: "work" } });
     if (process.platform !== "win32") expect(fs.statSync(s.cfgPath).mode & 0o777).toBe(0o600);
@@ -435,5 +440,168 @@ describe("serve usage and relay overrides", () => {
       relayPath: "/opt/rp-relay/dist/cli/index.js",
       relayCommand: "custom-relay",
     });
+  });
+
+  it("stops an active direct stack before starting a second /rp serve and passes --port / remembered port", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpservetwice-"));
+    deviceTestDirs.push(dir);
+    const cfgPath = path.join(dir, "config.json");
+    const cfg = baseConfig("https://vps.example", { machineId: "vps-m", machineToken: "vps-tok" });
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg));
+    const stop1 = vi.fn(async () => {});
+    const stop2 = vi.fn(async () => {});
+    let call = 0;
+    const startDirect = vi.fn(async (req: any) => {
+      call += 1;
+      return {
+        ...okRun,
+        publicUrl: `https://run-${call}.example`,
+        localUrl: `http://127.0.0.1:${req.preferredPort ?? 4333}`,
+        port: req.preferredPort ?? 4333,
+        dataDir: dir,
+        stop: call === 1 ? stop1 : stop2,
+      };
+    });
+    const ui = makeUi();
+    const { pi, commands } = makePi();
+    registerCommands(pi as never, {
+      cfg: cfg as never,
+      cfgPath,
+      getRuntime: () => undefined,
+      startRuntime: vi.fn(),
+      stopRuntime: vi.fn(async () => {}),
+      startDirect: startDirect as never,
+    });
+
+    await commands.get("rp")!.handler("serve --tunnel none --port 4888", makeCtx({ ui }) as never);
+    expect(startDirect.mock.calls[0]![0]).toMatchObject({ preferredPort: 4888 });
+    expect(stop1).not.toHaveBeenCalled();
+
+    // Second /rp serve stops the first stack first and reuses remembered direct.port when --port is omitted.
+    await commands.get("rp")!.handler("serve --tunnel none", makeCtx({ ui }) as never);
+    expect(stop1).toHaveBeenCalledOnce();
+    expect(startDirect.mock.calls[1]![0]).toMatchObject({ preferredPort: 4888 });
+    expect(stop2).not.toHaveBeenCalled();
+
+    await stopActiveDirect();
+    expect(stop2).toHaveBeenCalledOnce();
+  });
+
+  it("saves previousRelay before writing loopback config and restores it on stopActiveDirect unless config changed", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpserverestore-"));
+    deviceTestDirs.push(dir);
+    const cfgPath = path.join(dir, "config.json");
+    const cfg = baseConfig("https://vps.example", { machineId: "vps-m", machineToken: "vps-tok" });
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg));
+    const stopRun = vi.fn(async () => {});
+    const startDirect = vi.fn(async () => ({
+      ...okRun,
+      localUrl: "http://127.0.0.1:4333",
+      port: 4333,
+      dataDir: dir,
+      stop: stopRun,
+    }));
+    const ui = makeUi();
+    const { pi, commands } = makePi();
+    registerCommands(pi as never, {
+      cfg: cfg as never,
+      cfgPath,
+      getRuntime: () => undefined,
+      startRuntime: vi.fn(),
+      stopRuntime: vi.fn(async () => {}),
+      startDirect: startDirect as never,
+    });
+
+    await commands.get("rp")!.handler("serve --tunnel none", makeCtx({ ui }) as never);
+    const during = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    expect(during.relayUrl).toBe("http://127.0.0.1:4333");
+    expect(during.direct.previousRelay).toEqual({
+      relayUrl: "https://vps.example",
+      machineId: "vps-m",
+      machineToken: "vps-tok",
+    });
+
+    await stopActiveDirect();
+    expect(stopRun).toHaveBeenCalledOnce();
+    const restored = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    expect(restored.relayUrl).toBe("https://vps.example");
+    expect(restored.machineId).toBe("vps-m");
+    expect(restored.machineToken).toBe("vps-tok");
+    expect(restored.direct.previousRelay).toBeUndefined();
+    expect(cfg.relayUrl).toBe("https://vps.example");
+
+    // If config.json was repointed to another relay while direct mode was active, stopActiveDirect must NOT clobber it.
+    await commands.get("rp")!.handler("serve --tunnel none", makeCtx({ ui }) as never);
+    const repointed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    repointed.relayUrl = "https://other-vps.example";
+    repointed.machineId = "other-m";
+    repointed.machineToken = "other-tok";
+    fs.writeFileSync(cfgPath, JSON.stringify(repointed));
+
+    await stopActiveDirect();
+    const afterExternalEdit = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    expect(afterExternalEdit.relayUrl).toBe("https://other-vps.example");
+    expect(afterExternalEdit.machineId).toBe("other-m");
+    expect(afterExternalEdit.machineToken).toBe("other-tok");
+  });
+
+  it("updates config.json, status bar, and notifies user when cloudflared restarts with a new URL", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpserveurlchg-"));
+    deviceTestDirs.push(dir);
+    const cfgPath = path.join(dir, "config.json");
+    const cfg = baseConfig("https://vps.example");
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg));
+    let capturedOnUrlChange: ((url: string) => void) | undefined;
+    const startDirect = vi.fn(async (req: any) => {
+      capturedOnUrlChange = req.onUrlChange;
+      return {
+        ...okRun,
+        publicUrl: "https://initial.trycloudflare.com",
+        localUrl: "http://127.0.0.1:4333",
+        port: 4333,
+        tunnel: "cloudflared" as const,
+        dataDir: dir,
+        stop: vi.fn(async () => {}),
+      };
+    });
+    const ui = makeUi();
+    const { pi, commands } = makePi();
+    registerCommands(pi as never, {
+      cfg: cfg as never,
+      cfgPath,
+      getRuntime: () => undefined,
+      startRuntime: vi.fn(),
+      stopRuntime: vi.fn(async () => {}),
+      startDirect: startDirect as never,
+    });
+
+    await commands.get("rp")!.handler("serve", makeCtx({ ui }) as never);
+    expect(capturedOnUrlChange).toBeTypeOf("function");
+
+    capturedOnUrlChange!("https://restarted.trycloudflare.com");
+    const updated = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    expect(updated.direct.publicUrl).toBe("https://restarted.trycloudflare.com");
+    expect(getActiveDirect()?.publicUrl).toBe("https://restarted.trycloudflare.com");
+    expect(ui.mocks.setStatus).toHaveBeenLastCalledWith("rp", "RP: modo directo https://restarted.trycloudflare.com");
+    expect(ui.mocks.notify.mock.calls.some((c: any[]) => String(c[0]).includes("https://restarted.trycloudflare.com"))).toBe(true);
+  });
+
+  it("stops active direct stack on Pi session_shutdown", async () => {
+    const stopDirect = vi.fn(async () => {});
+    setActiveDirect({ publicUrl: "https://direct.example", stop: stopDirect });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpextshut-"));
+    deviceTestDirs.push(dir);
+    const prevCfg = process.env.RP_CONFIG;
+    process.env.RP_CONFIG = path.join(dir, "config.json");
+    try {
+      const f = makePi();
+      rpExtension(f.pi);
+      await f.fire("session_shutdown", {}, makeCtx());
+      expect(stopDirect).toHaveBeenCalledOnce();
+      expect(getActiveDirect()).toBeNull();
+    } finally {
+      if (prevCfg === undefined) delete process.env.RP_CONFIG;
+      else process.env.RP_CONFIG = prevCfg;
+    }
   });
 });

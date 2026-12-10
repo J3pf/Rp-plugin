@@ -5,6 +5,13 @@ import { atomicWriteFileSync } from "../shared/util.ts";
 export type GateMode = "auto-detect" | "off" | "dangerous" | "writes" | "all";
 export type DeliveryConfigMethod = "auto" | "api" | "interactive" | "herdr";
 
+/** Non-direct relay credentials backed up while `/rp serve` temporarily points config.json at loopback. */
+export interface PreviousRelayConfig {
+  relayUrl: string | null;
+  machineId: string | null;
+  machineToken: string | null;
+}
+
 /** Where the last direct-mode run left its endpoint. Survives restarts so a changed URL can be detected. */
 export interface DirectConfig {
   publicUrl: string;
@@ -13,6 +20,7 @@ export interface DirectConfig {
   port: number;
   keyId: string;
   updatedAt: string;
+  previousRelay?: PreviousRelayConfig | null;
 }
 
 export interface RpConfig {
@@ -110,10 +118,21 @@ export function normalizeConfig(raw: any): RpConfig {
   };
 }
 
+function normalizePreviousRelay(raw: unknown): PreviousRelayConfig | null {
+  if (!raw || typeof raw !== "object") return null;
+  const p = raw as Record<string, unknown>;
+  const relayUrl = typeof p.relayUrl === "string" && p.relayUrl ? p.relayUrl : null;
+  const machineId = typeof p.machineId === "string" ? p.machineId : null;
+  const machineToken = typeof p.machineToken === "string" ? p.machineToken : null;
+  if (!relayUrl && !machineId && !machineToken) return null;
+  return { relayUrl, machineId, machineToken };
+}
+
 function normalizeDirect(raw: unknown): DirectConfig | null {
   if (!raw || typeof raw !== "object") return null;
   const d = raw as Record<string, unknown>;
   if (typeof d.publicUrl !== "string" || !d.publicUrl) return null;
+  const previousRelay = normalizePreviousRelay(d.previousRelay);
   return {
     publicUrl: d.publicUrl,
     tunnel: typeof d.tunnel === "string" ? d.tunnel : "cloudflared",
@@ -121,6 +140,7 @@ function normalizeDirect(raw: unknown): DirectConfig | null {
     port: typeof d.port === "number" ? d.port : 0,
     keyId: typeof d.keyId === "string" ? d.keyId : "",
     updatedAt: typeof d.updatedAt === "string" ? d.updatedAt : "",
+    ...(previousRelay ? { previousRelay } : {}),
   };
 }
 

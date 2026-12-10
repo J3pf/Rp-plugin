@@ -137,4 +137,13 @@ describe("startDirectMode", () => {
     await expect(run(h, dir)).rejects.toThrow(/database is locked/);
     expect(h.stopServe).toHaveBeenCalledOnce();
   });
+
+  it("forwards preferredPort and onUrlChange to startServe", async () => {
+    const dir = dataDir();
+    const h = harness();
+    const onUrlChange = vi.fn();
+    const r = await run(h, dir, { preferredPort: 4512, onUrlChange });
+    expect(h.startServe).toHaveBeenCalledWith(expect.objectContaining({ preferredPort: 4512, onUrlChange }));
+    await r.stop();
+  });
 });

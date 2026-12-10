@@ -98,4 +98,17 @@ describe("ChildSupervisor", () => {
     await sup.start();
     await expect(sup.waitForLine((l) => l.includes("never"), 100)).rejects.toThrow(/no matching output within 100ms/);
   });
+
+  it("stop resolves promptly without hanging when spawn failed and child.pid is absent", async () => {
+    const { sup } = make({
+      command: "rp-definitely-missing-binary-for-stop-guard",
+      args: [],
+      stopTimeoutMs: 5_000,
+    });
+    const t0 = Date.now();
+    await sup.start();
+    await sup.stop();
+    expect(Date.now() - t0).toBeLessThan(2_000);
+    expect(sup.isRunning()).toBe(false);
+  });
 });
