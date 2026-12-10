@@ -30,7 +30,15 @@ export const DEFAULT_HOST_CONFIG: HostConfig = {
   quotaEnabled: true,
   quotaCommand: "piquota --json",
   quotaIntervalSec: 300,
-  serve: { tunnel: "cloudflared", relayCommand: null, relayPath: null, dataDir: null },
+  serve: {
+    tunnel: "cloudflared",
+    relayCommand: null,
+    relayPath: null,
+    dataDir: null,
+    lanHost: null,
+    tunnelToken: null,
+    publicUrl: null,
+  },
 };
 
 const BACKENDS: BackendSetting[] = ["auto", "herdr", "rex", "tmux", "wt", "console"];
@@ -64,6 +72,9 @@ export function normalizeHostConfig(raw: any, home?: string): HostConfig {
     relayCommand: typeof serveIn.relayCommand === "string" && serveIn.relayCommand.trim() ? serveIn.relayCommand.trim() : null,
     relayPath: typeof serveIn.relayPath === "string" && serveIn.relayPath.trim() ? path.resolve(expandHome(serveIn.relayPath.trim(), home)) : null,
     dataDir: typeof serveIn.dataDir === "string" && serveIn.dataDir.trim() ? path.resolve(expandHome(serveIn.dataDir.trim(), home)) : null,
+    lanHost: typeof serveIn.lanHost === "string" && serveIn.lanHost.trim() ? serveIn.lanHost.trim() : null,
+    tunnelToken: typeof serveIn.tunnelToken === "string" && serveIn.tunnelToken.trim() ? serveIn.tunnelToken.trim() : null,
+    publicUrl: typeof serveIn.publicUrl === "string" && serveIn.publicUrl.trim() ? serveIn.publicUrl.trim() : null,
   };
   return {
     roots: rootsIn.map((p) => path.resolve(expandHome(p, home))),

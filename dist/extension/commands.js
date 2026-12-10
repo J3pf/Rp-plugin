@@ -17,7 +17,7 @@ import { promptContext } from "./prompts/classify.js";
 export const PLUGIN_PACKAGE = "@j3pf/pi-rp";
 export const PLUGIN_GIT_SOURCE = "git:github.com/J3pf/Rp-plugin";
 /** Flags that take a value; everything else is a boolean switch. */
-const VALUE_FLAGS = ["name", "context", "tunnel", "data-dir", "relay-path", "relay-command", "port"];
+const VALUE_FLAGS = ["name", "context", "tunnel", "data-dir", "relay-path", "relay-command", "port", "host", "tunnel-token", "public-url"];
 const SUBCOMMANDS = ["pair", "serve", "status", "doctor", "on", "off", "gate", "test", "unpair", "device"];
 const DEVICE_USAGE = [
     "RP device — confianza de dispositivos cifrados.",
@@ -198,13 +198,17 @@ const SERVE_USAGE = [
     "RP serve — modo directo: relay embebido detrás de un túnel, sin servidor propio.",
     "  /rp serve                              cloudflared (por defecto)",
     "  /rp serve --funnel                     Tailscale Funnel",
-    "  /rp serve --tunnel <cloudflared|tailscale|tailscale-serve|none>",
-    "  /rp serve --port <puerto>              puerto loopback preferido para el relay embebido",
+    "  /rp serve --tunnel <cloudflared|cloudflare-named|tailscale|tailscale-serve|lan|none>",
+    "  /rp serve --port <puerto>              puerto preferido para el relay embebido",
+    "  /rp serve --host <ip-lan>              IP/host LAN explícito para --tunnel lan",
+    "  /rp serve --tunnel-token <token>       token de Cloudflare Named Tunnel (o RP_SERVE_TUNNEL_TOKEN)",
+    "  /rp serve --public-url <https://...>   URL HTTPS permanente para --tunnel cloudflare-named (o RP_SERVE_PUBLIC_URL)",
     "  /rp serve --data-dir <ruta>            dónde viven las claves y los datos del relay",
     "  /rp serve --name <nombre> --context <personal|work>",
     "  /rp serve --relay-path <ruta>          relay desde un clon concreto (dist/cli/index.js)",
     "  /rp serve --relay-command <cmd>        cómo lanzar el relay (por defecto: rp-relay)",
     "  --tunnel tailscale-serve expone HTTPS privado solo dentro de tu tailnet.",
+    "  --tunnel lan expone HTTP en tu red local Wi-Fi (0.0.0.0) sin túnel externo ni TLS local.",
     "  --tunnel none deja el relay sólo en loopback: sirve para probar en local, no para el móvil fuera de casa.",
 ].join("\n");
 function capturePreviousRelay(cfg) {
@@ -242,6 +246,10 @@ async function cmdServe(pi, h, tokens, ctx) {
         preferredPort = h.cfg.direct.port;
     }
     const hostServe = loadHostConfig().cfg.serve;
+    const flagHost = typeof flags.host === "string" ? flags.host : undefined;
+    const flagTunnelToken = typeof flags["tunnel-token"] === "string" ? flags["tunnel-token"] : undefined;
+    const flagPublicUrl = typeof flags["public-url"] === "string" ? flags["public-url"] : undefined;
+    const effectiveEnv = flagTunnel ? { ...process.env, RP_SERVE_TUNNEL: flagTunnel } : process.env;
     let settings;
     try {
         settings = resolveServeSettings({
@@ -250,8 +258,17 @@ async function cmdServe(pi, h, tokens, ctx) {
                 relayCommand: typeof flags["relay-command"] === "string" ? flags["relay-command"] : hostServe.relayCommand,
                 relayPath: typeof flags["relay-path"] === "string" ? flags["relay-path"] : hostServe.relayPath,
                 dataDir: typeof flags["data-dir"] === "string" ? flags["data-dir"] : (h.cfg.direct?.dataDir || hostServe.dataDir),
+                lanHost: flagHost ?? hostServe.lanHost,
+                tunnelToken: flagTunnelToken ?? hostServe.tunnelToken,
+                publicUrl: flagPublicUrl ?? hostServe.publicUrl,
             },
-        }, process.env, process.platform);
+        }, effectiveEnv, process.platform);
+        if (flagHost)
+            settings = { ...settings, lanHost: flagHost.trim() || settings.lanHost };
+        if (flagTunnelToken)
+            settings = { ...settings, tunnelToken: flagTunnelToken.trim() || settings.tunnelToken };
+        if (flagPublicUrl)
+            settings = { ...settings, publicUrl: flagPublicUrl.trim() || settings.publicUrl };
     }
     catch (e) {
         ctx.ui.notify(`RP serve: ${errMsg(e)}`, "error");
@@ -308,6 +325,9 @@ async function cmdServe(pi, h, tokens, ctx) {
             relayCommand: settings.relayCommand,
             relayPath: settings.relayPath,
             ...(preferredPort !== undefined ? { preferredPort } : {}),
+            ...(settings.lanHost ? { lanHost: settings.lanHost } : {}),
+            ...(settings.tunnelToken ? { tunnelToken: settings.tunnelToken } : {}),
+            ...(settings.publicUrl ? { publicUrl: settings.publicUrl } : {}),
             name,
             context,
             onLog: (line) => process.stderr.write(`[rp serve] ${line}\n`),

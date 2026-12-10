@@ -11,13 +11,26 @@ import {
 } from "./relay.ts";
 import { type TunnelProviderName, type TunnelRunner, startTunnel } from "./tunnel.ts";
 
-export const TUNNEL_PROVIDERS: TunnelProviderName[] = ["cloudflared", "tailscale", "tailscale-serve", "none"];
+export const TUNNEL_PROVIDERS: TunnelProviderName[] = [
+  "cloudflared",
+  "cloudflare-named",
+  "tailscale",
+  "tailscale-serve",
+  "lan",
+  "none",
+];
 
 export interface ServeConfig {
   tunnel?: TunnelProviderName | null;
   relayCommand?: string | null;
   relayPath?: string | null;
   dataDir?: string | null;
+  /** Optional explicit LAN IP/hostname advertised when `tunnel === "lan"`. */
+  lanHost?: string | null;
+  /** Cloudflare named-tunnel token (`TUNNEL_TOKEN`) for `tunnel === "cloudflare-named"`. */
+  tunnelToken?: string | null;
+  /** Permanent HTTPS public URL for `tunnel === "cloudflare-named"`. */
+  publicUrl?: string | null;
 }
 
 /** Everything the embedded stack needs to boot, already resolved from config, argv and the environment. */
@@ -26,15 +39,22 @@ export interface ServeSettings {
   relayCommand: string | null;
   relayPath: string | null;
   dataDir: string;
+  lanHost: string | null;
+  tunnelToken: string | null;
+  publicUrl: string | null;
 }
 
-export interface ServeOptions extends Omit<ServeSettings, "relayPath" | "relayCommand"> {
+export interface ServeOptions extends Omit<ServeSettings, "relayPath" | "relayCommand" | "lanHost" | "tunnelToken" | "publicUrl"> {
   relayCommand?: string | null;
   relayPath?: string | null;
+  lanHost?: string | null;
+  tunnelToken?: string | null;
+  publicUrl?: string | null;
+  networkInterfaces?: () => NodeJS.Dict<os.NetworkInterfaceInfo[]>;
   onLog: (line: string) => void;
   /** Invoked when a quick tunnel (cloudflared) restarts with a new public URL. */
   onUrlChange?: (newUrl: string) => void;
-  /** Loopback port to try first before falling back to an ephemeral port. */
+  /** Preferred port to try first before falling back to an ephemeral port. */
   preferredPort?: number;
   host?: string;
   logLevel?: string;
@@ -51,6 +71,7 @@ export interface ServeOptions extends Omit<ServeSettings, "relayPath" | "relayCo
 export interface ServeHandle {
   publicUrl: string;
   port: number;
+  listenHost?: string;
   dataDir: string;
   relayConfigPath: string;
   provider: TunnelProviderName;
@@ -59,6 +80,12 @@ export interface ServeHandle {
 }
 
 const PROVIDER_HINT = TUNNEL_PROVIDERS.join(", ");
+
+function cleanOptional(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
 
 /**
  * Resolves the embedded stack settings: explicit environment overrides win over `host.json`,
@@ -81,6 +108,9 @@ export function resolveServeSettings(
     relayCommand: env.RP_SERVE_RELAY_COMMAND ?? cfg.relayCommand ?? null,
     relayPath: cfg.relayPath ?? env.RP_SERVE_RELAY_PATH ?? env.RP_RELAY_PATH ?? null,
     dataDir: path.resolve(dataDir),
+    lanHost: cleanOptional(env.RP_SERVE_LAN_HOST) ?? cleanOptional(cfg.lanHost),
+    tunnelToken: cleanOptional(env.RP_SERVE_TUNNEL_TOKEN) ?? cleanOptional(cfg.tunnelToken),
+    publicUrl: cleanOptional(env.RP_SERVE_PUBLIC_URL) ?? cleanOptional(cfg.publicUrl),
   };
 }
 
@@ -89,7 +119,8 @@ export function resolveServeSettings(
  * then the relay as a supervised child. A failure anywhere tears the whole stack down.
  */
 export async function startServe(o: ServeOptions): Promise<ServeHandle> {
-  const port = await pickFreePort(o.host ?? "127.0.0.1", o.preferredPort);
+  const listenHost = o.host ?? (o.tunnel === "lan" ? "0.0.0.0" : "127.0.0.1");
+  const port = await pickFreePort(listenHost, o.preferredPort);
   const relayConfigPath = path.join(o.dataDir, "relay.json");
   const tunnel = await startTunnel({
     provider: o.tunnel,
@@ -103,7 +134,7 @@ export async function startServe(o: ServeOptions): Promise<ServeHandle> {
             publicUrl: newUrl,
             port,
             dataDir: path.join(o.dataDir, "relay-data"),
-            host: o.host,
+            host: listenHost,
             logLevel: o.logLevel,
           }),
         );
@@ -115,6 +146,10 @@ export async function startServe(o: ServeOptions): Promise<ServeHandle> {
     command: o.tunnelCommand,
     run: o.tunnelRun,
     timeoutMs: o.tunnelTimeoutMs,
+    lanHost: o.lanHost,
+    networkInterfaces: o.networkInterfaces,
+    tunnelToken: o.tunnelToken,
+    publicUrl: o.publicUrl,
   });
 
   let relay: Awaited<ReturnType<typeof startRelayProcess>>;
@@ -125,7 +160,7 @@ export async function startServe(o: ServeOptions): Promise<ServeHandle> {
         publicUrl: tunnel.publicUrl,
         port,
         dataDir: path.join(o.dataDir, "relay-data"),
-        host: o.host,
+        host: listenHost,
         logLevel: o.logLevel,
       }),
     );
@@ -148,6 +183,7 @@ export async function startServe(o: ServeOptions): Promise<ServeHandle> {
       return tunnel.publicUrl;
     },
     port,
+    listenHost,
     dataDir: o.dataDir,
     relayConfigPath,
     provider: o.tunnel,
@@ -166,5 +202,5 @@ export { waitForHealth };
 
 /** Friendly one-liner for the TUI and for logs. */
 export function describeServe(h: ServeHandle): string {
-  return `direct mode ready: ${h.publicUrl} (relay on 127.0.0.1:${h.port}, tunnel ${h.provider}, data ${h.dataDir})`;
+  return `direct mode ready: ${h.publicUrl} (relay on ${h.listenHost ?? "127.0.0.1"}:${h.port}, tunnel ${h.provider}, data ${h.dataDir})`;
 }

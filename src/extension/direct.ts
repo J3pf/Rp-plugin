@@ -58,6 +58,12 @@ export interface DirectRequest {
   relayPath?: string | null;
   /** Loopback port to try first before falling back to an ephemeral OS port. */
   preferredPort?: number;
+  /** Optional explicit LAN IP/hostname for `--tunnel lan`. */
+  lanHost?: string | null;
+  /** Cloudflare named-tunnel token (`TUNNEL_TOKEN`) for `--tunnel cloudflare-named`. */
+  tunnelToken?: string | null;
+  /** Permanent HTTPS public URL for `--tunnel cloudflare-named`. */
+  publicUrl?: string | null;
   name?: string;
   context?: string;
   onLog: (line: string) => void;
@@ -152,6 +158,9 @@ export async function startDirectMode(req: DirectRequest): Promise<DirectRun> {
     relayCommand: req.relayCommand ?? null,
     relayPath: req.relayPath ?? null,
     ...(req.preferredPort !== undefined ? { preferredPort: req.preferredPort } : {}),
+    ...(req.lanHost ? { lanHost: req.lanHost } : {}),
+    ...(req.tunnelToken ? { tunnelToken: req.tunnelToken } : {}),
+    ...(req.publicUrl ? { publicUrl: req.publicUrl } : {}),
     dataDir: req.dataDir,
     onLog: req.onLog,
     ...(req.onUrlChange ? { onUrlChange: req.onUrlChange } : {}),

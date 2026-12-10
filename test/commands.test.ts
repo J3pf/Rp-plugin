@@ -425,8 +425,31 @@ describe("serve usage and relay overrides", () => {
     expect(usage).toContain("--funnel");
     expect(usage).toContain("--tunnel");
     expect(usage).toContain("cloudflared");
+    expect(usage).toContain("cloudflare-named");
     expect(usage).toContain("tailscale");
+    expect(usage).toContain("lan");
+    expect(usage).toContain("--host");
+    expect(usage).toContain("--tunnel-token");
+    expect(usage).toContain("--public-url");
     expect(usage).toContain("--relay-path");
+  });
+
+  it("forwards lan and cloudflare-named flags to startDirect without leaking tunnelToken in notices", async () => {
+    const startDirect = vi.fn(async () => ({ ...okRun, tunnel: "cloudflare-named" as const, dataDir: os.tmpdir() }));
+    const { run, ui } = wire(startDirect as never);
+    const secret = "cmd-secret-cf-token";
+
+    await run(`serve --tunnel cloudflare-named --tunnel-token ${secret} --public-url https://rp.example.com --host 192.168.1.44`);
+
+    expect(startDirect).toHaveBeenCalledOnce();
+    expect((startDirect.mock.calls[0] as unknown[])[0]).toMatchObject({
+      tunnel: "cloudflare-named",
+      tunnelToken: secret,
+      publicUrl: "https://rp.example.com",
+      lanHost: "192.168.1.44",
+    });
+    const notices = ui.mocks.notify.mock.calls.map((c: any[]) => String(c[0])).join("\n");
+    expect(notices).not.toContain(secret);
   });
 
   it("forwards --relay-path and --relay-command to the direct stack", async () => {

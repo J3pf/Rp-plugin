@@ -45,6 +45,15 @@ describe("relay config for the embedded single-host profile", () => {
     expect(cfg.publicUrl).toBe("https://x.trycloudflare.com");
     expect(cfg.dataDir).toBe("/tmp/rp");
     expect(cfg.backup).toEqual({ enabled: false, intervalMinutes: 1440, keepDays: 1 });
+
+    const lanCfg = buildRelayConfig({ publicUrl: "http://192.168.1.42:4321", port: 4321, host: "0.0.0.0", dataDir: "/tmp/rp" });
+    expect(lanCfg.listen).toEqual({ host: "0.0.0.0", port: 4321 });
+    expect(lanCfg.publicUrl).toBe("http://192.168.1.42:4321");
+  });
+
+  it("picks a free port on 0.0.0.0 for LAN mode", async () => {
+    const port = await pickFreePort("0.0.0.0");
+    expect(port).toBeGreaterThan(0);
   });
 
   it("picks a free loopback port and reuses preferredPort when available", async () => {

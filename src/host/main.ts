@@ -15,8 +15,11 @@ const HELP = `rp-host — create Pi agents from the RP phone app
 Usage: rp-host <command>
   run         Connect to the relay and serve spawn requests (default)
   serve       Direct mode: run an embedded relay behind a tunnel and print its public URL
-              --tunnel <cloudflared|tailscale|tailscale-serve|none>   tunnel provider (default from host.json)
-              --port <port>                           preferred loopback port for the embedded relay
+              --tunnel <cloudflared|cloudflare-named|tailscale|tailscale-serve|lan|none>   tunnel provider (default from host.json)
+              --port <port>                           preferred port for the embedded relay
+              --host <lan-ip>                         explicit LAN IP/hostname for --tunnel lan (binds 0.0.0.0, local HTTP)
+              --tunnel-token <token>                  Cloudflare named tunnel token (or RP_SERVE_TUNNEL_TOKEN)
+              --public-url <https://...>              permanent HTTPS public URL for --tunnel cloudflare-named (or RP_SERVE_PUBLIC_URL)
               --data-dir <path>                       where the embedded relay keeps its data
               --relay-command <cmd>                   how to launch the relay (default: rp-relay)
               --relay-path <path>                     path to a relay dist/cli/index.js
@@ -142,8 +145,26 @@ function waitForStopSignal(): Promise<void> {
 }
 
 /** Parses `serve` flags; an unknown tunnel provider fails with the accepted list. */
-export function parseServeArgs(argv: string[]): { tunnel?: string; dataDir?: string; relayCommand?: string; relayPath?: string; port?: number } {
-  const out: { tunnel?: string; dataDir?: string; relayCommand?: string; relayPath?: string; port?: number } = {};
+export function parseServeArgs(argv: string[]): {
+  tunnel?: string;
+  dataDir?: string;
+  relayCommand?: string;
+  relayPath?: string;
+  port?: number;
+  host?: string;
+  tunnelToken?: string;
+  publicUrl?: string;
+} {
+  const out: {
+    tunnel?: string;
+    dataDir?: string;
+    relayCommand?: string;
+    relayPath?: string;
+    port?: number;
+    host?: string;
+    tunnelToken?: string;
+    publicUrl?: string;
+  } = {};
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
     const [flag, inline] = arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
@@ -166,7 +187,10 @@ export function parseServeArgs(argv: string[]): { tunnel?: string; dataDir?: str
         throw new Error(`invalid --port \"${raw}\" (expected integer 1-65535)`);
       }
       out.port = parsed;
-    } else if (flag === "--data-dir") out.dataDir = value();
+    } else if (flag === "--host") out.host = value();
+    else if (flag === "--tunnel-token") out.tunnelToken = value();
+    else if (flag === "--public-url") out.publicUrl = value();
+    else if (flag === "--data-dir") out.dataDir = value();
     else if (flag === "--relay-command") out.relayCommand = value();
     else if (flag === "--relay-path") out.relayPath = value();
     else throw new Error(`unknown serve option \"${arg}\"`);
@@ -200,18 +224,25 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
       // Lazy, like every other host-config reader in this file: `origin/main` made those imports runtime-only.
       const { loadHostConfig } = await import("./config.ts");
       const { cfg } = loadHostConfig();
-      const settings = resolveServeSettings(
+      let settings = resolveServeSettings(
         {
           serve: {
             tunnel: (flags.tunnel ?? cfg.serve.tunnel) as typeof cfg.serve.tunnel,
             relayCommand: flags.relayCommand ?? cfg.serve.relayCommand,
             relayPath: flags.relayPath ?? cfg.serve.relayPath,
             dataDir: flags.dataDir ?? cfg.serve.dataDir,
+            lanHost: flags.host ?? cfg.serve.lanHost,
+            tunnelToken: flags.tunnelToken ?? cfg.serve.tunnelToken,
+            publicUrl: flags.publicUrl ?? cfg.serve.publicUrl,
           },
         },
         process.env,
         process.platform,
       );
+      if (flags.tunnel) settings = { ...settings, tunnel: flags.tunnel as typeof settings.tunnel };
+      if (flags.host) settings = { ...settings, lanHost: flags.host.trim() || settings.lanHost };
+      if (flags.tunnelToken) settings = { ...settings, tunnelToken: flags.tunnelToken.trim() || settings.tunnelToken };
+      if (flags.publicUrl) settings = { ...settings, publicUrl: flags.publicUrl.trim() || settings.publicUrl };
       const runServe = deps.startServe ?? startServe;
       const serve: ServeHandle = await runServe({
         ...settings,

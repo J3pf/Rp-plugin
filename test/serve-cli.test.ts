@@ -71,7 +71,7 @@ describe("resolveServeSettings", () => {
     expect(settings.dataDir).toBe("/from/env");
   });
 
-  it("accepts tailscale-serve and RP_RELAY_PATH in resolveServeSettings", () => {
+  it("accepts tailscale-serve, lan, cloudflare-named, and their env overrides in resolveServeSettings", () => {
     const settings = resolveServeSettings(
       { serve: { tunnel: "tailscale-serve" } },
       { RP_RELAY_PATH: "/opt/rp-relay/dist/cli/index.js" } as NodeJS.ProcessEnv,
@@ -79,6 +79,23 @@ describe("resolveServeSettings", () => {
     );
     expect(settings.tunnel).toBe("tailscale-serve");
     expect(settings.relayPath).toBe("/opt/rp-relay/dist/cli/index.js");
+
+    const lanSettings = resolveServeSettings(
+      { serve: { tunnel: "lan", lanHost: "192.168.1.10" } },
+      { RP_SERVE_LAN_HOST: "192.168.1.99" } as NodeJS.ProcessEnv,
+      "linux",
+    );
+    expect(lanSettings.tunnel).toBe("lan");
+    expect(lanSettings.lanHost).toBe("192.168.1.99");
+
+    const namedSettings = resolveServeSettings(
+      { serve: { tunnel: "cloudflare-named", tunnelToken: "from-cfg", publicUrl: "https://cfg.example.com" } },
+      { RP_SERVE_TUNNEL_TOKEN: "from-env", RP_SERVE_PUBLIC_URL: "https://env.example.com" } as NodeJS.ProcessEnv,
+      "linux",
+    );
+    expect(namedSettings.tunnel).toBe("cloudflare-named");
+    expect(namedSettings.tunnelToken).toBe("from-env");
+    expect(namedSettings.publicUrl).toBe("https://env.example.com");
   });
 
   it("rejects an unknown tunnel provider instead of silently going direct", () => {
@@ -123,6 +140,63 @@ describe("startServe", () => {
     });
     expect(serve.publicUrl).toBe(`http://127.0.0.1:${serve.port}`);
     await serve.stop();
+  });
+
+  it("binds relay.json on 0.0.0.0 and advertises http://<lan-ip>:<port> in lan mode", async () => {
+    const dataDir = tmp();
+    const serve = await startServe({
+      tunnel: "lan",
+      lanHost: "192.168.1.77",
+      relayPath: fakeRelay(dataDir),
+      dataDir,
+      onLog: () => {},
+      healthTimeoutMs: 10_000,
+    });
+    try {
+      expect(serve.publicUrl).toBe(`http://192.168.1.77:${serve.port}`);
+      expect(serve.listenHost).toBe("0.0.0.0");
+      const cfg = JSON.parse(fs.readFileSync(path.join(dataDir, "relay.json"), "utf8"));
+      expect(cfg.listen).toEqual({ host: "0.0.0.0", port: serve.port });
+      expect(cfg.publicUrl).toBe(`http://192.168.1.77:${serve.port}`);
+    } finally {
+      await serve.stop();
+    }
+  });
+
+  it("boots cloudflare-named with TUNNEL_TOKEN in env and writes stable publicUrl to relay.json", async () => {
+    const dataDir = tmp();
+    const secret = "named-secret-token-123";
+    const envDump = path.join(dataDir, "tunnel-env.json");
+    const fakeNamedTunnel = [
+      process.execPath,
+      "-e",
+      `require('node:fs').writeFileSync(${JSON.stringify(envDump)}, JSON.stringify({ argv: process.argv.slice(2), hasToken: process.env.TUNNEL_TOKEN === ${JSON.stringify(secret)} }));
+       console.error('INF Registered tunnel connection connIndex=0');
+       setInterval(() => {}, 1000);`,
+    ];
+    const logs: string[] = [];
+    const serve = await startServe({
+      tunnel: "cloudflare-named",
+      tunnelToken: secret,
+      publicUrl: "https://rp.custom.example",
+      relayPath: fakeRelay(dataDir),
+      dataDir,
+      onLog: (l) => logs.push(l),
+      tunnelCommand: fakeNamedTunnel,
+      healthTimeoutMs: 10_000,
+    });
+    try {
+      expect(serve.publicUrl).toBe("https://rp.custom.example");
+      const cfg = JSON.parse(fs.readFileSync(path.join(dataDir, "relay.json"), "utf8"));
+      expect(cfg.publicUrl).toBe("https://rp.custom.example");
+      expect(cfg.listen.host).toBe("127.0.0.1");
+      const dumped = JSON.parse(fs.readFileSync(envDump, "utf8"));
+      expect(dumped.hasToken).toBe(true);
+      expect(JSON.stringify(dumped.argv)).not.toContain(secret);
+      expect(logs.join("\n")).not.toContain(secret);
+    } finally {
+      await serve.stop();
+    }
   });
 
   it("stops the tunnel when the relay never becomes healthy, leaving no orphan process", async () => {
@@ -171,8 +245,53 @@ describe("rp-host serve CLI", () => {
 
   it("rejects an unknown --tunnel value with the accepted list", async () => {
     await expect(main(["serve", "--tunnel", "ngrok"], { startServe: vi.fn(), waitForStop: async () => {} })).rejects.toThrow(
-      /cloudflared, tailscale, tailscale-serve, none/,
+      /cloudflared, cloudflare-named, tailscale, tailscale-serve, lan, none/,
     );
+  });
+
+  it("forwards --host, --tunnel-token, and --public-url to startServe without printing the token", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const dataDir = tmp();
+    const secret = "super-secret-cf-token";
+    const startMock = vi.fn(async () => ({
+      publicUrl: "https://rp.custom.example",
+      port: 4567,
+      dataDir,
+      relayConfigPath: "",
+      provider: "cloudflare-named" as const,
+      stopped: () => true,
+      stop: async () => {},
+    }));
+    await main(
+      [
+        "serve",
+        "--data-dir",
+        dataDir,
+        "--tunnel",
+        "cloudflare-named",
+        "--tunnel-token",
+        secret,
+        "--public-url",
+        "https://rp.custom.example",
+        "--host",
+        "192.168.1.50",
+      ],
+      {
+        startServe: startMock as never,
+        waitForStop: async () => {},
+      },
+    );
+    expect(startMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tunnel: "cloudflare-named",
+        tunnelToken: secret,
+        publicUrl: "https://rp.custom.example",
+        lanHost: "192.168.1.50",
+      }),
+    );
+    const printed = log.mock.calls.map((c) => String(c[0])).join("\n");
+    expect(printed).not.toContain(secret);
+    expect(printed).toContain("https://rp.custom.example");
   });
 
   it("forwards --port to startServe as preferredPort", async () => {

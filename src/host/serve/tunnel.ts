@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
+import os from "node:os";
 import { ChildSupervisor } from "./supervisor.ts";
 
-export type TunnelProviderName = "cloudflared" | "tailscale" | "tailscale-serve" | "none";
+export type TunnelProviderName = "cloudflared" | "cloudflare-named" | "tailscale" | "tailscale-serve" | "lan" | "none";
 
 export interface TunnelRunner {
   (command: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }>;
@@ -9,17 +10,25 @@ export interface TunnelRunner {
 
 export interface TunnelOptions {
   provider: TunnelProviderName;
-  /** Port the embedded relay listens on, on loopback. */
+  /** Port the embedded relay listens on. */
   localPort: number;
   onLog: (line: string) => void;
   /** Invoked when a quick tunnel (cloudflared) restarts with a new public URL. */
   onUrlChange?: (newUrl: string) => void;
   /** Argv prefix for cloudflared instead of `["cloudflared"]`; tests point it at a fake. */
   command?: string[];
-  /** How long to wait for the tunnel to report its public URL. */
+  /** How long to wait for the tunnel to report readiness / its public URL. */
   timeoutMs?: number;
   /** Injected command runner for the `tailscale` / `tailscale-serve` providers. */
   run?: TunnelRunner;
+  /** Optional explicit LAN IPv4/hostname advertised by the `lan` provider. */
+  lanHost?: string | null;
+  /** Optional network-interface reader for deterministic `lan` auto-detection in tests. */
+  networkInterfaces?: () => NodeJS.Dict<os.NetworkInterfaceInfo[]>;
+  /** Cloudflare named-tunnel token (`TUNNEL_TOKEN`); passed via env and never logged. */
+  tunnelToken?: string | null;
+  /** Permanent HTTPS public URL configured on Cloudflare for `cloudflare-named`. */
+  publicUrl?: string | null;
 }
 
 export interface TunnelHandle {
@@ -30,6 +39,97 @@ export interface TunnelHandle {
 }
 
 const DEFAULT_TIMEOUT_MS = 60_000;
+const VIRTUAL_IFACE_RE = /^(docker|br-|veth|virbr|cni|flannel|kube|podman|tailscale|utun|tun|tap|wg|lo)/i;
+
+function isRfc1918Ipv4(ip: string): boolean {
+  const parts = ip.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = parts as [number, number, number, number];
+  return a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+}
+
+/** Detects the best non-internal IPv4 LAN address for local Wi-Fi direct mode. */
+export function detectLanIpv4(interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = os.networkInterfaces()): string | null {
+  let preferredPrivate: string | null = null;
+  let fallbackPrivate: string | null = null;
+  let fallbackOther: string | null = null;
+
+  for (const [name, list] of Object.entries(interfaces)) {
+    if (!list) continue;
+    const isVirtual = VIRTUAL_IFACE_RE.test(name);
+    for (const entry of list) {
+      const family = String(entry.family);
+      if ((family !== "IPv4" && family !== "4") || entry.internal) continue;
+      const addr = entry.address?.trim();
+      if (!addr || addr.startsWith("169.254.")) continue;
+      if (isRfc1918Ipv4(addr)) {
+        if (!isVirtual && !preferredPrivate) preferredPrivate = addr;
+        else if (!fallbackPrivate) fallbackPrivate = addr;
+      } else if (!fallbackOther) {
+        fallbackOther = addr;
+      }
+    }
+  }
+  return preferredPrivate ?? fallbackPrivate ?? fallbackOther;
+}
+
+function validateLanHost(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s/?#@:]/.test(trimmed) || trimmed.includes("://")) {
+    throw new Error(`invalid LAN host "${raw}" (expected an IPv4 address or local hostname without scheme or port)`);
+  }
+  try {
+    const parsed = new URL(`http://${trimmed}:80`);
+    if (!parsed.hostname) throw new Error("missing hostname");
+  } catch {
+    throw new Error(`invalid LAN host "${raw}" (expected an IPv4 address or local hostname without scheme or port)`);
+  }
+  return trimmed;
+}
+
+/** Validates the permanent HTTPS public URL required by `cloudflare-named`. */
+export function validateNamedPublicUrl(raw: string | null | undefined): string {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed) {
+    throw new Error(
+      "cloudflare-named tunnel requires a valid https:// public URL (pass --public-url, set RP_SERVE_PUBLIC_URL, or configure serve.publicUrl in host.json)",
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`cloudflare-named tunnel publicUrl "${trimmed}" is not a valid URL (expected https://...)`);
+  }
+  if (parsed.protocol !== "https:" || !parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error(`cloudflare-named tunnel publicUrl "${trimmed}" must be a clean https:// URL without credentials, query, or hash`);
+  }
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+}
+
+function validateTunnelToken(raw: string | null | undefined): string {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed || /[\s\r\n\0]/.test(trimmed)) {
+    throw new Error(
+      "cloudflare-named tunnel requires a non-empty tunnel token (pass --tunnel-token, set RP_SERVE_TUNNEL_TOKEN, or configure serve.tunnelToken in host.json)",
+    );
+  }
+  return trimmed;
+}
+
+function redactSecret(text: string, secret: string): string {
+  if (!secret) return text;
+  return text.split(secret).join("[REDACTED]");
+}
+
+/** Matches cloudflared stderr lines confirming a named tunnel connection registered. */
+export function isCloudflareNamedReadyLine(line: string): boolean {
+  return /registered tunnel connection|connection .* registered|tunnel .* ready/i.test(line);
+}
+
+function isCloudflareNamedAuthErrorLine(line: string): boolean {
+  return /provided tunnel token is not valid|invalid tunnel token|failed to parse tunnel token|unauthorized/i.test(line);
+}
 
 /** Public host of a Cloudflare quick tunnel, as printed inside its ASCII banner. */
 export function parseCloudflaredUrl(line: string): string | null {
@@ -176,20 +276,117 @@ async function startTailscaleServe(opts: TunnelOptions): Promise<TunnelHandle> {
   };
 }
 
+/**
+ * Cloudflare named tunnel: supervises `cloudflared tunnel --no-autoupdate run` with a permanent
+ * custom-domain `publicUrl`. The token is passed only via `TUNNEL_TOKEN` env (never argv or logs).
+ */
+async function startCloudflareNamed(opts: TunnelOptions): Promise<TunnelHandle> {
+  const token = validateTunnelToken(opts.tunnelToken);
+  const publicUrl = validateNamedPublicUrl(opts.publicUrl);
+  const prefix = opts.command?.length ? opts.command : ["cloudflared"];
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+
+  let initialReady = false;
+  let rejectStartup!: (err: Error) => void;
+  const startupFailed = new Promise<never>((_, reject) => {
+    rejectStartup = reject;
+  });
+  startupFailed.catch(() => {});
+
+  const supervisor = new ChildSupervisor({
+    name: "cloudflared",
+    command: prefix[0]!,
+    args: [...prefix.slice(1), "tunnel", "--no-autoupdate", "run"],
+    env: { ...process.env, TUNNEL_TOKEN: token },
+    onLog: (line) => {
+      const safe = redactSecret(line, token);
+      opts.onLog(safe);
+      if (!initialReady && isCloudflareNamedAuthErrorLine(safe)) {
+        rejectStartup(new Error(`cloudflare-named tunnel authentication failed (${safe})`));
+      }
+    },
+    onFatal: (reason) => {
+      const safe = redactSecret(reason, token);
+      if (!initialReady) rejectStartup(new Error(safe));
+    },
+    restart: { enabled: true, initialDelayMs: 1_000, maxDelayMs: 30_000, maxAttempts: 5, resetAfterMs: 60_000 },
+  });
+
+  await supervisor.start();
+  try {
+    await Promise.race([
+      supervisor.waitForLine((l) => isCloudflareNamedReadyLine(l), timeoutMs),
+      startupFailed,
+    ]);
+  } catch (err) {
+    await supervisor.stop();
+    const raw = err instanceof Error ? err.message : String(err);
+    const safe = redactSecret(raw, token);
+    if (safe.includes("no matching output within")) {
+      throw new Error(`cloudflare-named tunnel did not register within ${timeoutMs}ms`);
+    }
+    throw new Error(safe);
+  }
+  initialReady = true;
+
+  return {
+    provider: "cloudflare-named",
+    publicUrl,
+    stopped: () => !supervisor.isRunning(),
+    stop: () => supervisor.stop(),
+  };
+}
+
+/**
+ * Local Wi-Fi / LAN transport: no external tunnel process; the embedded relay binds on `0.0.0.0`
+ * and advertises `http://<lan-ip>:<port>` for phones on the same local network.
+ */
+async function startLan(opts: TunnelOptions): Promise<TunnelHandle> {
+  const explicit = typeof opts.lanHost === "string" ? opts.lanHost.trim() : "";
+  const host =
+    explicit && explicit !== "0.0.0.0" && explicit !== "::"
+      ? validateLanHost(explicit)
+      : detectLanIpv4(opts.networkInterfaces?.());
+  if (!host) {
+    throw new Error(
+      "lan tunnel could not detect a local IPv4 address (pass --host <lan-ip> or set RP_SERVE_LAN_HOST / serve.lanHost)",
+    );
+  }
+  const publicUrl = `http://${host}:${opts.localPort}`;
+  opts.onLog(
+    `lan: exposing embedded relay at ${publicUrl} (local network HTTP only; use tailscale-serve or cloudflare-named for HTTPS)`,
+  );
+  let stopped = false;
+  return {
+    provider: "lan",
+    publicUrl,
+    stopped: () => stopped,
+    stop: async () => {
+      stopped = true;
+    },
+  };
+}
+
 export async function startTunnel(opts: TunnelOptions): Promise<TunnelHandle> {
   switch (opts.provider) {
     case "cloudflared":
       return startCloudflared(opts);
+    case "cloudflare-named":
+      return startCloudflareNamed(opts);
     case "tailscale":
       return startTailscale(opts);
     case "tailscale-serve":
       return startTailscaleServe(opts);
+    case "lan":
+      return startLan(opts);
     case "none": {
       const publicUrl = `http://127.0.0.1:${opts.localPort}`;
       return { provider: "none", publicUrl, stopped: () => true, stop: async () => {} };
     }
     default:
-      throw new Error(`unknown tunnel provider "${String(opts.provider)}" (expected cloudflared, tailscale, tailscale-serve or none)`);
+      throw new Error(
+        `unknown tunnel provider "${String(opts.provider)}" (expected cloudflared, cloudflare-named, tailscale, tailscale-serve, lan or none)`,
+      );
   }
 }
 

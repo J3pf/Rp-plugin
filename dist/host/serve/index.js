@@ -3,8 +3,21 @@ import path from "node:path";
 import { configDir } from "../../shared/platform.js";
 import { buildRelayConfig, pickFreePort, resolveRelayCommand, startRelayProcess, waitForHealth, writeRelayConfig, } from "./relay.js";
 import { startTunnel } from "./tunnel.js";
-export const TUNNEL_PROVIDERS = ["cloudflared", "tailscale", "tailscale-serve", "none"];
+export const TUNNEL_PROVIDERS = [
+    "cloudflared",
+    "cloudflare-named",
+    "tailscale",
+    "tailscale-serve",
+    "lan",
+    "none",
+];
 const PROVIDER_HINT = TUNNEL_PROVIDERS.join(", ");
+function cleanOptional(value) {
+    if (typeof value !== "string")
+        return null;
+    const trimmed = value.trim();
+    return trimmed ? trimmed : null;
+}
 /**
  * Resolves the embedded stack settings: explicit environment overrides win over `host.json`,
  * and the relay data lives under the RP config directory so it survives upgrades.
@@ -22,6 +35,9 @@ export function resolveServeSettings(host, env = process.env, platform = process
         relayCommand: env.RP_SERVE_RELAY_COMMAND ?? cfg.relayCommand ?? null,
         relayPath: cfg.relayPath ?? env.RP_SERVE_RELAY_PATH ?? env.RP_RELAY_PATH ?? null,
         dataDir: path.resolve(dataDir),
+        lanHost: cleanOptional(env.RP_SERVE_LAN_HOST) ?? cleanOptional(cfg.lanHost),
+        tunnelToken: cleanOptional(env.RP_SERVE_TUNNEL_TOKEN) ?? cleanOptional(cfg.tunnelToken),
+        publicUrl: cleanOptional(env.RP_SERVE_PUBLIC_URL) ?? cleanOptional(cfg.publicUrl),
     };
 }
 /**
@@ -29,7 +45,8 @@ export function resolveServeSettings(host, env = process.env, platform = process
  * then the relay as a supervised child. A failure anywhere tears the whole stack down.
  */
 export async function startServe(o) {
-    const port = await pickFreePort(o.host ?? "127.0.0.1", o.preferredPort);
+    const listenHost = o.host ?? (o.tunnel === "lan" ? "0.0.0.0" : "127.0.0.1");
+    const port = await pickFreePort(listenHost, o.preferredPort);
     const relayConfigPath = path.join(o.dataDir, "relay.json");
     const tunnel = await startTunnel({
         provider: o.tunnel,
@@ -41,7 +58,7 @@ export async function startServe(o) {
                     publicUrl: newUrl,
                     port,
                     dataDir: path.join(o.dataDir, "relay-data"),
-                    host: o.host,
+                    host: listenHost,
                     logLevel: o.logLevel,
                 }));
             }
@@ -53,6 +70,10 @@ export async function startServe(o) {
         command: o.tunnelCommand,
         run: o.tunnelRun,
         timeoutMs: o.tunnelTimeoutMs,
+        lanHost: o.lanHost,
+        networkInterfaces: o.networkInterfaces,
+        tunnelToken: o.tunnelToken,
+        publicUrl: o.publicUrl,
     });
     let relay;
     try {
@@ -60,7 +81,7 @@ export async function startServe(o) {
             publicUrl: tunnel.publicUrl,
             port,
             dataDir: path.join(o.dataDir, "relay-data"),
-            host: o.host,
+            host: listenHost,
             logLevel: o.logLevel,
         }));
         relay = await startRelayProcess({
@@ -82,6 +103,7 @@ export async function startServe(o) {
             return tunnel.publicUrl;
         },
         port,
+        listenHost,
         dataDir: o.dataDir,
         relayConfigPath,
         provider: o.tunnel,
@@ -99,5 +121,5 @@ export async function startServe(o) {
 export { waitForHealth };
 /** Friendly one-liner for the TUI and for logs. */
 export function describeServe(h) {
-    return `direct mode ready: ${h.publicUrl} (relay on 127.0.0.1:${h.port}, tunnel ${h.provider}, data ${h.dataDir})`;
+    return `direct mode ready: ${h.publicUrl} (relay on ${h.listenHost ?? "127.0.0.1"}:${h.port}, tunnel ${h.provider}, data ${h.dataDir})`;
 }
