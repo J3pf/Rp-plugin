@@ -400,6 +400,41 @@ export interface AgentHelloBody {
   subagents?: SubagentUpdateEvent[];
 }
 
+export interface DevPort {
+  port: number;
+  label?: string | null;
+}
+
+export interface AgentSummary {
+  agentId: string;
+  machineId: string;
+  machineName: string;
+  machineContext: string;
+  machineColor: string;
+  sessionName?: string | null;
+  cwd?: string | null;
+  gitBranch?: string | null;
+  model?: string | null;
+  status: AgentStatus;
+  online: boolean;
+  lastSeenAt: number;
+  openPromptCount: number;
+  lastMessagePreview?: string | null;
+  launcher?: string | null;
+  herdr?: unknown;
+  gentleMode?: string | null;
+  redacted: boolean;
+  spawnedByHost: boolean;
+  kind?: string;
+  activeTask?: string | null;
+  contextTokens?: number | null;
+  contextWindow?: number | null;
+  contextPercent?: number | null;
+  devPorts?: DevPort[];
+  progress?: number | null;
+  caps?: string[];
+}
+
 export interface WelcomeBody {
   serverTime?: number;
   lastSeq?: number | null;

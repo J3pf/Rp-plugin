@@ -7,8 +7,9 @@ import path from "node:path";
 import type { Readable } from "node:stream";
 import type { AgentStatus } from "../../shared/protocol.ts";
 import { SAFE_CONV_ID_RE } from "../../shared/util.ts";
+import { sanitizeRexServer } from "../config.ts";
 import type { Runner } from "../runner.ts";
-import type { DiscoveredDevPort, HerdrDiscoveredAgent } from "./herdr-discovery.ts";
+import { normalizeProgress, type DiscoveredDevPort, type HerdrDiscoveredAgent } from "./herdr-discovery.ts";
 import type { MultiplexerAdapter, MultiplexerListResult, MultiplexerPromptResult } from "./multiplexer.ts";
 
 const CAPTURE_TAIL_BYTES = 32_768;
@@ -171,6 +172,7 @@ export function detectRexAgentKind(
   }
 
   for (const rec of records) {
+    if (!rec || typeof rec !== "object") continue;
     const appTok = normalizeBinaryToken(rec.effective_app || rec.app);
     if (appTok === "pi" || appTok === "gentle-shell") return null;
     if (appTok && KNOWN_EXTERNAL_AGENTS[appTok]) return KNOWN_EXTERNAL_AGENTS[appTok]!;
@@ -322,26 +324,35 @@ export function mapRexProgramStatus(records: readonly RexProgramStatusRecord[]):
   status: AgentStatus;
   title: string | null;
   stateChangeSeq: number;
+  progress: number | null;
 } {
-  if (!records.length) return { status: "idle", title: null, stateChangeSeq: 0 };
+  const validRecords = Array.isArray(records)
+    ? records.filter((rec): rec is RexProgramStatusRecord => !!rec && typeof rec === "object" && typeof rec.state === "string")
+    : [];
+  if (!validRecords.length) return { status: "idle", title: null, stateChangeSeq: 0, progress: null };
 
-  let best = records[0]!;
+  let best = validRecords[0]!;
   let maxTs = 0;
-  for (const rec of records) {
-    const ts = rec.updated_at ? Date.parse(rec.updated_at) : 0;
+  for (const rec of validRecords) {
+    const ts = typeof rec.updated_at === "string" && rec.updated_at ? Date.parse(rec.updated_at) : 0;
     if (Number.isFinite(ts) && ts > maxTs) maxTs = ts;
     const pRec = statusPriority(rec.state);
     const pBest = statusPriority(best.state);
-    if (pRec > pBest || (pRec === pBest && ts >= (best.updated_at ? Date.parse(best.updated_at) || 0 : 0))) {
+    const bestTs = typeof best.updated_at === "string" && best.updated_at ? Date.parse(best.updated_at) || 0 : 0;
+    if (pRec > pBest || (pRec === pBest && ts >= bestTs)) {
       best = rec;
     }
   }
 
-  const title = (best.msg || best.title || "").trim() || null;
+  const status = mapOscState(best.state);
+  const rawTitle = typeof best.msg === "string" && best.msg.trim() ? best.msg : typeof best.title === "string" ? best.title : "";
+  const title = rawTitle.trim() || null;
+  const progress = status === "working" || status === "waiting_input" ? normalizeProgress(best.progress) : null;
   return {
-    status: mapOscState(best.state),
+    status,
     title,
-    stateChangeSeq: maxTs > 0 ? Math.floor(maxTs) : records.length,
+    stateChangeSeq: maxTs > 0 ? Math.floor(maxTs) : validRecords.length,
+    progress,
   };
 }
 
@@ -389,7 +400,7 @@ export class RexAdapter implements MultiplexerAdapter {
 
   constructor(opts: RexAdapterOptions) {
     this.runner = opts.runner;
-    this.session = opts.rexServer ?? null;
+    this.session = sanitizeRexServer(opts.rexServer);
     this.readCmdlineFn = opts.readCmdline ?? defaultReadLinuxCmdline;
     this.eventReconnectBaseMs = Math.max(10, opts.eventReconnectBaseMs ?? DEFAULT_EVENT_RECONNECT_BASE_MS);
     this.spawnEventsFn =
@@ -545,6 +556,7 @@ export class RexAdapter implements MultiplexerAdapter {
         title,
         stateChangeSeq: mapped.stateChangeSeq,
         ...(devPorts.length > 0 ? { devPorts } : {}),
+        ...(mapped.progress !== null ? { progress: mapped.progress } : {}),
       } satisfies HerdrDiscoveredAgent;
     });
 

@@ -1,4 +1,5 @@
 // Superlogical Rex backend (Linux/macOS/FreeBSD/Windows server with `rex` CLI).
+import { sanitizeRexServer } from "../config.ts";
 import { HostError, isExternalCliLauncher, splitCommand } from "../validate.ts";
 import type { Backend, BackendDeps, RexSpawnLocation, SpawnRecord, SpawnRequest } from "./types.ts";
 
@@ -40,7 +41,8 @@ export class RexBackend implements Backend {
   constructor(private d: BackendDeps) {}
 
   private serverArgs(): string[] {
-    return this.d.rexServer ? ["-S", this.d.rexServer] : [];
+    const server = sanitizeRexServer(this.d.rexServer);
+    return server ? ["-S", server] : [];
   }
 
   async detect(): Promise<string | null> {

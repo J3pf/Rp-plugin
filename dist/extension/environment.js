@@ -1,16 +1,37 @@
 import fs from "node:fs";
 import path from "node:path";
+/** Resolve host UI classification combining static environment hints with Pi's runtime mode (`rpc` vs `tui`). */
+export function detectHostUi(env, mode) {
+    if (env.launcher === "gentle-shell" && env.gentleDesktopHost && (mode === undefined || mode === "rpc")) {
+        return "gentle-desktop";
+    }
+    if (env.gentleServerHost) {
+        return "gentle-server";
+    }
+    if (env.launcher === "gentle-shell" && mode === "rpc" && !env.gentleDesktopHost) {
+        return "gentle-server";
+    }
+    return "terminal";
+}
 /** Everything detectable from the process environment alone (no Pi API needed). */
 export function detectStaticEnv(env = process.env, platform = process.platform) {
     const agentDir = env.PI_CODING_AGENT_DIR ?? "";
     const normalized = agentDir.replace(/\\/g, "/");
-    const viaGentleShell = !!env.GENTLE_SHELL_USER_PI_HOME || /(^|\/)\.gentle-shell\/agent\/?$/.test(normalized) || path.basename(path.dirname(normalized)) === ".gentle-shell";
+    const gentleDesktopHost = env.GENTLE_SHELL_INTERACTIVE_HOST === "1";
+    const gentleServerHost = !gentleDesktopHost && (env.GENTLE_SHELL_SERVER === "1" || env.GENTLE_SHELL_HEADLESS === "1");
+    const viaGentleShell = !!env.GENTLE_SHELL_USER_PI_HOME ||
+        gentleServerHost ||
+        /(^|\/)\.gentle-shell\/agent\/?$/.test(normalized) ||
+        path.basename(path.dirname(normalized)) === ".gentle-shell";
+    const launcher = viaGentleShell ? "gentle-shell" : "pi";
     const inHerdr = env.HERDR_ENV === "1" && !!env.HERDR_PANE_ID;
     const rexBlockId = env.REX_BLOCK || null;
     return {
         isGentleChild: env.GENTLE_PI_AGENTS_CHILD === "1",
-        launcher: viaGentleShell ? "gentle-shell" : "pi",
-        gentleDesktopHost: env.GENTLE_SHELL_INTERACTIVE_HOST === "1",
+        launcher,
+        gentleDesktopHost,
+        gentleServerHost,
+        hostUi: detectHostUi({ launcher, gentleDesktopHost, gentleServerHost }),
         herdr: inHerdr
             ? {
                 paneId: env.HERDR_PANE_ID,

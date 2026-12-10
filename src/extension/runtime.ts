@@ -8,7 +8,7 @@ import { AgentMediaUploader, MAX_RAW_IMAGE_BYTES, type ImageRef } from "../share
 import { readGitHeadAndDirty } from "../host/git.ts";
 import type { RpConfig } from "./config.ts";
 import { resolveInboxDir } from "./config.ts";
-import { GENTLE_ASK_TOOLS, type StaticEnv, type HerdrLocation } from "./environment.ts";
+import { detectHostUi, GENTLE_ASK_TOOLS, type GentleHostUi, type StaticEnv, type HerdrLocation } from "./environment.ts";
 import { detectPiVersion, detectGentleVersion, detectActiveTheme, gentleFreeTextByDefault, gentleRangeLabel, gentleVersionSupported, terminalStdin, toolNames, warnOnce } from "./compat.ts";
 import { Connection, type ConnState, type TransportName } from "./connection.ts";
 import { createSealer, type Sealer } from "./sealing.ts";
@@ -49,6 +49,7 @@ export interface RuntimeDescription {
   queued: number;
   openPrompts: number;
   launcher: string;
+  hostUi: GentleHostUi;
   herdr: HerdrLocation | null;
   gentle: { version: string | null; mode: GentleMode } | null;
   features: string[];
@@ -677,7 +678,15 @@ export class Runtime {
     if (!this.cfg.redactContent) return items;
     const out: Record<string, string> = {};
     for (const [k, v] of Object.entries(items)) {
-      if (/^(gentle:mode|gentle:vim|vim|pi:theme|rp|rp:context)$/i.test(k)) out[k] = v;
+      if (/^(gentle:mode|gentle:vim|vim|pi:theme|rp|rp:context)$/i.test(k)) {
+        out[k] = v;
+      } else if (/^rp:progress$/i.test(k)) {
+        const trimmed = typeof v === "string" ? v.trim() : "";
+        if (/^\d{1,3}$/.test(trimmed)) {
+          const n = Number.parseInt(trimmed, 10);
+          if (n >= 0 && n <= 100) out[k] = String(n);
+        }
+      }
     }
     return out;
   }
@@ -779,8 +788,22 @@ export class Runtime {
     return { version: this.cachedGentleVer(), mode: this.statuses.gentleMode ?? "unknown" };
   }
 
+  hostUi(): GentleHostUi {
+    return detectHostUi(this.env, this.info.mode);
+  }
+
   isGentleDesktop(): boolean {
-    return this.env.launcher === "gentle-shell" && this.env.gentleDesktopHost && this.info.mode === "rpc";
+    return this.hostUi() === "gentle-desktop";
+  }
+
+  isGentleServer(): boolean {
+    return this.hostUi() === "gentle-server";
+  }
+
+  private resolvedLauncher(): string {
+    if (this.isGentleDesktop()) return "gentle-shell-desktop";
+    if (this.isGentleServer()) return "gentle-shell-server";
+    return this.env.launcher;
   }
 
   features(): string[] {
@@ -792,6 +815,7 @@ export class Runtime {
     if (this.info.mode === "tui" && this.cfg.delivery.interactive) f.push("deliver_terminal");
     if (this.env.herdr) f.push("deliver_herdr");
     if (this.isGentleDesktop()) f.push("host:gentle-desktop");
+    if (this.isGentleServer()) f.push("host:gentle-server");
     if (this.gentleInfo()) f.push("gentle_control");
     return f;
   }
@@ -809,7 +833,7 @@ export class Runtime {
       plugin: { version: pluginVersion(), features: this.features() },
       session: { id: this.sessionId, file: sessionFile, name: this.cfg.redactContent ? null : sessionName },
       host: { hostname: os.hostname(), user: safeUser(), pid: process.pid, os: process.platform },
-      launcher: this.isGentleDesktop() ? "gentle-shell-desktop" : this.env.launcher,
+      launcher: this.resolvedLauncher(),
       herdr: herdrHello(this.env.herdr),
       gentle: gentle ? { version: gentle.version, mode: gentle.mode } : null,
       transport: this.conn?.transportName ?? "ws",
@@ -1022,7 +1046,8 @@ export class Runtime {
       transport: this.conn.transportName,
       queued: this.conn.queued,
       openPrompts: this.broker.openCount,
-      launcher: this.isGentleDesktop() ? "gentle-shell-desktop" : this.env.launcher,
+      launcher: this.resolvedLauncher(),
+      hostUi: this.hostUi(),
       herdr: this.env.herdr,
       gentle: this.gentleInfo(),
       features: this.features(),

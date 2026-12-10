@@ -25,6 +25,14 @@ export interface HerdrDiscoveredAgent {
   stateChangeSeq: number;
   orderIndex?: number;
   devPorts?: DiscoveredDevPort[];
+  progress?: number | null;
+}
+
+/** Validate and normalize OSC 7501 progress into an integer in 0..100, or null if invalid/absent. */
+export function normalizeProgress(raw: unknown): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+  if (raw < 0 || raw > 100) return null;
+  return Math.round(raw);
 }
 
 export function serializeDevPortsSpec(ports?: readonly DiscoveredDevPort[] | null): string | null {

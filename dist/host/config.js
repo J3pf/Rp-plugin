@@ -16,6 +16,19 @@ export const DEFAULT_HOST_CONFIG = {
     serve: { tunnel: "cloudflared", relayCommand: null, relayPath: null, dataDir: null },
 };
 const BACKENDS = ["auto", "herdr", "rex", "tmux", "wt", "console"];
+/** Validate optional `rex hosts` server name for safe `-S <server>` CLI forwarding (rejects flag injection and control/whitespace chars). */
+export function sanitizeRexServer(raw) {
+    if (typeof raw !== "string")
+        return null;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 128)
+        return null;
+    if (trimmed.startsWith("-"))
+        return null;
+    if (/[\s\u0000-\u001f\u007f]/.test(trimmed))
+        return null;
+    return trimmed;
+}
 export function normalizeHostConfig(raw, home) {
     const r = raw && typeof raw === "object" ? raw : {};
     const d = DEFAULT_HOST_CONFIG;
@@ -45,7 +58,7 @@ export function normalizeHostConfig(raw, home) {
         launchers,
         defaultLauncher,
         herdrSession: typeof r.herdrSession === "string" && r.herdrSession ? r.herdrSession : null,
-        rexServer: typeof r.rexServer === "string" && r.rexServer.trim() ? r.rexServer.trim() : null,
+        rexServer: sanitizeRexServer(r.rexServer),
         quotaEnabled,
         quotaCommand,
         quotaIntervalSec,

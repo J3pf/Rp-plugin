@@ -6,7 +6,7 @@ import { errMsg, preview, safeUser, sha256 } from "../shared/util.js";
 import { AgentMediaUploader, MAX_RAW_IMAGE_BYTES } from "../shared/media-upload.js";
 import { readGitHeadAndDirty } from "../host/git.js";
 import { resolveInboxDir } from "./config.js";
-import { GENTLE_ASK_TOOLS } from "./environment.js";
+import { detectHostUi, GENTLE_ASK_TOOLS } from "./environment.js";
 import { detectPiVersion, detectGentleVersion, detectActiveTheme, gentleFreeTextByDefault, gentleRangeLabel, gentleVersionSupported, terminalStdin, toolNames, warnOnce } from "./compat.js";
 import { Connection } from "./connection.js";
 import { createSealer } from "./sealing.js";
@@ -649,8 +649,17 @@ export class Runtime {
             return items;
         const out = {};
         for (const [k, v] of Object.entries(items)) {
-            if (/^(gentle:mode|gentle:vim|vim|pi:theme|rp|rp:context)$/i.test(k))
+            if (/^(gentle:mode|gentle:vim|vim|pi:theme|rp|rp:context)$/i.test(k)) {
                 out[k] = v;
+            }
+            else if (/^rp:progress$/i.test(k)) {
+                const trimmed = typeof v === "string" ? v.trim() : "";
+                if (/^\d{1,3}$/.test(trimmed)) {
+                    const n = Number.parseInt(trimmed, 10);
+                    if (n >= 0 && n <= 100)
+                        out[k] = String(n);
+                }
+            }
         }
         return out;
     }
@@ -746,8 +755,21 @@ export class Runtime {
             return null;
         return { version: this.cachedGentleVer(), mode: this.statuses.gentleMode ?? "unknown" };
     }
+    hostUi() {
+        return detectHostUi(this.env, this.info.mode);
+    }
     isGentleDesktop() {
-        return this.env.launcher === "gentle-shell" && this.env.gentleDesktopHost && this.info.mode === "rpc";
+        return this.hostUi() === "gentle-desktop";
+    }
+    isGentleServer() {
+        return this.hostUi() === "gentle-server";
+    }
+    resolvedLauncher() {
+        if (this.isGentleDesktop())
+            return "gentle-shell-desktop";
+        if (this.isGentleServer())
+            return "gentle-shell-server";
+        return this.env.launcher;
     }
     features() {
         const f = ["attachments", "statuses", "comm"];
@@ -765,6 +787,8 @@ export class Runtime {
             f.push("deliver_herdr");
         if (this.isGentleDesktop())
             f.push("host:gentle-desktop");
+        if (this.isGentleServer())
+            f.push("host:gentle-server");
         if (this.gentleInfo())
             f.push("gentle_control");
         return f;
@@ -782,7 +806,7 @@ export class Runtime {
             plugin: { version: pluginVersion(), features: this.features() },
             session: { id: this.sessionId, file: sessionFile, name: this.cfg.redactContent ? null : sessionName },
             host: { hostname: os.hostname(), user: safeUser(), pid: process.pid, os: process.platform },
-            launcher: this.isGentleDesktop() ? "gentle-shell-desktop" : this.env.launcher,
+            launcher: this.resolvedLauncher(),
             herdr: herdrHello(this.env.herdr),
             gentle: gentle ? { version: gentle.version, mode: gentle.mode } : null,
             transport: this.conn?.transportName ?? "ws",
@@ -995,7 +1019,8 @@ export class Runtime {
             transport: this.conn.transportName,
             queued: this.conn.queued,
             openPrompts: this.broker.openCount,
-            launcher: this.isGentleDesktop() ? "gentle-shell-desktop" : this.env.launcher,
+            launcher: this.resolvedLauncher(),
+            hostUi: this.hostUi(),
             herdr: this.env.herdr,
             gentle: this.gentleInfo(),
             features: this.features(),

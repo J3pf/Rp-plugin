@@ -1,4 +1,5 @@
 // Superlogical Rex backend (Linux/macOS/FreeBSD/Windows server with `rex` CLI).
+import { sanitizeRexServer } from "../config.js";
 import { HostError, isExternalCliLauncher, splitCommand } from "../validate.js";
 export function parseRexVersion(out) {
     const m = /^\s*rex\s+([^\s]+)/im.exec(out);
@@ -36,7 +37,8 @@ export class RexBackend {
         this.d = d;
     }
     serverArgs() {
-        return this.d.rexServer ? ["-S", this.d.rexServer] : [];
+        const server = sanitizeRexServer(this.d.rexServer);
+        return server ? ["-S", server] : [];
     }
     async detect() {
         const r = await this.d.run("rex", ["version"]);

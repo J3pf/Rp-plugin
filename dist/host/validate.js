@@ -93,7 +93,8 @@ export function isExternalCliLauncher(parts) {
 export function resolveLauncher(cfg, key) {
     let k = key ?? cfg.defaultLauncher;
     if (!Object.prototype.hasOwnProperty.call(cfg.launchers, k)) {
-        if (k === "gentle-shell-desktop" && Object.prototype.hasOwnProperty.call(cfg.launchers, "gentle-shell")) {
+        if ((k === "gentle-shell-desktop" || k === "gentle-shell-server") &&
+            Object.prototype.hasOwnProperty.call(cfg.launchers, "gentle-shell")) {
             k = "gentle-shell";
         }
         else {

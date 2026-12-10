@@ -4,6 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { LruMap, SAFE_CONV_ID_RE } from "../../shared/util.js";
 import { parseJson, pick } from "../backends/herdr.js";
+/** Validate and normalize OSC 7501 progress into an integer in 0..100, or null if invalid/absent. */
+export function normalizeProgress(raw) {
+    if (typeof raw !== "number" || !Number.isFinite(raw))
+        return null;
+    if (raw < 0 || raw > 100)
+        return null;
+    return Math.round(raw);
+}
 export function serializeDevPortsSpec(ports) {
     if (!Array.isArray(ports) || ports.length === 0)
         return null;

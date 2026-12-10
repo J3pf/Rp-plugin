@@ -22,7 +22,7 @@ import { AGY_GATE_PROMPT_TIMEOUT_MS, gateSocketPath, installAgyHooks, runAgyHook
 import { AgyGateServer } from "./bridge/gate-server.js";
 import { MAX_AGY_QUESTIONNAIRE_BATCH, buildAskQuestionKeystrokePlan, buildAskQuestionPromptSpec, deliverAskQuestionPlanWithAdapter, } from "./bridge/agy-ask-question.js";
 import { HerdrAdapter } from "./bridge/multiplexer.js";
-import { extractRecentCommandOutput, herdrPriorityStatusRank, mapHerdrAgentStatus, parseHerdrAgentList, readHerdrPanelSortMode, serializeDevPortsSpec, sortHerdrAgentsForDisplay, } from "./bridge/herdr-discovery.js";
+import { extractRecentCommandOutput, herdrPriorityStatusRank, mapHerdrAgentStatus, normalizeProgress, parseHerdrAgentList, readHerdrPanelSortMode, serializeDevPortsSpec, sortHerdrAgentsForDisplay, } from "./bridge/herdr-discovery.js";
 import { configDir } from "../shared/platform.js";
 import { AgentMediaUploader } from "../shared/media-upload.js";
 import { encodeHerdrTabId, newId, } from "../shared/protocol.js";
@@ -340,6 +340,13 @@ export class BridgedAgentSession {
                 items["rp:ports"] = portsSpec;
             }
         }
+        const status = this.effectiveStatus();
+        if (status === "working" || status === "waiting_input") {
+            const progress = normalizeProgress(this.info.progress);
+            if (progress !== null) {
+                items["rp:progress"] = String(progress);
+            }
+        }
         return items;
     }
     syncStatusesIfChanged(direct = false, force = false) {
@@ -463,6 +470,9 @@ export class BridgedAgentSession {
         if (next === prev && nextTask === this.lastActiveTask)
             return;
         this.syncStatus();
+        if (next !== prev && this.conn.connected && this.initialSnapshotSent) {
+            this.syncStatusesIfChanged(false);
+        }
         if (next === "working" && prev !== "working") {
             this.sendEvent({ type: "agent_start" });
         }
@@ -484,7 +494,13 @@ export class BridgedAgentSession {
         const seqChanged = next.stateChangeSeq !== this.lastStateSeq;
         this.lastStateSeq = next.stateChangeSeq;
         const effectiveSessionId = next.sessionId || prevSessionId;
-        this.info = { ...this.info, ...next, sessionId: effectiveSessionId, devPorts: next.devPorts ?? [] };
+        this.info = {
+            ...this.info,
+            ...next,
+            sessionId: effectiveSessionId,
+            devPorts: next.devPorts ?? [],
+            progress: next.progress ?? null,
+        };
         this.currentStatus = next.status;
         if (next.status !== "idle" && next.status !== "done") {
             this.clearOptimisticWorking();

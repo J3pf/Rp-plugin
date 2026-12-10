@@ -94,7 +94,10 @@ export function isExternalCliLauncher(parts: readonly string[]): boolean {
 export function resolveLauncher(cfg: HostConfig, key: string | undefined): { key: string; command: string } {
   let k = key ?? cfg.defaultLauncher;
   if (!Object.prototype.hasOwnProperty.call(cfg.launchers, k)) {
-    if (k === "gentle-shell-desktop" && Object.prototype.hasOwnProperty.call(cfg.launchers, "gentle-shell")) {
+    if (
+      (k === "gentle-shell-desktop" || k === "gentle-shell-server") &&
+      Object.prototype.hasOwnProperty.call(cfg.launchers, "gentle-shell")
+    ) {
       k = "gentle-shell";
     } else {
       throw new HostError("bad_request", `unknown launcher "${k}"`);

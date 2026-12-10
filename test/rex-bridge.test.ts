@@ -63,7 +63,7 @@ function fakeRun(handlers: Record<string, (args: string[]) => { code?: number; s
 
 describe("RexAdapter pure helpers", () => {
   it("maps OSC 7501 program_status records deterministically", () => {
-    expect(mapRexProgramStatus([])).toEqual({ status: "idle", title: null, stateChangeSeq: 0 });
+    expect(mapRexProgramStatus([])).toEqual({ status: "idle", title: null, stateChangeSeq: 0, progress: null });
     expect(
       mapRexProgramStatus([
         { state: "working", app: "claude", msg: "Editing files", updated_at: "2026-11-27T09:10:51Z" },

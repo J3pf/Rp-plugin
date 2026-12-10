@@ -51,6 +51,7 @@ import {
   extractRecentCommandOutput,
   herdrPriorityStatusRank,
   mapHerdrAgentStatus,
+  normalizeProgress,
   parseHerdrAgentList,
   readHerdrPanelSortMode,
   serializeDevPortsSpec,
@@ -445,6 +446,13 @@ export class BridgedAgentSession {
         items["rp:ports"] = portsSpec;
       }
     }
+    const status = this.effectiveStatus();
+    if (status === "working" || status === "waiting_input") {
+      const progress = normalizeProgress(this.info.progress);
+      if (progress !== null) {
+        items["rp:progress"] = String(progress);
+      }
+    }
     return items;
   }
 
@@ -575,6 +583,9 @@ export class BridgedAgentSession {
     const nextTask = next === "working" ? (this.transcriptReader?.getActiveTask() ?? null) : null;
     if (next === prev && nextTask === this.lastActiveTask) return;
     this.syncStatus();
+    if (next !== prev && this.conn.connected && this.initialSnapshotSent) {
+      this.syncStatusesIfChanged(false);
+    }
     if (next === "working" && prev !== "working") {
       this.sendEvent({ type: "agent_start" });
     } else if (prev === "working" && (next === "idle" || next === "done")) {
@@ -597,7 +608,13 @@ export class BridgedAgentSession {
     this.lastStateSeq = next.stateChangeSeq;
 
     const effectiveSessionId = next.sessionId || prevSessionId;
-    this.info = { ...this.info, ...next, sessionId: effectiveSessionId, devPorts: next.devPorts ?? [] };
+    this.info = {
+      ...this.info,
+      ...next,
+      sessionId: effectiveSessionId,
+      devPorts: next.devPorts ?? [],
+      progress: next.progress ?? null,
+    };
     this.currentStatus = next.status;
 
     if (next.status !== "idle" && next.status !== "done") {
