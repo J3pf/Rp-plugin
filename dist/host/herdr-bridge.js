@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { Connection } from "../extension/connection.js";
 import { resolveInboxDir } from "../extension/config.js";
+import { createSealer } from "../extension/sealing.js";
 import { relayBlobFetcher, resolveAttachments } from "../extension/attachments.js";
 import { routeInbound, pendingAnswers } from "../extension/inbound.js";
 import { Broker } from "../extension/prompts/broker.js";
@@ -23,7 +24,8 @@ import { AgyGateServer } from "./bridge/gate-server.js";
 import { MAX_AGY_QUESTIONNAIRE_BATCH, buildAskQuestionKeystrokePlan, buildAskQuestionPromptSpec, deliverAskQuestionPlanWithAdapter, } from "./bridge/agy-ask-question.js";
 import { HerdrAdapter } from "./bridge/multiplexer.js";
 import { extractRecentCommandOutput, herdrPriorityStatusRank, mapHerdrAgentStatus, normalizeProgress, parseHerdrAgentList, readHerdrPanelSortMode, serializeDevPortsSpec, sortHerdrAgentsForDisplay, } from "./bridge/herdr-discovery.js";
-import { configDir } from "../shared/platform.js";
+import { configDir, machineKeyPath } from "../shared/platform.js";
+import { loadOrCreateMachineIdentity } from "../shared/e2e/identity.js";
 import { AgentMediaUploader } from "../shared/media-upload.js";
 import { encodeHerdrTabId, newId, } from "../shared/protocol.js";
 import { LruSet, atomicWriteFileSync, errMsg, safeUser, stripAnsi, truncateBytes } from "../shared/util.js";
@@ -85,6 +87,7 @@ export class BridgedAgentSession {
     handledAskQuestionKeys = new LruSet(100);
     askQuestionPollTimer = null;
     mediaUploader;
+    sealer;
     mediaPendingQueue = [];
     mediaQueuedKeys = new Set();
     mediaActiveCount = 0;
@@ -130,16 +133,20 @@ export class BridgedAgentSession {
             herdr: null,
             onChange: () => this.reconcileStatus(),
         });
+        this.sealer = this.buildSealer();
         const makeConn = d.connectionFactory ?? ((o) => new Connection(o));
         this.conn = makeConn({
+            sealer: this.sealer ?? undefined,
             relayUrl: d.relayUrl,
             token: d.token,
             agentId: this.agentId,
             instance: this.instance,
             makeHello: () => this.makeHello(),
             onWelcome: (w) => this.onWelcome(w),
+            onDevicesUpdate: (u) => this.applyDeviceDirectory(u.devices),
             onMessage: (env) => this.onRelayMessage(env),
             onLog: (m) => d.onLog?.(`[${this.info.agent}:${this.info.paneId}] ${m}`),
+            onSealFailure: (m) => d.onLog?.(`[${this.info.agent}:${this.info.paneId}] ${m}`),
         });
         if (!d.retireOnly) {
             void this.refreshGit();
@@ -159,6 +166,73 @@ export class BridgedAgentSession {
     }
     get conversationId() {
         return this.info.sessionId;
+    }
+    buildSealer() {
+        if (this.d.sealer !== undefined)
+            return this.d.sealer;
+        if (this.d.retireOnly)
+            return null;
+        const keyPath = this.d.keyPath !== undefined
+            ? this.d.keyPath
+            : this.d.connectionFactory
+                ? null
+                : machineKeyPath();
+        if (!keyPath)
+            return null;
+        try {
+            const stored = loadOrCreateMachineIdentity(keyPath);
+            return createSealer({
+                identity: stored.identity,
+                pins: stored.devicePins,
+                savePins: stored.saveDevicePins,
+                ctx: () => ({
+                    agentId: this.agentId,
+                    agentLabel: this.sessionDisplayName(),
+                    machineId: this.d.machineId,
+                    machineName: this.d.cfg.machine.name ?? os.hostname(),
+                    machineContext: this.d.cfg.machine.context ?? "personal",
+                }),
+                onLog: (m) => this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] ${m}`),
+            });
+        }
+        catch (err) {
+            this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] e2e disabled: ${errMsg(err)}`);
+            return null;
+        }
+    }
+    applyDeviceDirectory(devices) {
+        if (!this.sealer)
+            return;
+        try {
+            this.sealer.updateDevices(devices, { trustFirstUse: true });
+            for (const issue of this.sealer.issues()) {
+                this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] e2e: ${issue}`);
+            }
+        }
+        catch (err) {
+            this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] e2e: failed to persist device pins; sealing refused (${errMsg(err)})`);
+        }
+    }
+    buildHelloOpenPrompts() {
+        const open = this.broker.openPrompts();
+        if (!this.sealer || open.length === 0)
+            return open;
+        if (this.sealer.issues().length > 0 || this.sealer.awaitDirectory()) {
+            this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] e2e: omitting ${open.length} openPrompt(s) from agent.hello until device directory is trusted`);
+            return [];
+        }
+        if (this.sealer.devices().length === 0)
+            return open;
+        const sealed = [];
+        for (const prompt of open) {
+            try {
+                sealed.push(this.sealer.sealPromptOpen(prompt));
+            }
+            catch (err) {
+                this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] e2e: refusing to emit unsealed openPrompt in agent.hello (${errMsg(err)})`);
+            }
+        }
+        return sealed;
     }
     buildTranscriptMediaOptions() {
         return {
@@ -587,12 +661,14 @@ export class BridgedAgentSession {
             model,
             thinking: null,
             status: this.effectiveStatus(),
-            openPrompts: this.broker.openPrompts(),
+            ...(this.sealer?.caps?.length ? { caps: this.sealer.caps } : {}),
+            openPrompts: this.buildHelloOpenPrompts(),
             todos: null,
             ...(subagents.length > 0 ? { subagents } : {}),
         };
     }
     onWelcome(w) {
+        this.applyDeviceDirectory(w.devices);
         const canSkipSnapshot = this.initialSnapshotSent &&
             !this.conn.needsSnapshot &&
             typeof w.lastSeq === "number" &&
@@ -1696,6 +1772,7 @@ export class HerdrAgentBridge {
             adapter,
             onLog: this.o.onLog,
             connectionFactory: this.o.connectionFactory,
+            sealer: null,
             retireOnly: true,
         });
         this.retiringOrphans.add(orphan);
@@ -1816,6 +1893,8 @@ export class HerdrAgentBridge {
                         adapter,
                         onLog: this.o.onLog,
                         connectionFactory: this.o.connectionFactory,
+                        sealer: this.o.sealer,
+                        keyPath: this.o.keyPath,
                         startDelayMs,
                         onSessionClosedByCommand: (_closedKey, closedPaneId) => {
                             this.notifyPaneClosed(closedPaneId);
@@ -1915,6 +1994,8 @@ export class HerdrAgentBridge {
                 adapter,
                 onLog: this.o.onLog,
                 connectionFactory: this.o.connectionFactory,
+                sealer: this.o.sealer,
+                keyPath: this.o.keyPath,
                 onSessionClosedByCommand: (closedKey, closedPaneId) => {
                     if (closedPaneId) {
                         this.notifyPaneClosed(closedPaneId);

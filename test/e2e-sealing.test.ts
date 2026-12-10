@@ -195,32 +195,29 @@ describe("sealing outbound content", () => {
     expect(opener(phone, machine.pubkey, phone.keyId)(sealed.title, "prompt.open", "P1")).toBeNull();
   });
 
-  it("seals previews and streaming text, and never seals ids or types", async () => {
+  it("seals prompt.settled preview and leaves agent.event / agent.snapshot wire payloads untouched", async () => {
     const { sealer } = makeSealer({ devices: [device(phone, "dev-1")] });
     const open = opener(phone, machine.pubkey, phone.keyId);
-
-    const event = (await sealer.transform("agent.event", { seq: 3, kind: "text", text: "hola", preview: "hol", detail: "detalle" })) as Record<string, any>;
-    expect(event.seq).toBe(3);
-    expect(event.kind).toBe("text");
-    expect(open(event.text, "agent.event", undefined)).toBe("hola");
-    expect(open(event.preview, "agent.event", undefined)).toBe("hol");
-    expect(open(event.detail, "agent.event", undefined)).toBe("detalle");
 
     const settled = (await sealer.transform("prompt.settled", { promptId: "P1", preview: "Permitir" })) as Record<string, any>;
     expect(settled.promptId).toBe("P1");
     expect(open(settled.preview, "prompt.settled", "P1")).toBe("Permitir");
+
+    const eventBody = { epoch: "E1", seq: 3, e: { type: "message_update", delta: "hola" } };
+    expect(await sealer.transform("agent.event", eventBody)).toEqual(eventBody);
+
+    const snapshotBody = { epoch: "E1", seq: 3, entries: [{ eid: "e1", kind: "assistant", at: 1, msg: {} }], truncated: false };
+    expect(await sealer.transform("agent.snapshot", snapshotBody)).toEqual(snapshotBody);
   });
 
-  it("seals snapshot previews one item at a time", async () => {
+  it("exposes fail-closed synchronous sealPromptOpen matching transform('prompt.open')", () => {
     const { sealer } = makeSealer({ devices: [device(phone, "dev-1")] });
-    const snapshot = (await sealer.transform("agent.snapshot", {
-      messages: [{ seq: 1, lastPreview: "uno" }, { seq: 2, lastPreview: "dos" }],
-    })) as Record<string, any>;
-    const open = opener(phone, machine.pubkey, phone.keyId);
-    expect(snapshot.messages[0].seq).toBe(1);
-    // The preview is bound to the message seq, so a preview cannot be moved to another message.
-    expect(open(snapshot.messages[1].lastPreview, "agent.snapshot", "1")).toBeNull();
-    expect(open(snapshot.messages[1].lastPreview, "agent.snapshot", "2")).toBe("dos");
+    const sealed = sealer.sealPromptOpen(OPEN_PROMPT);
+    expect(sealed.sealedFor).toBe("dev-1");
+    expect(opener(phone, machine.pubkey, phone.keyId)(sealed.title, "prompt.open", "P1")).toBe(OPEN_PROMPT.title);
+
+    const { sealer: mismatched } = makeSealer({ devices: [device(tablet, "dev-1")] }, [{ deviceId: "dev-1", pubkey: phone.pubkey }], false);
+    expect(() => mismatched.sealPromptOpen(OPEN_PROMPT)).toThrow(/sealing refused/);
   });
 
   it("does not touch message types that carry no content", async () => {

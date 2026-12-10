@@ -111,6 +111,9 @@ export function createSealer(o) {
         }));
     };
     const sealPromptOpen = (d) => {
+        if (issues.length > 0) {
+            throw new Error(`sealing refused: ${issues.join("; ")}`);
+        }
         const promptId = String(d.promptId ?? "");
         const target = sealTarget(devices, announced);
         const out = { ...d };
@@ -177,6 +180,7 @@ export function createSealer(o) {
         // R1-003 and R1-001 together: seal only when the single enc1 candidate is the only announced peer,
         // counting peers dropped for an unknown or changed pin as still-present pairings.
         target: () => sealTarget(devices, announced),
+        sealPromptOpen,
         async transform(t, d, opts) {
             if (!d || typeof d !== "object")
                 return d;
@@ -197,27 +201,6 @@ export function createSealer(o) {
                         return d;
                     const promptId = String(body.promptId ?? opts?.id ?? "");
                     return { ...body, preview: sealString(body.preview, target, "prompt.settled", promptId) };
-                }
-                case "agent.event": {
-                    if (!target)
-                        return d;
-                    return {
-                        ...body,
-                        text: sealString(body.text, target, "agent.event"),
-                        preview: sealString(body.preview, target, "agent.event"),
-                        detail: sealString(body.detail, target, "agent.event"),
-                    };
-                }
-                case "agent.snapshot": {
-                    if (!target)
-                        return d;
-                    const items = Array.isArray(body.messages) ? body.messages : null;
-                    if (!items)
-                        return d;
-                    return {
-                        ...body,
-                        messages: items.map((item) => ({ ...item, lastPreview: sealString(item.lastPreview, target, "agent.snapshot", String(item.seq ?? "")) })),
-                    };
                 }
                 default:
                     return d;

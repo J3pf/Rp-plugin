@@ -1,3 +1,4 @@
+import { createPrivateKey } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -36,6 +37,8 @@ import {
   readExternalAgentModelWithState,
 } from "../src/host/bridge/external-metadata.ts";
 import { Connection, type Transport, type TransportHandlers, type TransportName } from "../src/extension/connection.ts";
+import { generateMachineIdentity, loadOrCreateMachineIdentity } from "../src/shared/e2e/identity.ts";
+import { CAP_ENC, deriveContentKey, openJson, openText, sealedAad, type Sealed } from "../src/shared/e2e/seal.ts";
 import type { Envelope } from "../src/shared/protocol.ts";
 
 class FakeTransport implements Transport {
@@ -3758,6 +3761,333 @@ describe("agy background run_command tasks", () => {
       }
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("BridgedAgentSession E2E enc1 sealing", () => {
+  const waitForCondition = async (pred: () => boolean, timeoutMs = 2_000): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (!pred()) {
+      if (Date.now() > deadline) throw new Error("waitForCondition timed out");
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+
+  it("seals prompt.open (title, message, options, push[]) on agent.welcome.devices and advertises caps: ['enc1']", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rp-bridge-e2e-welcome-"));
+    const keyPath = path.join(dir, "machine.key");
+    const machine = loadOrCreateMachineIdentity(keyPath).identity;
+    const phone = generateMachineIdentity();
+    const tc: { instance: FakeTransport | null } = { instance: null };
+    const cfg: RpConfig = { ...DEFAULT_CONFIG, machine: { name: "DevPC", context: "work" } };
+
+    const session = new BridgedAgentSession(
+      {
+        agent: "agy",
+        sessionId: "conv-e2e-1",
+        status: "working",
+        cwd: dir,
+        paneId: "pane-e2e-1",
+        tabId: "tab-1",
+        workspaceId: "ws-1",
+        title: "agy",
+        stateChangeSeq: 1,
+      },
+      {
+        relayUrl: "ws://127.0.0.1:9999",
+        machineId: "m1",
+        token: "tok",
+        cfg,
+        herdrSession: "default",
+        runner: async () => ({ code: 0, stdout: "", stderr: "" }),
+        keyPath,
+        activePollIntervalMs: 60_000,
+        idlePollIntervalMs: 60_000,
+        connectionFactory: (opts) =>
+          new Connection({
+            ...opts,
+            transportFactory: (_name, handlers) => {
+              const ft = new FakeTransport("ws", handlers);
+              tc.instance = ft;
+              return ft;
+            },
+          }),
+      },
+    );
+
+    try {
+      tc.instance!.open();
+      const hello = tc.instance!.sent.find((e) => e.t === "agent.hello")!.d as any;
+      expect(hello.caps).toEqual([CAP_ENC]);
+
+      tc.instance!.receive({
+        v: 1,
+        id: "w-e2e-1",
+        t: "agent.welcome",
+        ts: Date.now(),
+        d: {
+          serverTime: Date.now(),
+          lastSeq: null,
+          pendingAnswers: [],
+          devices: [{ deviceId: "phone-1", pubkey: phone.pubkey, caps: [CAP_ENC] }],
+        },
+      });
+
+      const ac = new AbortController();
+      const gatePromise = session.requestGateApproval({
+        toolName: "bash",
+        command: "rm -rf ./secret-build",
+        danger: "high",
+        key: "bash:rm -rf ./secret-build",
+        signal: ac.signal,
+      });
+
+      await waitForCondition(() => tc.instance!.sent.some((e) => e.t === "prompt.open"));
+      const openBody = tc.instance!.sent.find((e) => e.t === "prompt.open")!.d as Record<string, any>;
+      expect(openBody.sealedFor).toBe("phone-1");
+      expect(
+        JSON.stringify({
+          title: openBody.title,
+          message: openBody.message,
+          options: openBody.options,
+          push: openBody.push,
+        }),
+      ).not.toContain("secret-build");
+
+      const phoneKey = deriveContentKey(createPrivateKey(phone.privateKeyPem), machine.pubkey, phone.keyId);
+      const aad = sealedAad(machine.keyId, "prompt.open", openBody.promptId);
+      expect(openText(phoneKey, openBody.title, aad)).toContain("rm -rf ./secret-build");
+      expect(openText(phoneKey, openBody.message, aad)).toBe("rm -rf ./secret-build");
+      expect(openText(phoneKey, openBody.options[0].label, aad)).toBe(ALLOW);
+
+      expect(openBody.push).toHaveLength(1);
+      expect(openBody.push[0].deviceId).toBe("phone-1");
+      const pushBody = openJson<Record<string, any>>(phoneKey, openBody.push[0].body as Sealed, sealedAad(machine.keyId, "push"));
+      expect(pushBody).toMatchObject({
+        promptId: openBody.promptId,
+        agentId: session.agentId,
+        machineId: "m1",
+        machineName: "DevPC",
+        machineContext: "work",
+        message: "rm -rf ./secret-build",
+      });
+
+      // makeHello().openPrompts also seals active prompts instead of leaking plaintext.
+      const helloWithPrompt = session.makeHello();
+      expect(helloWithPrompt.openPrompts).toHaveLength(1);
+      const hp = helloWithPrompt.openPrompts[0] as Record<string, any>;
+      expect(JSON.stringify({ title: hp.title, message: hp.message, options: hp.options, push: hp.push })).not.toContain(
+        "secret-build",
+      );
+      expect(openText(phoneKey, hp.message, aad)).toBe("rm -rf ./secret-build");
+
+      ac.abort();
+      await gatePromise;
+    } finally {
+      session.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("updates directory live via agent.devices.update and seals questionnaire prompt.open (questions[] + push[])", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rp-bridge-e2e-update-"));
+    const keyPath = path.join(dir, "machine.key");
+    const machine = loadOrCreateMachineIdentity(keyPath).identity;
+    const phone = generateMachineIdentity();
+    const tc: { instance: FakeTransport | null } = { instance: null };
+
+    const session = new BridgedAgentSession(
+      {
+        agent: "agy",
+        sessionId: "conv-e2e-2",
+        status: "working",
+        cwd: dir,
+        paneId: "pane-e2e-2",
+        tabId: "tab-2",
+        workspaceId: "ws-1",
+        title: "agy",
+        stateChangeSeq: 1,
+      },
+      {
+        relayUrl: "ws://127.0.0.1:9999",
+        machineId: "m1",
+        token: "tok",
+        cfg: DEFAULT_CONFIG,
+        herdrSession: "default",
+        runner: async () => ({ code: 0, stdout: "", stderr: "" }),
+        keyPath,
+        activePollIntervalMs: 60_000,
+        idlePollIntervalMs: 60_000,
+        connectionFactory: (opts) =>
+          new Connection({
+            ...opts,
+            transportFactory: (_name, handlers) => {
+              const ft = new FakeTransport("ws", handlers);
+              tc.instance = ft;
+              return ft;
+            },
+          }),
+      },
+    );
+
+    try {
+      tc.instance!.open();
+      // Start with empty devices (plaintext / no phone paired yet).
+      tc.instance!.receive({
+        v: 1,
+        id: "w-e2e-2",
+        t: "agent.welcome",
+        ts: Date.now(),
+        d: { serverTime: Date.now(), lastSeq: null, pendingAnswers: [], devices: [] },
+      });
+
+      // Without any paired device, prompt.open passes through clear (non-enc1 backwards compatibility).
+      const clearPrompt = session.broker.openSpec(
+        {
+          kind: "questionnaire",
+          title: "Clear questionnaire",
+          questions: [{ question: "Which env?", header: "Env", options: [{ id: "0", label: "Dev" }] }],
+        },
+        true,
+      );
+      await waitForCondition(() => tc.instance!.sent.filter((e) => e.t === "prompt.open").length === 1);
+      const clearBody = tc.instance!.sent.filter((e) => e.t === "prompt.open")[0]!.d as Record<string, any>;
+      expect(clearBody.sealedFor).toBeUndefined();
+      expect(clearBody.title).toBe("Clear questionnaire");
+      expect(clearBody.questions[0].question).toBe("Which env?");
+      session.broker.close(clearPrompt);
+
+      // Now a phone pairs live: relay broadcasts agent.devices.update without reconnecting.
+      tc.instance!.receive({
+        v: 1,
+        id: "du-1",
+        t: "agent.devices.update",
+        ts: Date.now(),
+        d: { devices: [{ deviceId: "phone-live", pubkey: phone.pubkey, caps: [CAP_ENC] }] },
+      });
+
+      const sealedPrompt = session.broker.openSpec(
+        {
+          kind: "questionnaire",
+          title: "Deploy target",
+          questions: [
+            {
+              question: "Deploy production database?",
+              header: "Database",
+              options: [
+                { id: "0", label: "Yes, migrate" },
+                { id: "1", label: "Skip" },
+              ],
+            },
+          ],
+        },
+        true,
+      );
+      await waitForCondition(() => tc.instance!.sent.filter((e) => e.t === "prompt.open").length === 2);
+      const sealedBody = tc.instance!.sent.filter((e) => e.t === "prompt.open")[1]!.d as Record<string, any>;
+      expect(sealedBody.sealedFor).toBe("phone-live");
+      expect(JSON.stringify(sealedBody)).not.toContain("Deploy production database?");
+      expect(JSON.stringify(sealedBody)).not.toContain("Yes, migrate");
+
+      const phoneKey = deriveContentKey(createPrivateKey(phone.privateKeyPem), machine.pubkey, phone.keyId);
+      const aad = sealedAad(machine.keyId, "prompt.open", sealedBody.promptId);
+      expect(openText(phoneKey, sealedBody.title, aad)).toBe("Deploy target");
+      expect(openText(phoneKey, sealedBody.questions[0].question, aad)).toBe("Deploy production database?");
+      expect(openText(phoneKey, sealedBody.questions[0].header, aad)).toBe("Database");
+      expect(openText(phoneKey, sealedBody.questions[0].options[0].label, aad)).toBe("Yes, migrate");
+      expect(sealedBody.push).toHaveLength(1);
+      expect(sealedBody.push[0].deviceId).toBe("phone-live");
+      session.broker.close(sealedPrompt);
+    } finally {
+      session.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed on device key mismatch: logs error and never emits plaintext prompt.open or hello.openPrompts", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rp-bridge-e2e-mismatch-"));
+    const keyPath = path.join(dir, "machine.key");
+    const stored = loadOrCreateMachineIdentity(keyPath);
+    const trustedPhone = generateMachineIdentity();
+    const attackerPhone = generateMachineIdentity();
+    stored.saveDevicePins([{ deviceId: "phone-1", pubkey: trustedPhone.pubkey }]);
+
+    const tc: { instance: FakeTransport | null } = { instance: null };
+    const logs: string[] = [];
+
+    const session = new BridgedAgentSession(
+      {
+        agent: "claude",
+        sessionId: "conv-e2e-3",
+        status: "working",
+        cwd: dir,
+        paneId: "pane-e2e-3",
+        tabId: "tab-3",
+        workspaceId: "ws-1",
+        title: "claude",
+        stateChangeSeq: 1,
+      },
+      {
+        relayUrl: "ws://127.0.0.1:9999",
+        machineId: "m1",
+        token: "tok",
+        cfg: DEFAULT_CONFIG,
+        herdrSession: "default",
+        runner: async () => ({ code: 0, stdout: "", stderr: "" }),
+        keyPath,
+        onLog: (m) => logs.push(m),
+        activePollIntervalMs: 60_000,
+        idlePollIntervalMs: 60_000,
+        connectionFactory: (opts) =>
+          new Connection({
+            ...opts,
+            transportFactory: (_name, handlers) => {
+              const ft = new FakeTransport("ws", handlers);
+              tc.instance = ft;
+              return ft;
+            },
+          }),
+      },
+    );
+
+    try {
+      tc.instance!.open();
+      tc.instance!.receive({
+        v: 1,
+        id: "w-e2e-3",
+        t: "agent.welcome",
+        ts: Date.now(),
+        d: {
+          serverTime: Date.now(),
+          lastSeq: null,
+          pendingAnswers: [],
+          // Hostile relay substitutes attacker's pubkey for pinned phone-1.
+          devices: [{ deviceId: "phone-1", pubkey: attackerPhone.pubkey, caps: [CAP_ENC] }],
+        },
+      });
+
+      const prompt = session.broker.openSpec(
+        { kind: "confirm", title: "TOP_SECRET_CMD", message: "cat /etc/shadow" },
+        true,
+      );
+
+      await waitForCondition(() => logs.some((l) => l.includes("sealing refused") || l.includes("no se pudo cifrar")));
+      // Give the event loop a tick to be certain nothing leaked afterwards.
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(tc.instance!.sent.filter((e) => e.t === "prompt.open")).toHaveLength(0);
+      expect(JSON.stringify(tc.instance!.sent)).not.toContain("TOP_SECRET_CMD");
+      expect(JSON.stringify(tc.instance!.sent)).not.toContain("/etc/shadow");
+
+      // makeHello() must also omit openPrompts instead of leaking plaintext on mismatch.
+      expect(session.makeHello().openPrompts).toEqual([]);
+      expect(logs.some((l) => l.includes("device key changed"))).toBe(true);
+
+      session.broker.close(prompt);
+    } finally {
+      session.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

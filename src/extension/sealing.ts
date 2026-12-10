@@ -27,6 +27,8 @@ export interface Sealer {
   /** Replaces/adds one pin only if the currently advertised key still matches the confirmed key. */
   rePairDevice(deviceId: string, expectedPubkey: string): boolean;
   target(): DeviceKey | null;
+  /** Seals a single `prompt.open` body synchronously; throws when sealing is refused. */
+  sealPromptOpen(d: Record<string, unknown>): Record<string, unknown>;
   /** Seals the content fields of one outbound envelope body. Unknown types pass through untouched. */
   transform(t: string, d: unknown, opts?: { id?: string }): Promise<unknown>;
 }
@@ -166,6 +168,9 @@ export function createSealer(o: SealerOptions): Sealer {
   };
 
   const sealPromptOpen = (d: Record<string, unknown>): Record<string, unknown> => {
+    if (issues.length > 0) {
+      throw new Error(`sealing refused: ${issues.join("; ")}`);
+    }
     const promptId = String(d.promptId ?? "");
     const target = sealTarget(devices, announced);
     const out: Record<string, unknown> = { ...d };
@@ -228,6 +233,7 @@ export function createSealer(o: SealerOptions): Sealer {
     // R1-003 and R1-001 together: seal only when the single enc1 candidate is the only announced peer,
     // counting peers dropped for an unknown or changed pin as still-present pairings.
     target: () => sealTarget(devices, announced),
+    sealPromptOpen,
     async transform(t: string, d: unknown, opts?: { id?: string }) {
       if (!d || typeof d !== "object") return d;
       // Fail closed on a pin problem. Returning a null target would take the documented clear path,
@@ -247,24 +253,6 @@ export function createSealer(o: SealerOptions): Sealer {
           if (!target) return d;
           const promptId = String(body.promptId ?? opts?.id ?? "");
           return { ...body, preview: sealString(body.preview, target, "prompt.settled", promptId) };
-        }
-        case "agent.event": {
-          if (!target) return d;
-          return {
-            ...body,
-            text: sealString(body.text, target, "agent.event"),
-            preview: sealString(body.preview, target, "agent.event"),
-            detail: sealString(body.detail, target, "agent.event"),
-          };
-        }
-        case "agent.snapshot": {
-          if (!target) return d;
-          const items = Array.isArray(body.messages) ? (body.messages as Array<Record<string, unknown>>) : null;
-          if (!items) return d;
-          return {
-            ...body,
-            messages: items.map((item) => ({ ...item, lastPreview: sealString(item.lastPreview, target, "agent.snapshot", String(item.seq ?? "")) })),
-          };
         }
         default:
           return d;

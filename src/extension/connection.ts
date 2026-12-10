@@ -895,14 +895,17 @@ export class Connection {
    * the bound, because the connection it is waiting for may come minutes later.
    */
   private armDirectoryWait(): void {
-    if (this.directoryDeadline !== null || !this.awaitingDirectory()) return;
+    if (!this.awaitingDirectory()) return;
     const waitMs = this.o.directoryWaitMs ?? DEFAULT_DIRECTORY_WAIT_MS;
-    this.directoryDeadline = Date.now() + waitMs;
-    this.clearDirectoryTimer();
+    if (this.directoryDeadline === null) {
+      this.directoryDeadline = Date.now() + waitMs;
+    }
+    if (this.directoryTimer) return;
+    const delay = Math.max(1, this.directoryDeadline - Date.now());
     this.directoryTimer = setTimeout(() => {
       this.directoryTimer = null;
       this.flush();
-    }, waitMs);
+    }, delay);
     this.directoryTimer.unref?.();
   }
 
