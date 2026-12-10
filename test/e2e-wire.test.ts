@@ -514,5 +514,131 @@ describe("sealed content on the wire", () => {
     expect(JSON.stringify(relay.all)).not.toContain("detalle");
     conn.stop();
   });
+
+  it("enables sealing live when agent.devices.update announces a newly paired phone and drops revoked devices immediately", async () => {
+    relay = await new FakeRelay().start();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpwirelive-"));
+    const machine = loadOrCreateMachineIdentity(path.join(dir, "machine.key")).identity;
+    // Initial /rp serve session: welcome arrives with zero devices paired yet.
+    relay.welcomeBody = { serverTime: Date.now(), lastSeq: null, pendingAnswers: [], devices: [] };
+    let savedPins: Array<{ deviceId: string; pubkey: string }> = [];
+    const failures: string[] = [];
+    const sealer = createSealer({
+      identity: machine,
+      pins: [],
+      savePins: (next) => { savedPins = next.map((p) => ({ ...p })); },
+      ctx: () => ({ agentId: "a1", agentLabel: "pi@pc", machineId: "m1", machineName: "PC", machineContext: "personal" }),
+    });
+    const conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      directoryWaitMs: 60,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices, { trustFirstUse: true }),
+      onMessage: () => {},
+      onState: () => {},
+      onSealFailure: (m) => failures.push(m),
+    });
+    conn.start();
+    await waitFor(() => conn.connected);
+    expect(sealer.devices()).toEqual([]);
+    expect(sealer.target()).toBeNull();
+
+    // Phone scans QR and pairs -> relay broadcasts agent.devices.update without reconnecting.
+    relay.deliver(envelope("agent.devices.update", {
+      devices: [{ deviceId: "dev-live", pubkey: phone.pubkey, caps: [CAP_ENC] }],
+    }));
+    await waitFor(() => sealer.target()?.deviceId === "dev-live");
+    expect(savedPins).toEqual([{ deviceId: "dev-live", pubkey: phone.pubkey }]);
+
+    conn.send("prompt.open", {
+      promptId: "LIVE1",
+      kind: "confirm",
+      category: "permission",
+      title: "¿Permitir live?",
+      message: "secreto-live",
+      options: [{ id: "yes", label: "Sí" }],
+    });
+    const opens = await received(relay, "prompt.open");
+    const openBody = opens[0]!.d as Record<string, unknown>;
+    expect(openBody.sealedFor).toBe("dev-live");
+    expect(openForPhone(machine.pubkey, machine.keyId)(openBody.title, "prompt.open", "LIVE1")).toBe("¿Permitir live?");
+    expect(JSON.stringify(openBody)).not.toContain("secreto-live");
+
+    // Phone is revoked -> relay broadcasts empty device list; sealer drops the device immediately.
+    relay.deliver(envelope("agent.devices.update", { devices: [] }));
+    await waitFor(() => sealer.devices().length === 0);
+    expect(sealer.target()).toBeNull();
+
+    // Subsequent prompt must not leak plaintext to the relay after revocation.
+    conn.send("prompt.open", {
+      promptId: "LIVE2",
+      kind: "confirm",
+      category: "permission",
+      title: "after-revoke",
+      message: "secreto-post-revoke",
+      options: [{ id: "yes", label: "Sí" }],
+    });
+    await waitFor(() => failures.length >= 1, 2_000);
+    expect(relay.all.filter((e) => e.t === "prompt.open")).toHaveLength(1);
+    expect(JSON.stringify(relay.all)).not.toContain("secreto-post-revoke");
+    conn.stop();
+  });
+
+  it("resolves a pending directory-wait latch when agent.devices.update delivers the pinned device", async () => {
+    relay = await new FakeRelay().start();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpwirelatch2-"));
+    const machine = loadOrCreateMachineIdentity(path.join(dir, "machine.key")).identity;
+    relay.welcomeBody = { serverTime: Date.now(), lastSeq: null, pendingAnswers: [], devices: [] };
+    const failures: string[] = [];
+    const sealer = createSealer({
+      identity: machine,
+      pins: [{ deviceId: "dev-wait", pubkey: phone.pubkey }],
+      savePins: () => {},
+      ctx: () => ({ agentId: "a1", agentLabel: "pi@pc", machineId: "m1", machineName: "PC", machineContext: "personal" }),
+    });
+    const conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      directoryWaitMs: 3_000,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices, { trustFirstUse: true }),
+      onMessage: () => {},
+      onState: () => {},
+      onSealFailure: (m) => failures.push(m),
+    });
+    conn.start();
+    await waitFor(() => conn.connected);
+    expect(sealer.awaitDirectory()).toBe(true);
+
+    // Queued while directory is unsettled (no pinned device announced yet).
+    conn.send("prompt.open", {
+      promptId: "WAIT1",
+      kind: "confirm",
+      category: "permission",
+      title: "¿Esperar?",
+      message: "secreto-wait",
+      options: [{ id: "yes", label: "Sí" }],
+    });
+    expect(relay.all.filter((e) => e.t === "prompt.open")).toHaveLength(0);
+
+    // Live agent.devices.update resolves the directory-wait latch and seals the queued send.
+    relay.deliver(envelope("agent.devices.update", {
+      devices: [{ deviceId: "dev-wait", pubkey: phone.pubkey, caps: [CAP_ENC] }],
+    }));
+
+    const opens = await received(relay, "prompt.open");
+    const openBody = opens[0]!.d as Record<string, unknown>;
+    expect(openBody.sealedFor).toBe("dev-wait");
+    expect(openForPhone(machine.pubkey, machine.keyId)(openBody.message, "prompt.open", "WAIT1")).toBe("secreto-wait");
+    expect(failures).toEqual([]);
+    conn.stop();
+  });
 }
 );

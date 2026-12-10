@@ -63,6 +63,63 @@ describe("sealing outbound content", () => {
     expect(sealed.options[0].id).toBe("yes");
   });
 
+  it("seals questionnaire questions[].question, questions[].header, and questions[].options[].label", async () => {
+    const { sealer } = makeSealer({ devices: [device(phone, "dev-1")] });
+    const questionnaire = {
+      promptId: "Q1",
+      agentId: "agent-1",
+      kind: "questionnaire",
+      category: "question",
+      title: "Configuración del deploy",
+      questions: [
+        {
+          question: "¿Qué entorno quieres desplegar?",
+          header: "Entorno",
+          multiSelect: false,
+          allowFreeText: true,
+          options: [
+            { id: "staging", label: "Staging", description: "Preproducción" },
+            { id: "prod", label: "Producción" },
+          ],
+        },
+        {
+          question: "¿Incluir migraciones?",
+          options: [{ id: "yes", label: "Sí" }],
+        },
+      ],
+      danger: "medium",
+      expiresAt: null,
+    };
+
+    const sealed = (await sealer.transform("prompt.open", questionnaire)) as Record<string, any>;
+    const open = opener(phone, machine.pubkey, phone.keyId);
+
+    expect(sealed.sealedFor).toBe("dev-1");
+    expect(open(sealed.title, "prompt.open", "Q1")).toBe("Configuración del deploy");
+
+    const q0 = sealed.questions[0];
+    expect(typeof q0.question).toBe("object");
+    expect(open(q0.question, "prompt.open", "Q1")).toBe("¿Qué entorno quieres desplegar?");
+    expect(typeof q0.header).toBe("object");
+    expect(open(q0.header, "prompt.open", "Q1")).toBe("Entorno");
+    expect(q0.multiSelect).toBe(false);
+    expect(q0.allowFreeText).toBe(true);
+    expect("label" in q0).toBe(false);
+    expect(q0.options[0].id).toBe("staging");
+    expect(open(q0.options[0].label, "prompt.open", "Q1")).toBe("Staging");
+    expect(q0.options[0].description).toBe("Preproducción");
+    expect(open(q0.options[1].label, "prompt.open", "Q1")).toBe("Producción");
+
+    const q1 = sealed.questions[1];
+    expect(open(q1.question, "prompt.open", "Q1")).toBe("¿Incluir migraciones?");
+    expect("header" in q1).toBe(false);
+    expect("label" in q1).toBe(false);
+    expect(open(q1.options[0].label, "prompt.open", "Q1")).toBe("Sí");
+    expect(JSON.stringify(sealed.questions)).not.toContain("¿Qué entorno");
+    expect(JSON.stringify(sealed.questions)).not.toContain("Entorno");
+    expect(JSON.stringify(sealed.questions)).not.toContain("Staging");
+  });
+
   it("adds one sealed push body per device, each readable only by its own device", async () => {
     const { sealer } = makeSealer({ devices: [device(phone, "dev-1"), device(tablet, "dev-2")] });
     const sealed = (await sealer.transform("prompt.open", OPEN_PROMPT)) as Record<string, any>;

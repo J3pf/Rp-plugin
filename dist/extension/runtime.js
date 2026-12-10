@@ -250,6 +250,7 @@ export class Runtime {
             instance: this.instance,
             makeHello: () => this.makeHello(),
             onWelcome: (w) => this.onWelcome(w),
+            onDevicesUpdate: (u) => this.applyDeviceDirectory(u.devices),
             onMessage: (env) => this.onRelayMessage(env),
             onState: (s, t, d) => this.onConnState(s, t, d),
             onFatal: (code, reason) => this.onFatal(code, reason),
@@ -561,15 +562,18 @@ export class Runtime {
             this.conn.sendDirect("agent.control.result", { ...res, agentId: this.agentId });
         }
     }
-    onWelcome(w) {
+    applyDeviceDirectory(devices) {
         try {
-            this.sealer?.updateDevices(w.devices, { trustFirstUse: true });
+            this.sealer?.updateDevices(devices, { trustFirstUse: true });
             for (const issue of this.sealer?.issues() ?? [])
                 this.notify(`RP: ${issue}`, "error");
         }
         catch (err) {
             this.notify(`RP: no se pudieron guardar las claves de dispositivos; el cifrado se rechaza y no se envía contenido en claro (${err.message})`, "error");
         }
+    }
+    onWelcome(w) {
+        this.applyDeviceDirectory(w.devices);
         this.sendSnapshot(true, w.lastSeq);
         this.conn.sendDirect("agent.status", { status: this.statuses.current });
         const items = this.filterStatuses(this.statuses.snapshot());

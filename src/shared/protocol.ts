@@ -435,10 +435,21 @@ export interface AgentSummary {
   caps?: string[];
 }
 
+export interface AgentDeviceEntry {
+  deviceId: string;
+  pubkey: string;
+  caps?: string[];
+}
+
 export interface WelcomeBody {
   serverTime?: number;
   lastSeq?: number | null;
   pendingAnswers?: Array<{ promptId: string; answer: Answer; deviceId?: string }>;
+  devices?: AgentDeviceEntry[];
+}
+
+export interface AgentDevicesUpdateBody {
+  devices: AgentDeviceEntry[];
 }
 
 export interface QuotaWindow {

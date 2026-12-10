@@ -1,6 +1,6 @@
 // Relay connection: WebSocket (through proxy) with automatic fallback to HTTP long-poll, reconnection and a bounded queue.
 import WebSocket from "ws";
-import { CLOSE, CRITICAL_TYPES, MAX_FRAME_BYTES, envelope, newId, parseEnvelope, type Envelope, type WelcomeBody } from "../shared/protocol.ts";
+import { CLOSE, CRITICAL_TYPES, MAX_FRAME_BYTES, envelope, newId, parseEnvelope, type AgentDevicesUpdateBody, type Envelope, type WelcomeBody } from "../shared/protocol.ts";
 import { backoffDelay, errMsg } from "../shared/util.ts";
 import { WsKeepalive, createRelayWebSocket, httpRequest, isFatalCloseCode, toHttpUrl, toWsUrl } from "../shared/http.ts";
 
@@ -31,6 +31,8 @@ export interface ConnectionOptions {
   makeHello: () => unknown;
   /** Called after agent.welcome; send the snapshot from here (before the queue is flushed). */
   onWelcome: (w: WelcomeBody) => void;
+  /** Called on live device-directory broadcasts (`agent.devices.update`). */
+  onDevicesUpdate?: (u: AgentDevicesUpdateBody) => void;
   onMessage: (env: Envelope) => void;
   onState?: (state: ConnState, transport: TransportName, detail?: string) => void;
   /** Called once when the connection gives up for good (4001/4002/4003). */
@@ -38,6 +40,8 @@ export interface ConnectionOptions {
   /** Seals the content fields of each outbound body before it becomes an envelope (protocol v2). */
   sealer?: {
     transform(t: string, d: unknown, opts?: { id?: string }): Promise<unknown>;
+    /** Updates the peer device directory from `agent.welcome` or `agent.devices.update`. */
+    updateDevices?: (raw: unknown, opts?: { trustFirstUse?: boolean }) => void;
     /** Non-null only when there is a pinned, single, enc1 peer to seal for: the condition for a safe retry. */
     target?: () => unknown;
     /**
@@ -623,6 +627,26 @@ export class Connection {
       for (const w of this.connectedWaiters.splice(0)) w(true);
       return;
     }
+    if (env.t === "agent.devices.update") {
+      const body = (env.d ?? {}) as AgentDevicesUpdateBody;
+      if (this.o.onDevicesUpdate) {
+        this.o.onDevicesUpdate(body);
+      } else {
+        this.o.sealer?.updateDevices?.(body.devices, { trustFirstUse: true });
+      }
+      if (this.sealFailure && this.o.sealer?.target?.()) {
+        this.sealFailure = null;
+        this.o.onLog?.("e2e: a pinned enc1 peer is available again, re-arming the sealing latch");
+      }
+      if (!this.o.sealer?.awaitDirectory?.()) {
+        this.clearDirectoryTimer();
+        this.directoryDeadline = null;
+      }
+      if (this.queue.some((item) => item.pending)) {
+        this.flush();
+      }
+      return;
+    }
     this.o.onMessage(env);
   }
 
@@ -853,9 +877,9 @@ export class Connection {
   private directoryDeadline: number | null = null;
   private directoryTimer: NodeJS.Timeout | null = null;
 
-  /** A transport exists but the welcome that settles the directory has not arrived: a wait can still pay off. */
-  private awaitingWelcome(): boolean {
-    return this.t !== null && !this.connected;
+  /** A transport exists, so a welcome or live `agent.devices.update` can still arrive to settle the directory. */
+  private awaitingDirectory(): boolean {
+    return this.t !== null;
   }
 
   private clearDirectoryTimer(): void {
@@ -867,11 +891,11 @@ export class Connection {
 
   /**
    * Starts the one bounded wait a queued send may spend on a directory that has announced nothing yet. It is
-   * anchored to "a welcome can still arrive", never to "a send was queued": an offline prompt must not burn
+   * anchored to "a directory update can still arrive", never to "a send was queued": an offline prompt must not burn
    * the bound, because the connection it is waiting for may come minutes later.
    */
   private armDirectoryWait(): void {
-    if (this.directoryDeadline !== null || !this.awaitingWelcome()) return;
+    if (this.directoryDeadline !== null || !this.awaitingDirectory()) return;
     const waitMs = this.o.directoryWaitMs ?? DEFAULT_DIRECTORY_WAIT_MS;
     this.directoryDeadline = Date.now() + waitMs;
     this.clearDirectoryTimer();

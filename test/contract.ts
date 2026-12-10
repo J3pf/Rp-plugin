@@ -95,17 +95,29 @@ export const isTodoUpdateEvent = (v: unknown) =>
   v.type === "todo_update" &&
   arrayOf((t) => isObj(t) && (isNum(t.id) || isStr(t.id)) && typeof t.title === "string" && isStr(t.status))(v.tasks);
 
+const isSealed = (v: unknown) => isObj(v) && v.s === 1 && isStr(v.k) && isStr(v.n) && isStr(v.c);
+const isSealedText = (v: unknown) => typeof v === "string" || isSealed(v);
+
 export const promptOpenShape: Shape = {
   promptId: isStr,
   agentId: (v) => isStr(v) && String(v).includes(":"),
   kind: promptKind,
   category,
-  title: isStr,
-  message: (v) => typeof v === "string",
-  options: arrayOf((o) => isObj(o) && isStr(o.id) && typeof o.label === "string"),
+  title: (v) => isStr(v) || isSealed(v),
+  message: isSealedText,
+  options: arrayOf((o) => isObj(o) && isStr(o.id) && isSealedText(o.label)),
   allowFreeText: isBool,
   placeholder: nullable((v) => typeof v === "string"),
-  questions: nullable(arrayOf((q) => isObj(q) && isStr(q.question) && Array.isArray(q.options) && q.options.every((o: any) => isStr(o.id) && isStr(o.label)))),
+  questions: nullable(
+    arrayOf(
+      (q) =>
+        isObj(q) &&
+        (isStr(q.question) || isSealed(q.question)) &&
+        (!("header" in q) || q.header === undefined || isSealedText(q.header)) &&
+        Array.isArray(q.options) &&
+        q.options.every((o: any) => isObj(o) && isStr(o.id) && (isStr(o.label) || isSealed(o.label))),
+    ),
+  ),
   source: (v) => isObj(v),
   tool: (v) => isObj(v) && isStr(v.name),
   danger,
@@ -174,6 +186,20 @@ export const validators: Record<string, (d: any) => string[]> = {
       "event",
     ),
   "agent.closed": (d) => check(d, { reason: oneOf("pane_closed") }, "agent.closed"),
+  "agent.devices.update": (d) =>
+    check(
+      d,
+      {
+        devices: arrayOf(
+          (dev) =>
+            isObj(dev) &&
+            isStr(dev.deviceId) &&
+            typeof dev.pubkey === "string" &&
+            (!("caps" in dev) || dev.caps === undefined || arrayOf(isStr)(dev.caps)),
+        ),
+      },
+      "agent.devices.update",
+    ),
   "agent.status": (d) => check(d, { status, detail: (v) => typeof v === "string" }, "status", ["detail"]),
   "agent.statuses": (d) => check(d, { items: (v) => isObj(v) && Object.values(v).every((x) => typeof x === "string") }, "statuses"),
   "prompt.open": (d) => check(d, promptOpenShape, "prompt.open", ["message", "tool", "source", "options", "placeholder", "questions"]),

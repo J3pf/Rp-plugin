@@ -62,6 +62,26 @@ export function createSealer(o) {
             return { ...option, label };
         });
     };
+    const sealQuestions = (questions, device, t, id) => {
+        if (!Array.isArray(questions))
+            return questions;
+        return questions.map((entry) => {
+            if (!entry || typeof entry !== "object")
+                return entry;
+            const q = entry;
+            const out = { ...q };
+            if (q.question !== undefined && q.question !== null) {
+                out.question = sealString(q.question, device, t, id);
+            }
+            if (q.header !== undefined && q.header !== null) {
+                out.header = sealString(q.header, device, t, id);
+            }
+            if (Array.isArray(q.options)) {
+                out.options = sealOptions(q.options, device, t, id);
+            }
+            return out;
+        });
+    };
     const pushBodies = (body, promptId) => {
         const ctx = o.ctx();
         const push = {
@@ -106,7 +126,7 @@ export function createSealer(o) {
             out.message = sealString(d.message, target, "prompt.open", promptId);
         out.options = sealOptions(d.options, target, "prompt.open", promptId);
         if (Array.isArray(d.questions))
-            out.questions = sealOptions(d.questions, target, "prompt.open", promptId);
+            out.questions = sealQuestions(d.questions, target, "prompt.open", promptId);
         return out;
     };
     return {

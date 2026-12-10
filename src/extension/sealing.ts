@@ -117,6 +117,25 @@ export function createSealer(o: SealerOptions): Sealer {
     });
   };
 
+  const sealQuestions = (questions: unknown, device: DeviceKey, t: string, id?: string): unknown => {
+    if (!Array.isArray(questions)) return questions;
+    return questions.map((entry) => {
+      if (!entry || typeof entry !== "object") return entry;
+      const q = entry as Record<string, unknown>;
+      const out: Record<string, unknown> = { ...q };
+      if (q.question !== undefined && q.question !== null) {
+        out.question = sealString(q.question, device, t, id);
+      }
+      if (q.header !== undefined && q.header !== null) {
+        out.header = sealString(q.header, device, t, id);
+      }
+      if (Array.isArray(q.options)) {
+        out.options = sealOptions(q.options, device, t, id);
+      }
+      return out;
+    });
+  };
+
   const pushBodies = (body: Record<string, unknown>, promptId: string): Array<{ deviceId: string; body: Sealed }> => {
     const ctx = o.ctx();
     const push: PushBody = {
@@ -159,7 +178,7 @@ export function createSealer(o: SealerOptions): Sealer {
     out.title = sealString(d.title, target, "prompt.open", promptId);
     if (d.message !== undefined && d.message !== null) out.message = sealString(d.message, target, "prompt.open", promptId);
     out.options = sealOptions(d.options, target, "prompt.open", promptId);
-    if (Array.isArray(d.questions)) out.questions = sealOptions(d.questions, target, "prompt.open", promptId);
+    if (Array.isArray(d.questions)) out.questions = sealQuestions(d.questions, target, "prompt.open", promptId);
     return out;
   };
 

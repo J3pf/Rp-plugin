@@ -158,6 +158,14 @@ describe("wire contract (PROTOCOLO v1)", () => {
         expect(local, `${file} must match the frozen relay fixture`).toEqual(canonical);
       }
     }
+
+    if (hasRelayFixtures) {
+      const devicesUpdateFixture = path.join(relayDir, "down__agent.devices.update__basic.valid.json");
+      if (fs.existsSync(devicesUpdateFixture)) {
+        const canonical = JSON.parse(fs.readFileSync(devicesUpdateFixture, "utf8"));
+        expect(validateEnvelope(canonical), "down__agent.devices.update__basic.valid.json").toEqual([]);
+      }
+    }
   });
 
   it("the committed fixtures validate (shared with rp-relay / rp-app contract tests)", () => {
@@ -197,6 +205,8 @@ describe("wire contract (PROTOCOLO v1)", () => {
     expect(
       validators["host.file_export.result"]!({ blobId: "", name: "", mime: "text/plain", size: -1, sha256: "bad" }),
     ).not.toEqual([]);
+    expect(validators["agent.devices.update"]!({ devices: [{ deviceId: "", pubkey: "abc" }] })).not.toEqual([]);
+    expect(validators["agent.devices.update"]!({ devices: [{ deviceId: "dev-1", pubkey: "abc", caps: ["enc1"] }] })).toEqual([]);
   });
 
   it("rp-host messages validate", async () => {

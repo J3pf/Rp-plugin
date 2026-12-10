@@ -561,6 +561,27 @@ export class Connection {
                 w(true);
             return;
         }
+        if (env.t === "agent.devices.update") {
+            const body = (env.d ?? {});
+            if (this.o.onDevicesUpdate) {
+                this.o.onDevicesUpdate(body);
+            }
+            else {
+                this.o.sealer?.updateDevices?.(body.devices, { trustFirstUse: true });
+            }
+            if (this.sealFailure && this.o.sealer?.target?.()) {
+                this.sealFailure = null;
+                this.o.onLog?.("e2e: a pinned enc1 peer is available again, re-arming the sealing latch");
+            }
+            if (!this.o.sealer?.awaitDirectory?.()) {
+                this.clearDirectoryTimer();
+                this.directoryDeadline = null;
+            }
+            if (this.queue.some((item) => item.pending)) {
+                this.flush();
+            }
+            return;
+        }
         this.o.onMessage(env);
     }
     rescueUnsent(unsent) {
@@ -805,9 +826,9 @@ export class Connection {
     drainRunning = false;
     directoryDeadline = null;
     directoryTimer = null;
-    /** A transport exists but the welcome that settles the directory has not arrived: a wait can still pay off. */
-    awaitingWelcome() {
-        return this.t !== null && !this.connected;
+    /** A transport exists, so a welcome or live `agent.devices.update` can still arrive to settle the directory. */
+    awaitingDirectory() {
+        return this.t !== null;
     }
     clearDirectoryTimer() {
         if (this.directoryTimer) {
@@ -817,11 +838,11 @@ export class Connection {
     }
     /**
      * Starts the one bounded wait a queued send may spend on a directory that has announced nothing yet. It is
-     * anchored to "a welcome can still arrive", never to "a send was queued": an offline prompt must not burn
+     * anchored to "a directory update can still arrive", never to "a send was queued": an offline prompt must not burn
      * the bound, because the connection it is waiting for may come minutes later.
      */
     armDirectoryWait() {
-        if (this.directoryDeadline !== null || !this.awaitingWelcome())
+        if (this.directoryDeadline !== null || !this.awaitingDirectory())
             return;
         const waitMs = this.o.directoryWaitMs ?? DEFAULT_DIRECTORY_WAIT_MS;
         this.directoryDeadline = Date.now() + waitMs;
