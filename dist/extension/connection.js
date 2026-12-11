@@ -603,7 +603,7 @@ export class Connection {
         if (!sealer?.reloadPins)
             return false;
         const hasIssues = (sealer.issues?.().length ?? 0) > 0;
-        if (this.sealFailure === null && !hasIssues)
+        if (!hasIssues)
             return false;
         try {
             sealer.reloadPins();

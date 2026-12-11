@@ -857,5 +857,62 @@ describe("sealed content on the wire", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("keeps non-pin sealFailure latched instead of clearing via reloadPins when issues() is empty (JD-R2-S1)", async () => {
+    relay = await new FakeRelay().start();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpwire-jdr2s1-"));
+    const machine = loadOrCreateMachineIdentity(path.join(dir, "machine.key")).identity;
+    const malformedPubkey = "A".repeat(80);
+    relay.welcomeBody = {
+      serverTime: Date.now(),
+      lastSeq: null,
+      pendingAnswers: [],
+      devices: [{ deviceId: "dev-badkey", pubkey: malformedPubkey, caps: [CAP_ENC] }],
+    };
+    const failures: string[] = [];
+    const sealer = createSealer({
+      identity: machine,
+      pins: [{ deviceId: "dev-badkey", pubkey: malformedPubkey }],
+      savePins: () => {},
+      ctx: () => ({ agentId: "a1", agentLabel: "pi@pc", machineId: "m1", machineName: "PC", machineContext: "personal" }),
+    });
+    const conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices, { trustFirstUse: true }),
+      onMessage: () => {},
+      onState: () => {},
+      onSealFailure: (m) => failures.push(m),
+    });
+    try {
+      conn.start();
+      await waitFor(() => conn.connected && sealer.target()?.deviceId === "dev-badkey");
+      expect(sealer.issues()).toEqual([]);
+
+      // First prompt fails crypto derivation on malformed pubkey -> latches sealFailure with issues() === [].
+      conn.send("prompt.open", {
+        promptId: "BAD1",
+        kind: "confirm",
+        category: "permission",
+        title: "Secret 1",
+        message: "Body 1",
+        options: [{ id: "yes", label: "Yes" }],
+      });
+      await waitFor(() => failures.length >= 1, 2_000);
+
+      // Subsequent pass-through event must stay blocked by the latch (never unlatched by no-op reloadPins).
+      conn.send("agent.event", { epoch: "e1", seq: 1, e: { type: "message_end", text: "should-stay-blocked" } });
+      await waitFor(() => failures.length >= 2, 2_000);
+      expect(relay.all.filter((e) => e.t === "agent.event")).toEqual([]);
+      expect(JSON.stringify(relay.all)).not.toContain("should-stay-blocked");
+    } finally {
+      conn.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 }
 );

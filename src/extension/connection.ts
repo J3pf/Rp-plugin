@@ -673,7 +673,7 @@ export class Connection {
     const sealer = this.o.sealer;
     if (!sealer?.reloadPins) return false;
     const hasIssues = (sealer.issues?.().length ?? 0) > 0;
-    if (this.sealFailure === null && !hasIssues) return false;
+    if (!hasIssues) return false;
     try {
       sealer.reloadPins();
     } catch (err) {
