@@ -49,6 +49,8 @@ export interface ConnectionOptions {
     reloadPins?: () => void;
     /** Current sealing/pinning issues refusing outbound/inbound sealing. */
     issues?: () => string[];
+    /** Currently trusted pinned enc1 devices in the directory. */
+    devices?: () => Array<{ deviceId?: unknown; pubkey?: unknown }>;
     /** Non-null only when there is a pinned, single, enc1 peer to seal for: the condition for a safe retry. */
     target?: () => unknown;
     /**
@@ -689,7 +691,22 @@ export class Connection {
   }
 
   private currentTargetSig(): string | null {
-    const t = this.o.sealer?.target?.() as { deviceId?: unknown; pubkey?: unknown } | null | undefined;
+    const sealer = this.o.sealer;
+    if (!sealer) return null;
+    if ((sealer.issues?.().length ?? 0) > 0) return null;
+    if (typeof sealer.devices === "function") {
+      const devices = sealer.devices();
+      if (!Array.isArray(devices) || devices.length === 0) return null;
+      const sigs = devices
+        .filter(
+          (d): d is { deviceId: string; pubkey: string } =>
+            Boolean(d) && typeof d.deviceId === "string" && typeof d.pubkey === "string",
+        )
+        .map((d) => `${d.deviceId}:${d.pubkey}`)
+        .sort();
+      return sigs.length > 0 ? sigs.join("|") : null;
+    }
+    const t = sealer.target?.() as { deviceId?: unknown; pubkey?: unknown } | null | undefined;
     if (!t || typeof t.deviceId !== "string" || typeof t.pubkey !== "string") return null;
     return `${t.deviceId}:${t.pubkey}`;
   }
@@ -782,6 +799,16 @@ export class Connection {
           clientMsgId,
           disposition: "rejected",
           error: null,
+        });
+      }
+    } else if (env.t === "prompt.answer") {
+      const rawPromptId = (env.d as { promptId?: unknown } | null)?.promptId;
+      const promptId = typeof rawPromptId === "string" && rawPromptId.trim().length > 0 ? rawPromptId : "";
+      if (promptId) {
+        // Send protocol-valid rejection ack directly so relay/mobile do not leave the prompt stranded.
+        this.sendEnvelope("prompt.ack", {
+          promptId,
+          accepted: false,
         });
       }
     }

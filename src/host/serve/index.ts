@@ -194,14 +194,18 @@ export async function startServe(o: ServeOptions): Promise<ServeHandle> {
 
   let currentRelay: RelayProcessHandle | null = null;
   let stopped = false;
+  let reloading = false;
+  let activeReloads = 0;
   let stopPromise: Promise<void> | null = null;
   let fatalReported = false;
   let reloadChain: Promise<void> = Promise.resolve();
   let tunnelRef: Awaited<ReturnType<typeof startTunnel>> | null = null;
+  const stopController = new AbortController();
 
   const stop = (): Promise<void> => {
     if (stopPromise) return stopPromise;
     stopped = true;
+    stopController.abort();
     stopPromise = (async () => {
       await reloadChain.catch(() => {});
       const r = currentRelay;
@@ -248,28 +252,40 @@ export async function startServe(o: ServeOptions): Promise<ServeHandle> {
         o.onLog(`serve: failed to update relay.json with new tunnel URL: ${errMsg(err)}`);
       }
       // Reload the live embedded relay serialized against stop() so it advertises the rotated URL.
-      if (currentRelay && !stopped) {
+      if (!stopped) {
+        activeReloads++;
+        reloading = true;
         reloadChain = reloadChain.then(async () => {
-          if (stopped) return;
           try {
+            if (stopped) return;
             const prev = currentRelay;
             currentRelay = null;
             await prev?.stop();
             if (stopped) return;
-            currentRelay = await startRelayProcess({
+            const next = await startRelayProcess({
               command: relayCommand,
               configPath: relayConfigPath,
               healthUrl,
               ...(lanTls ? { tlsCertPath: lanTls.cert } : {}),
               onLog: o.onLog,
               onFatal: handleFatal,
+              signal: stopController.signal,
               timeoutMs: o.healthTimeoutMs,
               env: { ...process.env, RP_SERVE_CHILD: "1" },
             });
+            if (stopped) {
+              await next.stop();
+              return;
+            }
+            currentRelay = next;
           } catch (err) {
+            if (stopped) return;
             const detail = errMsg(err);
             o.onLog(`serve: failed to reload embedded relay after URL change: ${detail}`);
             handleFatal(`relay reload failed after URL change: ${detail}`);
+          } finally {
+            activeReloads = Math.max(0, activeReloads - 1);
+            reloading = activeReloads > 0;
           }
         });
       }
@@ -287,32 +303,40 @@ export async function startServe(o: ServeOptions): Promise<ServeHandle> {
   tunnelRef = tunnel;
 
   try {
-    if (o.signal?.aborted) {
-      throw new Error("direct mode startup aborted");
-    }
-    writeRelayConfig(
-      relayConfigPath,
-      buildRelayConfig({
-        publicUrl: tunnel.publicUrl,
-        port,
-        dataDir: path.join(o.dataDir, "relay-data"),
-        host: listenHost,
-        tls: lanTls,
-        logLevel: o.logLevel,
-      }),
-    );
-    currentRelay = await startRelayProcess({
-      command: relayCommand,
-      configPath: relayConfigPath,
-      healthUrl,
-      ...(lanTls ? { tlsCertPath: lanTls.cert } : {}),
-      onLog: o.onLog,
-      onFatal: handleFatal,
-      signal: o.signal,
-      timeoutMs: o.healthTimeoutMs,
-      env: { ...process.env, RP_SERVE_CHILD: "1" },
-    });
+    const bootSignal = o.signal ? AbortSignal.any([o.signal, stopController.signal]) : stopController.signal;
+    const bootPromise = (async () => {
+      if (o.signal?.aborted || stopped) {
+        throw new Error("direct mode startup aborted");
+      }
+      writeRelayConfig(
+        relayConfigPath,
+        buildRelayConfig({
+          publicUrl: tunnel.publicUrl,
+          port,
+          dataDir: path.join(o.dataDir, "relay-data"),
+          host: listenHost,
+          tls: lanTls,
+          logLevel: o.logLevel,
+        }),
+      );
+      currentRelay = await startRelayProcess({
+        command: relayCommand,
+        configPath: relayConfigPath,
+        healthUrl,
+        ...(lanTls ? { tlsCertPath: lanTls.cert } : {}),
+        onLog: o.onLog,
+        onFatal: handleFatal,
+        signal: bootSignal,
+        timeoutMs: o.healthTimeoutMs,
+        env: { ...process.env, RP_SERVE_CHILD: "1" },
+      });
+    })();
+    reloadChain = bootPromise.catch(() => {});
+    await bootPromise;
   } catch (err) {
+    stopped = true;
+    stopController.abort();
+    await reloadChain.catch(() => {});
     await tunnel.stop();
     throw err;
   }
@@ -327,7 +351,7 @@ export async function startServe(o: ServeOptions): Promise<ServeHandle> {
     dataDir: o.dataDir,
     relayConfigPath,
     provider: o.tunnel,
-    stopped: () => stopped || (currentRelay?.stopped() ?? true) || tunnel.stopped(),
+    stopped: () => stopped || (!reloading && (currentRelay?.stopped() ?? true)) || tunnel.stopped(),
     stop,
   };
 }

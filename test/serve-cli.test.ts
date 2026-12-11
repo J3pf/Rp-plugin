@@ -305,6 +305,181 @@ describe("startServe", () => {
     ).rejects.toThrow(/boom: cannot open database/);
     expect(fs.readFileSync(marker, "utf8")).toBe("bye");
   });
+
+  it("JD-04: queues concurrent onUrlChange mid-reload and never transiently reports stopped() === true", async () => {
+    const dataDir = tmp();
+    const step1 = path.join(dataDir, "emit-url-2");
+    const step2 = path.join(dataDir, "emit-url-3");
+    const firstStopped = path.join(dataDir, "relay-1.stopped");
+    const tunnelStopped = path.join(dataDir, "tunnel.stopped");
+
+    const reloadRelay = `
+const fs = require("node:fs");
+const http = require("node:http");
+const i = process.argv.indexOf("--config");
+const cfg = JSON.parse(fs.readFileSync(process.argv[i + 1], "utf8"));
+const isFirst = cfg.publicUrl === "https://first-url.trycloudflare.com";
+const isSecond = cfg.publicUrl === "https://second-url.trycloudflare.com";
+process.on("SIGTERM", () => {
+  if (isFirst) fs.writeFileSync(${JSON.stringify(firstStopped)}, "stopped");
+  process.exit(0);
+});
+const boot = () => {
+  const server = http.createServer((req, res) => {
+    if (req.url === "/healthz") { res.writeHead(200); res.end("{}"); return; }
+    if (req.url === "/url") { res.writeHead(200); res.end(cfg.publicUrl); return; }
+    res.writeHead(404); res.end();
+  });
+  server.listen(cfg.listen.port, cfg.listen.host, () => console.log("ready:" + cfg.publicUrl));
+};
+if (isSecond) setTimeout(boot, 350);
+else boot();
+setInterval(() => {}, 1000);
+`;
+
+    const rotatingTunnel = [
+      process.execPath,
+      "-e",
+      `const fs = require("node:fs");
+       let emitted2 = false, emitted3 = false;
+       process.on("SIGTERM", () => { fs.writeFileSync(${JSON.stringify(tunnelStopped)}, "bye"); process.exit(0); });
+       console.error("|  https://first-url.trycloudflare.com  |");
+       setInterval(() => {
+         if (!emitted2 && fs.existsSync(${JSON.stringify(step1)})) {
+           emitted2 = true;
+           console.error("|  https://second-url.trycloudflare.com  |");
+         }
+         if (!emitted3 && fs.existsSync(${JSON.stringify(step2)})) {
+           emitted3 = true;
+           console.error("|  https://third-url.trycloudflare.com  |");
+         }
+       }, 20);`,
+    ];
+
+    const seenUrls: string[] = [];
+    const fatalSpy = vi.fn();
+    const serve = await startServe({
+      tunnel: "cloudflared",
+      relayPath: fakeRelay(dataDir, reloadRelay),
+      dataDir,
+      onLog: () => {},
+      onUrlChange: (u) => seenUrls.push(u),
+      onFatal: fatalSpy,
+      tunnelCommand: rotatingTunnel,
+      healthTimeoutMs: 10_000,
+    });
+
+    let sawStoppedTrue = false;
+    const poller = setInterval(() => {
+      if (serve.stopped()) sawStoppedTrue = true;
+    }, 10);
+
+    try {
+      expect(await (await fetch(`http://127.0.0.1:${serve.port}/url`)).text()).toBe("https://first-url.trycloudflare.com");
+
+      // Trigger first URL rotation -> stops relay #1, starts slow relay #2.
+      fs.writeFileSync(step1, "go");
+      await vi.waitFor(() => expect(fs.existsSync(firstStopped)).toBe(true), { timeout: 5_000 });
+
+      // Right now relay #1 is stopped and relay #2 is still starting (currentRelay === null).
+      // stopped() MUST remain false, and emitting a second URL change mid-reload MUST NOT be dropped.
+      expect(serve.stopped()).toBe(false);
+      fs.writeFileSync(step2, "go");
+
+      await vi.waitFor(
+        async () => {
+          const res = await fetch(`http://127.0.0.1:${serve.port}/url`);
+          expect(await res.text()).toBe("https://third-url.trycloudflare.com");
+        },
+        { timeout: 10_000, interval: 50 },
+      );
+
+      expect(sawStoppedTrue).toBe(false);
+      expect(seenUrls).toEqual([
+        "https://second-url.trycloudflare.com",
+        "https://third-url.trycloudflare.com",
+      ]);
+      expect(JSON.parse(fs.readFileSync(path.join(dataDir, "relay.json"), "utf8")).publicUrl).toBe(
+        "https://third-url.trycloudflare.com",
+      );
+      expect(fatalSpy).not.toHaveBeenCalled();
+    } finally {
+      clearInterval(poller);
+      await serve.stop();
+    }
+    expect(serve.stopped()).toBe(true);
+    expect(fs.readFileSync(tunnelStopped, "utf8")).toBe("bye");
+  });
+
+  it("JD-04: stop() aborts a stalled live relay reload immediately instead of waiting for healthTimeoutMs", async () => {
+    const dataDir = tmp();
+    const trigger = path.join(dataDir, "trigger-stall");
+    const reloadStarted = path.join(dataDir, "reload.started");
+    const reloadStopped = path.join(dataDir, "reload.stopped");
+    const tunnelStopped = path.join(dataDir, "tunnel.stopped");
+
+    const stallingRelay = `
+const fs = require("node:fs");
+const http = require("node:http");
+const i = process.argv.indexOf("--config");
+const cfg = JSON.parse(fs.readFileSync(process.argv[i + 1], "utf8"));
+const isFirst = cfg.publicUrl === "https://first-stall.trycloudflare.com";
+process.on("SIGTERM", () => {
+  if (!isFirst) fs.writeFileSync(${JSON.stringify(reloadStopped)}, "aborted");
+  process.exit(0);
+});
+if (isFirst) {
+  const server = http.createServer((req, res) => {
+    if (req.url === "/healthz") { res.writeHead(200); res.end("{}"); return; }
+    res.writeHead(404); res.end();
+  });
+  server.listen(cfg.listen.port, cfg.listen.host, () => console.log("ready"));
+} else {
+  fs.writeFileSync(${JSON.stringify(reloadStarted)}, "stalled");
+}
+setInterval(() => {}, 1000);
+`;
+
+    const stallingTunnel = [
+      process.execPath,
+      "-e",
+      `const fs = require("node:fs");
+       let emitted = false;
+       process.on("SIGTERM", () => { fs.writeFileSync(${JSON.stringify(tunnelStopped)}, "bye"); process.exit(0); });
+       console.error("|  https://first-stall.trycloudflare.com  |");
+       setInterval(() => {
+         if (!emitted && fs.existsSync(${JSON.stringify(trigger)})) {
+           emitted = true;
+           console.error("|  https://second-stall.trycloudflare.com  |");
+         }
+       }, 20);`,
+    ];
+
+    const fatalSpy = vi.fn();
+    const serve = await startServe({
+      tunnel: "cloudflared",
+      relayPath: fakeRelay(dataDir, stallingRelay),
+      dataDir,
+      onLog: () => {},
+      onFatal: fatalSpy,
+      tunnelCommand: stallingTunnel,
+      healthTimeoutMs: 20_000,
+    });
+
+    fs.writeFileSync(trigger, "go");
+    await vi.waitFor(() => expect(fs.existsSync(reloadStarted)).toBe(true), { timeout: 5_000 });
+    expect(serve.stopped()).toBe(false);
+
+    const t0 = Date.now();
+    await serve.stop();
+    const elapsedMs = Date.now() - t0;
+
+    expect(elapsedMs).toBeLessThan(5_000);
+    expect(serve.stopped()).toBe(true);
+    expect(fs.readFileSync(reloadStopped, "utf8")).toBe("aborted");
+    expect(fs.readFileSync(tunnelStopped, "utf8")).toBe("bye");
+    expect(fatalSpy).not.toHaveBeenCalled();
+  });
 });
 
 describe("rp-host serve CLI", () => {

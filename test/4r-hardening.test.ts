@@ -317,6 +317,206 @@ describe("4R hardening — E2E enc1 fail-closed & recovery", () => {
     expect(sentTypes).toEqual(["agent.event:first", "agent.event:second", "agent.event:third"]);
     conn.stop();
   });
+
+  it("JD-01: emits prompt.ack(accepted=false) when inbound prompt.answer fails unsealing instead of silently dropping", async () => {
+    relay = await new FakeRelay().start();
+    const sealer = createSealer({
+      identity: machine,
+      pins: [{ deviceId: "dev-1", pubkey: phone.pubkey }],
+      savePins: () => {},
+      ctx: () => ({ agentId: "a1", agentLabel: "pi", machineId: "m1", machineName: "pc", machineContext: "personal" }),
+    });
+    relay.welcomeBody = {
+      serverTime: Date.now(),
+      lastSeq: null,
+      pendingAnswers: [],
+      devices: [{ deviceId: "dev-1", pubkey: phone.pubkey, caps: [CAP_ENC] }],
+    };
+
+    const dispatched: Envelope[] = [];
+    const failures: string[] = [];
+    const conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices, { trustFirstUse: true }),
+      onMessage: (env) => dispatched.push(env),
+      onSealFailure: (m) => failures.push(m),
+    });
+
+    conn.start();
+    try {
+      await vi.waitFor(() => expect(conn.connected).toBe(true));
+
+      // 1. Plaintext free-text prompt.answer while E2E is pinned -> unseal fails -> must emit prompt.ack{accepted:false}.
+      relay.deliver(
+        envelope("prompt.answer", {
+          promptId: "P-PLAIN",
+          deviceId: "dev-1",
+          answer: { text: "unsealed free text" },
+        }),
+      );
+      await vi.waitFor(() => expect(relay!.all.some((e) => e.t === "prompt.ack")).toBe(true));
+      const ack1 = relay.all.find((e) => e.t === "prompt.ack")!.d as Record<string, unknown>;
+      expect(ack1).toEqual({ promptId: "P-PLAIN", accepted: false });
+      expect(validators["prompt.ack"]!(ack1)).toEqual([]);
+      expect(dispatched).toHaveLength(0);
+      expect(failures.length).toBeGreaterThanOrEqual(1);
+
+      // 2. Corrupted/tampered ciphertext -> also emits prompt.ack{accepted:false}.
+      const badBox = { ...sealAsPhone("hello", "prompt.answer", "P-BAD"), c: "AAAA" };
+      relay.deliver(
+        envelope("prompt.answer", {
+          promptId: "P-BAD",
+          deviceId: "dev-1",
+          answer: { text: badBox },
+        }),
+      );
+      await vi.waitFor(() => expect(relay!.all.filter((e) => e.t === "prompt.ack")).toHaveLength(2));
+      expect(relay.all.filter((e) => e.t === "prompt.ack")[1]!.d).toEqual({ promptId: "P-BAD", accepted: false });
+      expect(dispatched).toHaveLength(0);
+
+      // 3. Invalid/empty promptId -> must NOT emit malformed prompt.ack.
+      relay.deliver(
+        envelope("prompt.answer", {
+          promptId: "   ",
+          deviceId: "dev-1",
+          answer: { text: "unsealed" },
+        }),
+      );
+      await vi.waitFor(() => expect(failures.length).toBeGreaterThanOrEqual(3));
+      expect(relay.all.filter((e) => e.t === "prompt.ack")).toHaveLength(2);
+    } finally {
+      conn.stop();
+    }
+  });
+
+  it("JD-S4: clears latched sealFailure after re-pair in multi-device pinned enc1 sessions (where target() is null)", async () => {
+    relay = await new FakeRelay().start();
+    const dir = mkTmp("rp-jds4-");
+    const keyPath = path.join(dir, "machine.key");
+    const stored = loadOrCreateMachineIdentity(keyPath);
+    const tablet = generateMachineIdentity();
+    const tabletRotated = generateMachineIdentity();
+    const tabletRotated2 = generateMachineIdentity();
+
+    const initialPins = [
+      { deviceId: "dev-1", pubkey: phone.pubkey },
+      { deviceId: "dev-2", pubkey: tablet.pubkey },
+    ];
+    stored.saveDevicePins(initialPins);
+
+    // Relay advertises 2 devices: dev-1 matches pin, dev-2 rotated key -> pin mismatch.
+    relay.welcomeBody = {
+      serverTime: Date.now(),
+      lastSeq: null,
+      pendingAnswers: [],
+      devices: [
+        { deviceId: "dev-1", pubkey: phone.pubkey, caps: [CAP_ENC] },
+        { deviceId: "dev-2", pubkey: tabletRotated.pubkey, caps: [CAP_ENC] },
+      ],
+    };
+
+    const sealer = createSealer({
+      identity: stored.identity,
+      pins: initialPins,
+      savePins: stored.saveDevicePins,
+      loadPins: () => loadOrCreateMachineIdentity(keyPath).devicePins,
+      ctx: () => ({ agentId: "a1", agentLabel: "pi", machineId: "m1", machineName: "pc", machineContext: "personal" }),
+    });
+
+    const failures: string[] = [];
+    const conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices, { trustFirstUse: true }),
+      onMessage: () => {},
+      onSealFailure: (m) => failures.push(m),
+    });
+
+    conn.start();
+    try {
+      await vi.waitFor(() => expect(conn.connected).toBe(true));
+      expect(sealer.target()).toBeNull();
+      expect(sealer.issues().length).toBeGreaterThan(0);
+
+      // Latch outbound sealFailure.
+      conn.send("prompt.open", {
+        promptId: "P-MULTI-LATCH",
+        kind: "confirm",
+        category: "permission",
+        title: "Blocked",
+        options: [{ id: "yes", label: "Yes" }],
+      });
+      await vi.waitFor(() => expect(failures.length).toBeGreaterThanOrEqual(1));
+
+      // Path A: in-process rePairDevice clears issues while target() remains null (2 pinned enc1 devices).
+      expect(sealer.rePairDevice("dev-2", tabletRotated.pubkey)).toBe(true);
+      expect(sealer.issues()).toEqual([]);
+      expect(sealer.target()).toBeNull();
+      expect(sealer.devices()).toHaveLength(2);
+
+      conn.send("prompt.open", {
+        promptId: "P-MULTI-RECOVERED-A",
+        kind: "confirm",
+        category: "permission",
+        title: "Recovered A",
+        options: [{ id: "yes", label: "Yes" }],
+      });
+      await vi.waitFor(() => expect(relay!.all.some((e) => e.t === "prompt.open")).toBe(true));
+      const sentA = relay.all.find((e) => e.t === "prompt.open")!.d as Record<string, any>;
+      expect(sentA.promptId).toBe("P-MULTI-RECOVERED-A");
+      expect(sentA.push).toHaveLength(2);
+
+      // Path B: cross-process machine.key re-pair via reloadPins() in multi-device session.
+      relay.deliver(
+        envelope("agent.devices.update", {
+          devices: [
+            { deviceId: "dev-1", pubkey: phone.pubkey, caps: [CAP_ENC] },
+            { deviceId: "dev-2", pubkey: tabletRotated2.pubkey, caps: [CAP_ENC] },
+          ],
+        }),
+      );
+      await vi.waitFor(() => expect(sealer.issues().length).toBeGreaterThan(0));
+      const failCountBefore = failures.length;
+      conn.send("prompt.open", {
+        promptId: "P-MULTI-LATCH-B",
+        kind: "confirm",
+        category: "permission",
+        title: "Blocked B",
+        options: [{ id: "yes", label: "Yes" }],
+      });
+      await vi.waitFor(() => expect(failures.length).toBeGreaterThan(failCountBefore));
+
+      // Simulate another process updating machine.key pins on disk (like `/rp device re-pair dev-2`).
+      loadOrCreateMachineIdentity(keyPath).saveDevicePins([
+        { deviceId: "dev-1", pubkey: phone.pubkey },
+        { deviceId: "dev-2", pubkey: tabletRotated2.pubkey },
+      ]);
+
+      conn.send("prompt.open", {
+        promptId: "P-MULTI-RECOVERED-B",
+        kind: "confirm",
+        category: "permission",
+        title: "Recovered B",
+        options: [{ id: "yes", label: "Yes" }],
+      });
+      await vi.waitFor(() =>
+        expect(relay!.all.some((e) => e.t === "prompt.open" && (e.d as any).promptId === "P-MULTI-RECOVERED-B")).toBe(true),
+      );
+      const sentB = relay.all.find((e) => e.t === "prompt.open" && (e.d as any).promptId === "P-MULTI-RECOVERED-B")!.d as Record<string, any>;
+      expect(sentB.push).toHaveLength(2);
+    } finally {
+      conn.stop();
+    }
+  });
 });
 
 describe("4R hardening — Direct Mode, Config, Security & Host Resilience", () => {
