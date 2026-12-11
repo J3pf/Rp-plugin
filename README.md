@@ -1,6 +1,6 @@
 # rp-plugin
 
-Paquete de [Pi](https://github.com/earendil-works/pi) (`@j3pf/pi-rp`) y demonio de escritorio multiplataforma (`rp-host`) que conectan sesiones nativas de Pi y agentes externos (Antigravity/AGY, Claude Code, Codex y OpenCode) a la app móvil **RemotePi**, mediante un relay central o en **Modo directo** (`/rp serve`) con cifrado de extremo a extremo (`enc1`).
+Paquete de [Pi](https://github.com/earendil-works/pi) (`@j3pf/pi-rp`) y demonio de escritorio multiplataforma (`rp-host`) que conectan sesiones nativas de Pi y agentes externos (Antigravity/AGY, Claude Code, Codex y OpenCode) a la app móvil **RemotePi**, mediante un relay central o en **Modo directo** (`/rp serve`) con cifrado de extremo a extremo bidireccional (`enc1`, ECDH P-256 + HKDF-SHA256 + AES-256-GCM).
 
 > **Estado**: implementado (extensión + `rp-host`, **`v0.7.0`**). Requiere **Node.js ≥ 22.19**. Compatible con **Pi 1.5.x** y **gentle-pi `^5.0.0`** (rango probado `>=4.0.0 <6.0.0`).
 > **Repositorios hermanos**: [`Rp-relay`](https://github.com/J3pf/Rp-relay) (contratos [`docs/PROTOCOLO.md`](https://github.com/J3pf/Rp-relay/blob/main/docs/PROTOCOLO.md) y [`docs/PROTOCOLO-V2.md`](https://github.com/J3pf/Rp-relay/blob/main/docs/PROTOCOLO-V2.md)) · [`Rp-app`](https://github.com/J3pf/Rp-app) (app móvil Android e iOS).
@@ -81,24 +81,25 @@ systemctl --user enable --now engram-http.service
 
 | Capacidad | Módulos |
 |---|---|
-| Transporte WS (con proxy) + respaldo HTTP long-poll, reconexión y cola acotada | `src/extension/connection.ts`, `src/shared/http.ts` |
+| Transporte WS (con proxy) + respaldo HTTP long-poll, reconexión, cola acotada, `agent.devices.update` en vivo y espera fail-closed del directorio (`armDirectoryWait`) | `src/extension/connection.ts`, `src/shared/http.ts` |
 | Eventos de Pi → `agent.event` (coalescidos, truncados, `redactContent`), snapshots y estado | `forwarder.ts`, `snapshot.ts`, `status.ts` |
 | Espejo de diálogos (`select`/`confirm`/`input`/`editor`) y carrera terminal ⇄ móvil | `prompts/mirror.ts`, `prompts/broker.ts`, `prompts/classify.ts` |
 | Adaptadores de `ask_user`, `ask_user_choice` / `ask_user_question` (`gentle-pi ^5.0.0`) y consentimiento de review | `prompts/adapters/` (`review-consent.ts`, `gentle-ask-user-*.ts`, `pi-ask-user.ts`) |
-| Compatibilidad con Gentle Shell Desktop (`prewarm()` sin fantasmas, badge `desktop`, widget `gentle-agents` y `gentle_ui` hasta 64 KiB) | `environment.ts`, `index.ts`, `forwarder.ts`, `subagents.ts` |
+| Compatibilidad con **Gentle Shell Desktop y Server** (`gentle-desktop` / `gentle-server` / `terminal`, `prewarm()` sin fantasmas, widget `gentle-agents` y `gentle_ui` hasta 64 KiB) | `environment.ts`, `index.ts`, `forwarder.ts`, `subagents.ts` |
 | **Gentle Control Plane** (`agent.control`): permisos (`normal`/`auto`/`yolo`/`super-yolo`), modo revisión RDD, perfiles de modelos, sesiones recientes y cancelación de subagentes vía owner-services en proceso | `gentle-control.ts`, `runtime.ts`, `inbound.ts` |
 | Autorizaciones propias (sin `gentle-pi`) y herramienta `rp_ask_user` condicional | `prompts/gate.ts`, `prompts/askUser.ts` |
 | Entrega de mensajes del móvil (`api`, `interactive`, `herdr`) y comandos slash (`/model`, `/thinking`, `/term`) | `delivery/` |
 | Adjuntos entrantes (imágenes inline, resto en inbox) y subida inline de media del agente (`agent_media` → `/v1/blobs`) | `attachments.ts`, `src/shared/media-upload.ts` (`AgentMediaUploader`) |
 | Subagentes, tareas Todo de `gentle-pi`, Agent Mesh (`intercom` / `orchestrator_send_message`) y estado OSC 7501 (Rex/Ghostty) | `subagents.ts`, `todos.ts`, `comm.ts`, `osc7501.ts` |
-| Modo directo (`/rp serve`), cifrado E2E `enc1` (ECDH P-256 + HKDF-SHA256 + AES-256-GCM) y confianza de dispositivos | `direct.ts`, `sealing.ts`, `src/shared/e2e/{directory,identity,seal}.ts` |
+| Modo directo (`/rp serve`), cifrado E2E `enc1` bidireccional (ECDH P-256 + HKDF-SHA256 + AES-256-GCM) y confianza de dispositivos | `direct.ts`, `sealing.ts`, `src/shared/e2e/{directory,identity,seal}.ts` |
 
 ### Demonio `rp-host`, puentes y herramientas (`src/host/`)
 
 | Capacidad | Detalle y módulos |
 |---|---|
-| Backends de sesión | `herdr` (`backends/herdr.ts`), **Rex** (`backends/rex.ts`), `tmux` (`backends/tmux.ts`) y Windows Terminal/consola (`backends/windows.ts`). |
-| Puentes de multiplexores | `HerdrAdapter` (`bridge/multiplexer.ts`, `bridge/herdr-discovery.ts`) y **`RexAdapter`** (`bridge/rex-adapter.ts`, descubrimiento con `rex ls`/`block ls`/`process` + OSC 7501 y eventos live `rex events --all --json`). |
+| Backends de sesión | `herdr` (`backends/herdr.ts`), **Rex** (`backends/rex.ts`, con validación estricta `sanitizeRexServer`), `tmux` (`backends/tmux.ts`) y Windows Terminal/consola (`backends/windows.ts`). Aliases de launcher `gentle-shell-desktop` y `gentle-shell-server` (`validate.ts`). |
+| Puentes de multiplexores | `HerdrAdapter` (`bridge/multiplexer.ts`, `bridge/herdr-discovery.ts`) y **`RexAdapter`** (`bridge/rex-adapter.ts`, descubrimiento con `rex ls`/`block ls`/`process`, propagación de progreso OSC 7501 vía `rp:progress` y eventos live `rex events --all --json`). |
+| Cifrado E2E en agentes externos | `BridgedAgentSession` (`herdr-bridge.ts`) aplica el mismo cifrado `enc1` bidireccional (sellado de `prompt.open` y `agent.hello.openPrompts`, descifrado de respuestas/mensajes entrantes y recarga en caliente de `devicePins` desde `machine.key` tras `/rp device re-pair` sin reiniciar `rp-host`). |
 | Lectores estructurados de transcripts (`AgentTranscriptReader`) | **AGY** (`agy-transcript.ts`, `bridge/agy-normalize.ts`, `bridge/agy-paths.ts`: topic, subagentes async, logs en segundo plano y ventana por modelo); **Claude Code** (`claude-transcript.ts`: herramientas, subagentes, rotación de sesión y media inline); **Codex** (`codex-transcript.ts`: `rollout-*.jsonl`, herramientas, turnos, tokens, modelo, rotación y media inline). |
 | Respaldo terminal-only (**OpenCode** y otros agentes) | Cuando no existe transcript JSONL estructurado, el puente mantiene detección de estado, contexto de terminal, entrega de prompts y terminal live (`herdr-bridge.ts`, `bridge/external-metadata.ts`). |
 | Hooks `PreToolUse` (gate móvil) | **Claude Code** (`bridge/claude-hooks.ts`, instala en `~/.claude/settings.json` preservando ajustes y hooks ajenos a RP) y **AGY** (`bridge/agy-hooks.ts`), coordinados por `AgyGateServer` (`bridge/gate-server.ts`, socket Unix / named pipe autenticado). |
@@ -110,8 +111,8 @@ systemctl --user enable --now engram-http.service
 | Terminal interactiva en vivo | `host.term.snapshot` (tail de 32 KiB sin ANSI + ETag) y `host.term.input` con lista blanca de teclas (`terminal.ts`). |
 | Túnel HTTP para servidores dev locales | `host.tunnel.http.req` / `.res` / `.chunk`: proxy exclusivamente por loopback a puertos dev descubiertos, filtrando cabeceras sensibles (`tunnel.ts`). |
 | Git diff, discard y worktrees aislados | `host.git_diff`, `host.git_discard`, creación de worktree en `.rp-worktrees/` vía `host.spawn` (con `worktree`) y limpieza segura vía `host.worktree.remove` (`git.ts`). |
-| Telemetría, cuotas y ciclo de vida | `activeTask`, `gitDirty`, uso de contexto, cuotas de IA vía `piquota --json` (`quota.ts`) y sincronía bidireccional de cierre de paneles (`host.herdr_close`). |
-| Stack embebido de Modo directo | `serve/{index,relay,supervisor,tunnel}.ts`: relay `single-host` y túnel (`cloudflared`, `tailscale`, `none`) supervisados como procesos hijos. |
+| Telemetría, cuotas y ciclo de vida | `activeTask`, `gitDirty`, progreso OSC 7501 (`rp:progress`), uso de contexto, cuotas de IA vía `piquota --json` (`quota.ts`) y sincronía bidireccional de cierre de paneles (`host.herdr_close`). |
+| Stack embebido de Modo directo | `serve/{index,relay,supervisor,tunnel}.ts`: relay `single-host` y transportes supervisados (`cloudflared`, `cloudflare-named`, `tailscale`, `tailscale-serve`, `lan`, `none`) con reutilización/validación estricta de puerto y sonda `/healthz` HTTPS fijada por certificado. |
 
 ---
 
@@ -121,23 +122,23 @@ systemctl --user enable --now engram-http.service
 
 | Subcomando | Descripción |
 |---|---|
-| `/rp pair <url> <código> [--name N] [--context C]` | Empareja la PC contra un relay remoto y guarda las credenciales en `config.json`. |
-| `/rp serve [--tunnel cloudflared\|tailscale\|none] [--funnel] [--data-dir ruta] [--name N] [--context C] [--relay-path ruta] [--relay-command cmd]` | Arranca Modo directo (relay embebido + túnel + emparejamiento local) y dibuja el QR v2. Usa `/rp serve help` para ver opciones en terminal. |
+| `/rp pair <url> <código> [--name N] [--context C]` | Empareja la PC contra un relay remoto, sube la clave pública de máquina (`pubkey` de `machine.key`) para E2E `enc1`, detiene cualquier Modo directo activo y guarda las credenciales en `config.json`. |
+| `/rp serve [--tunnel <proveedor>] [--funnel] [--port P] [--host IP] [--tls-cert PEM --tls-key PEM] [--tunnel-token T --public-url URL] [--data-dir ruta] [--name N] [--context C] [--relay-path ruta] [--relay-command cmd]` | Arranca Modo directo (relay embebido + transporte + emparejamiento local) y dibuja el QR v2. Proveedores `--tunnel`: `cloudflared`, `cloudflare-named`, `tailscale`, `tailscale-serve`, `lan`, `none`. Usa `/rp serve help` para ver opciones en terminal. |
 | `/rp status` | Muestra estado de conexión, endpoint actual y huella de máquina. |
 | `/rp doctor` | Comprueba red, proxy, certificados CA, versión de `gentle-pi` y conectividad al relay. |
-| `/rp on` / `/rp off` | Activa o detiene la conexión RP (y el stack de Modo directo en `/rp off`). |
+| `/rp on` / `/rp off` | Activa o detiene la conexión RP (en `/rp off` detiene el stack de Modo directo y restaura `previousRelay` si aplica). |
 | `/rp gate [auto-detect\|off\|dangerous\|writes\|all]` | Consulta o cambia el modo de autorización móvil. |
 | `/rp test` | Envía una prueba de extremo a extremo hacia el relay/móvil. |
 | `/rp unpair` | Desempareja la máquina y apaga el stack directo si está activo. |
 | `/rp device trust` | Lista los dispositivos cifrados fijados con sus huellas SHA-256 completas. |
-| `/rp device re-pair <deviceId>` | Confirma interactivamente el reemplazo de la clave fijada de un dispositivo. |
+| `/rp device re-pair <deviceId>` | Confirma interactivamente el reemplazo de la clave fijada de un dispositivo (desbloquea también sesiones puenteadas sin reiniciar `rp-host`). |
 
 ### Comandos CLI de `rp-host` (`src/host/main.ts`)
 
 | Subcomando | Descripción |
 |---|---|
 | `rp-host run` *(por defecto)* | Conecta al relay por `/ws/host`, atiende RPCs `host.*`, ejecuta el puente de agentes externos y limpia el inbox expirado. |
-| `rp-host serve [opciones]` | Inicia el relay embebido y el túnel en primer plano e imprime una línea JSON con `publicUrl`, `port`, `dataDir` y `tunnel`. Opciones: `--tunnel <cloudflared\|tailscale\|none>`, `--no-tunnel`, `--data-dir <ruta>`, `--relay-command <cmd>`, `--relay-path <ruta>`. |
+| `rp-host serve [opciones]` | Inicia el relay embebido y el transporte en primer plano e imprime una línea JSON con `publicUrl`, `port`, `dataDir` y `tunnel`. Opciones: `--tunnel <cloudflared\|cloudflare-named\|tailscale\|tailscale-serve\|lan\|none>`, `--no-tunnel`, `--port <puerto>`, `--host <ip-lan>`, `--tls-cert <pem>`, `--tls-key <pem>`, `--tunnel-token <token>`, `--public-url <https://...>`, `--data-dir <ruta>`, `--relay-command <cmd>`, `--relay-path <ruta>`. |
 | `rp-host install` | Instala el servicio de usuario del SO (systemd `--user` / Task Scheduler / launchd) y configura (best-effort) los hooks `PreToolUse` de AGY y Claude Code. |
 | `rp-host uninstall` | Elimina el servicio de usuario instalado. |
 | `rp-host status` | Imprime en JSON la configuración de host, backends detectados, backend por defecto y agentes lanzados. |
@@ -153,36 +154,54 @@ systemctl --user enable --now engram-http.service
 
 ### Cómo funciona `/rp serve` y `rp-host serve`
 
-Si no dispones de un servidor VPS para el relay, `/rp serve` (desde Pi) o `rp-host serve` (desde CLI) levanta un relay embebido con perfil `single-host` en un puerto libre de loopback detrás de un túnel supervisado (`cloudflared` por defecto, `tailscale` Funnel con `--funnel`, o `none` para pruebas locales):
+Si no dispones de un servidor VPS para el relay, `/rp serve` (desde Pi) o `rp-host serve` (desde CLI) levanta un relay embebido con perfil `single-host` detrás de un transporte supervisado:
 
-1. Genera o reutiliza el par de claves P-256 de la máquina en `<data-dir>/machine.key` (permisos `600`).
-2. Arranca el túnel y escribe `<data-dir>/relay.json` con la `publicUrl` obtenida.
-3. Lanza el relay como proceso hijo supervisado hasta que responda `/healthz`.
+1. Genera o reutiliza el par de claves P-256 de la máquina en `machine.key` (permisos `600`).
+2. Asigna el puerto (reutiliza `preferredPort` / último puerto directo si está libre; exige puerto estricto con `--port` explícito o `cloudflare-named`), arranca el transporte y escribe `<data-dir>/relay.json` con la `publicUrl` obtenida.
+3. Lanza el relay como proceso hijo supervisado hasta que responda `/healthz` (con verificación de huella SHA-256 del certificado cuando se habilita TLS en `--tunnel lan`).
 4. Empareja esta PC contra su relay local (guardando `machineId`/`machineToken` en `<data-dir>/machine.json`) y pinta el QR v2:
 
 ```text
 rp://pair?u=<publicUrl>&c=<código>&k=direct&f=<huella>&n=<nombre>
 ```
 
-La app fija la identidad del endpoint mediante `k=direct` y la huella `f` antes de enviar credenciales. Si cambia la URL pública del túnel, basta con volver a escanear el QR sin re-emparejar la máquina.
+La app fija la identidad del endpoint mediante `k=direct` y la huella `f` antes de enviar credenciales. Si cambia la URL pública de un túnel efímero, basta con volver a escanear el QR sin re-emparejar la máquina.
+
+#### Proveedores de transporte (`--tunnel`)
+
+| Proveedor | Exposición | Requisitos y comportamiento clave |
+|---|---|---|
+| `cloudflared` *(por defecto)* | Internet pública (URL efímera `trycloudflare.com`) | Sin cuenta ni dominio de Cloudflare. Si `cloudflared` se reinicia con una nueva URL, `onUrlChange` actualiza `relay.json`, `config.json` y el estado en vivo. |
+| `cloudflare-named` | Internet pública (URL HTTPS permanente) | Requiere `--tunnel-token` (`RP_SERVE_TUNNEL_TOKEN` / `serve.tunnelToken`, enviado solo por entorno `TUNNEL_TOKEN`, nunca en `argv` ni logs) y `--public-url` (`RP_SERVE_PUBLIC_URL` / `serve.publicUrl`). Aplica `strictPort` cuando se configura puerto preferido. |
+| `tailscale` *(o `--funnel`)* | Internet pública (DNS del tailnet) | Usa Tailscale Funnel (`tailscale funnel --bg <puerto>`). Al detenerse cierra de forma acotada con `tailscale funnel --https=443 off` (con respaldo `reset`). |
+| `tailscale-serve` | Privada solo dentro del tailnet (HTTPS estable) | Usa `tailscale serve --bg <puerto>` sin exponer el puerto a internet pública; al detenerse ejecuta `tailscale serve --https=443 off`. |
+| `lan` | Red Wi-Fi / LAN local (`0.0.0.0`) | Autodetecta IPv4 RFC1918 no virtual (o usa `--host` / `RP_SERVE_LAN_HOST` / `serve.lanHost`). HTTP por defecto (requiere build debug/red local en la app); pasa `--tls-cert` y `--tls-key` (`RP_SERVE_TLS_CERT` / `RP_SERVE_TLS_KEY`) para HTTPS en builds release con sonda `/healthz` fijada al certificado. |
+| `none` *(o `--no-tunnel`)* | Solo loopback (`http://127.0.0.1:<puerto>`) | Pensado para pruebas locales en la misma máquina. |
+
+#### Ciclo de vida y restauración de configuración
+
+- El stack directo se detiene de forma limpia (`stopActiveDirect()`) al cerrar la sesión (`session_shutdown`), al volver a ejecutar `/rp serve`, al cambiar a un relay remoto con `/rp pair`, con `/rp off`, `/rp unpair` o ante cualquier error durante el arranque.
+- Al apagarse, `config.json` restaura automáticamente `previousRelay` (`relayUrl`, `machineId`, `machineToken`) si existía un relay configurado previamente.
+- El flag explícito `--tunnel` en CLI tiene prioridad incluso si `RP_SERVE_TUNNEL` contiene un valor inválido en el entorno.
 
 #### Requisito del binario de `rp-relay`
 
 `@j3pf/rp-relay` **no está publicado en npm**. Para usar Modo directo necesitas disponer de `rp-relay` en el `PATH` o apuntar a una instalación local compilada:
 
 - Descarga una release oficial de [`J3pf/Rp-relay`](https://github.com/J3pf/Rp-relay/releases) (o la imagen de GHCR para despliegue en contenedor), o clona y compila el repositorio localmente (`git clone https://github.com/J3pf/Rp-relay.git && cd Rp-relay && npm install && npm run build`).
-- Pasa `--relay-path /ruta/a/Rp-relay/dist/cli/index.js` o `--relay-command <cmd>`, o configúralo de forma persistente en `host.json` (`serve.relayPath` / `serve.relayCommand`) o mediante `RP_SERVE_RELAY_COMMAND`.
+- Pasa `--relay-path /ruta/a/Rp-relay/dist/cli/index.js` o `--relay-command <cmd>`, o configúralo de forma persistente en `host.json` (`serve.relayPath` / `serve.relayCommand`) o mediante `RP_RELAY_PATH` / `RP_SERVE_RELAY_PATH` / `RP_SERVE_RELAY_COMMAND`.
 
-Variables equivalentes para Modo directo: `RP_SERVE_TUNNEL`, `RP_SERVE_RELAY_COMMAND`, `RP_SERVE_DATA_DIR`.
+Variables de entorno para Modo directo: `RP_SERVE_TUNNEL`, `RP_SERVE_RELAY_COMMAND`, `RP_SERVE_RELAY_PATH` (o `RP_RELAY_PATH`), `RP_SERVE_DATA_DIR`, `RP_SERVE_LAN_HOST`, `RP_SERVE_TUNNEL_TOKEN`, `RP_SERVE_PUBLIC_URL`, `RP_SERVE_TLS_CERT`, `RP_SERVE_TLS_KEY`.
 
 ### Cifrado de extremo a extremo (`enc1`)
 
-Cuando el móvil anuncia la capacidad `enc1`, la máquina sella el contenido sensible antes de salir del proceso mediante `src/shared/e2e/` (sin depender de `@j3pf/rp-protocol` y validado contra los vectores compartidos con `Rp-app` y `Rp-relay`):
+Cuando el móvil anuncia la capacidad `enc1`, la máquina aplica cifrado bidireccional mediante `src/shared/e2e/` (sin depender de `@j3pf/rp-protocol` y validado contra los vectores compartidos con `Rp-app` y `Rp-relay`), tanto en sesiones nativas de Pi (`Runtime`) como en agentes externos puenteados (`HerdrAgentBridge` / `BridgedAgentSession`: AGY, Claude Code, Codex, OpenCode y Rex):
 
-- **Campos sellados**: título, mensaje y etiquetas de opciones de `prompt.open`; `preview` de `prompt.settled`; `text`/`preview`/`detail` de `agent.event`; `lastPreview` de `agent.snapshot`; y el cuerpo completo de cada notificación push (una copia sellada por dispositivo).
-- **Metadatos en claro**: identificadores, tipos, `kind`, `category`, `danger`, estados, marcas de tiempo y tamaños necesarios para enrutar y paginar en el relay.
-- **Criptografía**: `ECDH P-256` + `HKDF-SHA256` (`rp-e2e-v1`) + `AES-256-GCM` con AAD por emisor/tipo/id. La primera clave de cada dispositivo se confía al primer uso y puede auditarse o rotarse con `/rp device trust` y `/rp device re-pair <deviceId>`.
-- **Degradación**: sin claves de dispositivo (v1) o con múltiples dispositivos `enc1` simultáneos para contenido conversacional, el stream viaja en claro y la interfaz lo indica; los push por dispositivo siguen sellados siempre que existan claves fijadas.
+- **Criptografía e identidad**: `ECDH P-256` + `HKDF-SHA256` (`rp-e2e-v1`) + `AES-256-GCM` con AAD por emisor/tipo/id. Tanto `/rp serve` como `/rp pair` suben la clave pública de máquina (`pubkey` de `machine.key`).
+- **Sellado saliente**: `prompt.open` (`title`, `message`, `options[].label`, preguntas de cuestionario `questions[].question`, `questions[].header` y `questions[].options[].label`, más `sealedFor` y copias `push` cifradas por dispositivo), `prompt.settled` (`preview`) y `agent.hello.openPrompts`. Los metadatos de enrutamiento (`id`, `kind`, `category`, `danger`, estados y marcas de tiempo) permanecen en claro.
+- **Descifrado entrante**: `user.message.text` y `prompt.answer` (`answer.text`, `answer.answers[].text`, `text` y `pendingAnswers` entregadas en `agent.welcome`). Si falla el descifrado de un `user.message`, se responde de inmediato con `user.message.ack` (`disposition: "rejected"`) para que el cliente móvil falle rápido sin esperar timeout.
+- **Directorio en vivo, fail-closed y recarga de pines**: `Connection` procesa avisos `agent.devices.update` en vivo y aplica una espera acotada (`armDirectoryWait`, 3 s por defecto) cuando existen pines pero el directorio aún no ha asentado, abortando envíos en lugar de degradar a texto claro ante discrepancias de clave. La primera clave se confía al primer uso y puede auditarse o rotarse con `/rp device trust` y `/rp device re-pair <deviceId>`; si hay incidencias de pin, las sesiones puenteadas recargan `devicePins` desde `machine.key` automáticamente (`tryRecoverSealFailure`, sin E/S en ruta sana) sin reiniciar `rp-host`.
+- **Degradación controlada**: sin claves de dispositivo (v1) o con múltiples dispositivos `enc1` simultáneos para el canal interactivo, los prompts interactivos viajan sin sellado de canal único mientras los cuerpos `push` por dispositivo siguen cifrados individualmente siempre que existan pines válidos.
 
 ---
 
@@ -214,7 +233,7 @@ Variables de entorno: `RP_RELAY_URL`, `RP_DISABLED=1`, `RP_CONFIG`, `RP_DEBUG=1`
 
 ### Demonio de host (`host.json`)
 
-Ubicado en el mismo directorio que `config.json`. Campos soportados: `roots`, `backend` (`auto|herdr|rex|tmux|wt|console`), `launchers`, `defaultLauncher`, `herdrSession`, `rexServer`, `quotaEnabled`, `quotaCommand`, `quotaIntervalSec`, `serve` (`tunnel`, `relayCommand`, `relayPath`, `dataDir`).
+Ubicado en el mismo directorio que `config.json`. Campos soportados: `roots`, `backend` (`auto|herdr|rex|tmux|wt|console`), `launchers`, `defaultLauncher`, `herdrSession`, `rexServer` (validado sin inyección de flags ni espacios/caracteres de control), `quotaEnabled`, `quotaCommand`, `quotaIntervalSec`, `serve` (`tunnel`, `relayCommand`, `relayPath`, `dataDir`, `lanHost`, `tunnelToken`, `publicUrl`, `tlsCert`, `tlsKey`).
 
 Si no configuras `roots`, `rp-host` autodetecta carpetas habituales (`~/proyectos`, `~/Projects`, `~/dev`, `~/code`, etc.); si no encuentra ninguna, `rp-host doctor` solicita añadir una con `rp-host roots add <ruta>`.
 
