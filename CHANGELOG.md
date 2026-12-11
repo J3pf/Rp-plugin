@@ -5,6 +5,32 @@ All notable changes to `@j3pf/pi-rp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-10
+
+Modo directo estable con múltiples transportes, cifrado E2E (`enc1`) bidireccional en Pi nativo y agentes externos puenteados (`herdr-bridge.ts`), integración completa con Gentle Shell Desktop / Engram y progreso OSC 7501.
+
+### Added
+- **Cifrado E2E (`enc1`) bidireccional completo**:
+  - Consumo en vivo de `agent.devices.update` para activar sellado al instante tras escanear el QR de `/rp serve` y revocar dispositivos al vuelo.
+  - Descifrado entrante (`Sealer.unsealInbound`) de `user.message.text` y `prompt.answer` (`text`, `answers[].text` y `pendingAnswers`) en `Connection`, con `user.message.ack` (`disposition: "rejected"`) rápido ante fallo de autenticación en vez de colgar hasta `agent_timeout`.
+  - Sellado completo de cuestionarios (`questions[].question`, `questions[].header` y `questions[].options[].label`) y de `agent.hello.openPrompts` tanto en Pi nativo (`Runtime`) como en agentes externos puenteados (`HerdrAgentBridge`: AGY, Claude Code, Codex, OpenCode y Rex).
+  - `/rp pair` ahora envía la clave pública `pubkey` de la máquina para habilitar `enc1` también en relays VPS.
+  - Recarga automática de pines desde `machine.key` (`tryRecoverSealFailure`, estrictamente acotada a `hasIssues`, cero I/O en ruta sana) para que `/rp device re-pair` destrabe sesiones puenteadas sin reiniciar `rp-host`.
+- **Nuevos transportes estables para Modo Directo (`/rp serve` y `rp-host serve`)**:
+  - `--tunnel tailscale-serve`: HTTPS privado dentro del tailnet sin exposición pública y teardown acotado (`--https=443 off`).
+  - `--tunnel cloudflare-named`: túnel fijo con `--tunnel-token` (`RP_SERVE_TUNNEL_TOKEN`, pasado solo por variable de entorno `TUNNEL_TOKEN`, nunca en `argv` ni logs), `--public-url` y validación estricta de puerto (`strictPort`).
+  - `--tunnel lan`: enlace local en `0.0.0.0` (Wi-Fi LAN) con soporte opcional de `--tls-cert`/`--tls-key` para HTTPS en release y sondeo `/healthz` fijado por huella de certificado.
+  - `cloudflared` quick tunnel propaga cambios de URL tras reinicio (`onUrlChange`) a `relay.json`, `config.json` y la barra de estado.
+- **Gentle Shell Desktop, Engram y Rex**:
+  - Control plane `agent.control` (permisos, revisión RDD, perfiles, sesiones y subagentes), memoria Engram (`host.memory.query`), workspaces `gsd` en `host.dirs`, detección de `gentle-shell-server`, `sanitizeRexServer` y propagación de progreso OSC 7501 (`rp:progress`).
+
+### Fixed
+- **Ciclo de vida y limpieza de Modo Directo**: `session_shutdown`, repetición de `/rp serve`, `/rp pair`, `/rp off`, `/rp unpair` y errores a mitad de arranque cierran `rp-relay` y el túnel limpiamente (con grupos de procesos en `ChildSupervisor`) y restauran `previousRelay` en `config.json`.
+- **Reúso de puerto y flags CLI**: `--port` / `preferredPort` (`strictPort` explícito), `--tunnel` por CLI ahora prevalece sobre `RP_SERVE_TUNNEL` inválido en `rp-host serve`, y `INSTALL_HINT` apunta a GitHub Releases / `--relay-path` en vez de npm.
+- **Timer de espera de directorio (`armDirectoryWait`)**: re-arma la espera restante si `setTimeout` despierta 1 ms antes del deadline, evitando bloqueos en cola.
+- **Limpieza de código muerto**: eliminadas las ramas inactivas de sellado sobre campos inexistentes de `agent.event` / `agent.snapshot` en `sealing.ts`.
+- **Media upload 429**: respeta ventanas `Retry-After` de hasta 65 s.
+
 ## [0.7.0] - 2026-12-03
 
 `rp-host serve`: modo directo, un relay embebido detrás de un túnel automático, sin servidor propio. Cifrado extremo a extremo en el cable y tres correcciones de robustez que la integración puso al descubierto.

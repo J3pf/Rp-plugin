@@ -2,7 +2,7 @@
 
 Paquete de [Pi](https://github.com/earendil-works/pi) (`@j3pf/pi-rp`) y demonio de escritorio multiplataforma (`rp-host`) que conectan sesiones nativas de Pi y agentes externos (Antigravity/AGY, Claude Code, Codex y OpenCode) a la app móvil **RemotePi**, mediante un relay central o en **Modo directo** (`/rp serve`) con cifrado de extremo a extremo bidireccional (`enc1`, ECDH P-256 + HKDF-SHA256 + AES-256-GCM).
 
-> **Estado**: implementado (extensión + `rp-host`, **`v0.7.0`**). Requiere **Node.js ≥ 22.19**. Compatible con **Pi 1.5.x** y **gentle-pi `^5.0.0`** (rango probado `>=4.0.0 <6.0.0`).
+> **Estado**: implementado (extensión + `rp-host`, **`v0.8.0`**). Requiere **Node.js ≥ 22.19**. Compatible con **Pi 1.5.x** y **gentle-pi `^5.0.0`** (rango probado `>=4.0.0 <6.0.0`).
 > **Repositorios hermanos**: [`Rp-relay`](https://github.com/J3pf/Rp-relay) (contratos [`docs/PROTOCOLO.md`](https://github.com/J3pf/Rp-relay/blob/main/docs/PROTOCOLO.md) y [`docs/PROTOCOLO-V2.md`](https://github.com/J3pf/Rp-relay/blob/main/docs/PROTOCOLO-V2.md)) · [`Rp-app`](https://github.com/J3pf/Rp-app) (app móvil Android e iOS).
 > **Distribución**: ni `@j3pf/pi-rp` ni `@j3pf/rp-relay` se publican en npm; las versiones oficiales se distribuyen por tags/GitHub Releases y GHCR.
 
@@ -14,21 +14,21 @@ Paquete de [Pi](https://github.com/earendil-works/pi) (`@j3pf/pi-rp`) y demonio 
 
 ```bash
 # Pi estándar (~/.pi/agent)
-pi install git:github.com/J3pf/Rp-plugin@v0.7.0
+pi install git:github.com/J3pf/Rp-plugin@v0.8.0
 
 # gentle-shell (~/.gentle-shell/agent)
-gentle-shell install git:github.com/J3pf/Rp-plugin@v0.7.0
+gentle-shell install git:github.com/J3pf/Rp-plugin@v0.8.0
 ```
 
 ### Alternativa offline (tarball de la release)
 
-Pi registra la ruta local donde se instala el paquete; descomprime el `.tgz` en una ubicación permanente (por ejemplo, `~/.pi/agent/packages/j3pf-pi-rp-0.7.0`):
+Pi registra la ruta local donde se instala el paquete; descomprime el `.tgz` en una ubicación permanente (por ejemplo, `~/.pi/agent/packages/j3pf-pi-rp-0.8.0`):
 
 ```bash
-mkdir -p ~/.pi/agent/packages/j3pf-pi-rp-0.7.0
-tar -xzf j3pf-pi-rp-0.7.0.tgz -C ~/.pi/agent/packages/j3pf-pi-rp-0.7.0 --strip-components=1
-cd ~/.pi/agent/packages/j3pf-pi-rp-0.7.0 && npm install --omit=dev
-cd ~/.pi/agent && pi install ./packages/j3pf-pi-rp-0.7.0
+mkdir -p ~/.pi/agent/packages/j3pf-pi-rp-0.8.0
+tar -xzf j3pf-pi-rp-0.8.0.tgz -C ~/.pi/agent/packages/j3pf-pi-rp-0.8.0 --strip-components=1
+cd ~/.pi/agent/packages/j3pf-pi-rp-0.8.0 && npm install --omit=dev
+cd ~/.pi/agent && pi install ./packages/j3pf-pi-rp-0.8.0
 ```
 
 ### Desde código fuente local
@@ -41,9 +41,9 @@ pi install .
 
 ### Actualización desde una versión anterior
 
-- **Instalación `git:` existente**: vuelve a ejecutar `pi install git:github.com/J3pf/Rp-plugin@v0.7.0` (o con `gentle-shell install`). Pi actualiza el clon y el registro automáticamente.
+- **Instalación `git:` existente**: vuelve a ejecutar `pi install git:github.com/J3pf/Rp-plugin@v0.8.0` (o con `gentle-shell install`). Pi actualiza el clon y el registro automáticamente.
   > **Advertencia**: no ejecutes `pi remove` con un ref anterior (`@vX.Y.Z`). Pi identifica el paquete por repositorio, no por tag; `pi remove` desinstala el plugin por completo.
-- **Migración desde una ruta local previa**: instala primero `git:github.com/J3pf/Rp-plugin@v0.7.0`, elimina la ruta antigua desde `~/.pi/agent` con `pi remove ./packages/j3pf-pi-rp-...` y reinicia tus sesiones de Pi. Actualiza el servicio de host con `rp-host install` (o permite que la auto-reparación lo migre al iniciar Pi).
+- **Migración desde una ruta local previa**: instala primero `git:github.com/J3pf/Rp-plugin@v0.8.0`, elimina la ruta antigua desde `~/.pi/agent` con `pi remove ./packages/j3pf-pi-rp-...` y reinicia tus sesiones de Pi. Actualiza el servicio de host con `rp-host install` (o permite que la auto-reparación lo migre al iniciar Pi).
 
 ### Inicio rápido (emparejamiento)
 
