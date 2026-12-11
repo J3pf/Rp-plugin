@@ -592,9 +592,40 @@ export class Connection {
         }
         this.o.onMessage(env);
     }
+    /**
+     * Attempts to recover from a latched sealing failure or pin mismatch by reloading device pins from disk
+     * (e.g. after `/rp device re-pair <deviceId>` updates `machine.key` without triggering a relay broadcast).
+     * Performs zero disk I/O on the healthy hot path and stays strictly fail-closed unless a pinned enc1
+     * target is available with zero remaining issues.
+     */
+    tryRecoverSealFailure() {
+        const sealer = this.o.sealer;
+        if (!sealer?.reloadPins)
+            return false;
+        const hasIssues = (sealer.issues?.().length ?? 0) > 0;
+        if (this.sealFailure === null && !hasIssues)
+            return false;
+        try {
+            sealer.reloadPins();
+        }
+        catch (err) {
+            this.log(`e2e: failed to reload device pins from disk (${errMsg(err)})`);
+            return false;
+        }
+        const remainingIssues = sealer.issues?.() ?? [];
+        if (remainingIssues.length === 0 && sealer.target?.()) {
+            if (this.sealFailure !== null) {
+                this.sealFailure = null;
+                this.log("e2e: reloaded device pins; a pinned enc1 peer is available again, re-arming the sealing latch");
+            }
+            return true;
+        }
+        return false;
+    }
     unsealInboundEnvelope(env) {
         const unseal = this.o.sealer?.unsealInbound;
         if (unseal) {
+            this.tryRecoverSealFailure();
             try {
                 const body = unseal(env.t, env.d, { id: env.id });
                 return body === env.d ? env : { ...env, d: body };
@@ -776,6 +807,7 @@ export class Connection {
             // overtaken by a later one (R4-002) and order stays call order.
             this.sealChain = this.sealChain.then(async () => {
                 await this.startDrain();
+                this.tryRecoverSealFailure();
                 if (this.sealFailure) {
                     // S31 / R3-002: every drop is surfaced, not just the first, and not only through onLog.
                     this.log(`e2e: not sending ${t}, an earlier sealing failure is latched`);
@@ -976,6 +1008,7 @@ export class Connection {
             item.pending = undefined;
             return "ready";
         }
+        this.tryRecoverSealFailure();
         if (this.sealFailure) {
             // R4-001: the latch must not keep a spent deadline alive. A send queued after the bound was reached
             // would otherwise never arm a fresh timer and could sit in the queue mute, which is the same defect

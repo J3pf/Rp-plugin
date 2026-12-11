@@ -4203,17 +4203,19 @@ describe("BridgedAgentSession E2E enc1 sealing", () => {
     }
   });
 
-  it("reloads updated device pins from disk on agent.devices.update after /rp device re-pair without restarting (JD-S5)", async () => {
+  it("recovers from latched sealFailure after /rp device re-pair without reconnect or duplicate agent.devices.update (JD-S5)", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rp-bridge-e2e-reload-"));
     const keyPath = path.join(dir, "machine.key");
     const stored = loadOrCreateMachineIdentity(keyPath);
     const machine = stored.identity;
     const oldPhone = generateMachineIdentity();
     const newPhone = generateMachineIdentity();
+    const thirdPhone = generateMachineIdentity();
     stored.saveDevicePins([{ deviceId: "phone-1", pubkey: oldPhone.pubkey }]);
 
     const tc: { instance: FakeTransport | null } = { instance: null };
     const logs: string[] = [];
+    const delivered: Array<{ paneId: string; text: string }> = [];
 
     const session = new BridgedAgentSession(
       {
@@ -4234,6 +4236,19 @@ describe("BridgedAgentSession E2E enc1 sealing", () => {
         cfg: DEFAULT_CONFIG,
         herdrSession: "default",
         runner: async () => ({ code: 0, stdout: "", stderr: "" }),
+        adapter: {
+          name: "herdr",
+          session: "default",
+          listAgents: async () => ({ ok: true, agents: [] }),
+          deliverPrompt: async (paneId, text) => {
+            delivered.push({ paneId, text });
+            return { ok: true };
+          },
+          sendText: async () => true,
+          sendKeys: async () => true,
+          capturePane: async () => "",
+          closePane: async () => true,
+        },
         keyPath,
         onLog: (m) => logs.push(m),
         activePollIntervalMs: 60_000,
@@ -4251,9 +4266,10 @@ describe("BridgedAgentSession E2E enc1 sealing", () => {
     );
 
     try {
-      tc.instance!.open();
-      // First welcome brings rotated phone key -> pin mismatch -> sealing refused.
-      tc.instance!.receive({
+      const initialTransport = tc.instance!;
+      initialTransport.open();
+      // First welcome brings rotated phone key -> pin mismatch -> sealing refused and sealFailure latched.
+      initialTransport.receive({
         v: 1,
         id: "w-reload-1",
         t: "agent.welcome",
@@ -4267,31 +4283,152 @@ describe("BridgedAgentSession E2E enc1 sealing", () => {
       });
       const refusedPrompt = session.broker.openSpec({ kind: "confirm", title: "BLOCKED_BEFORE_REPAIR" }, true);
       await waitForCondition(() => logs.some((l) => l.includes("sealing refused")));
-      expect(tc.instance!.sent.filter((e) => e.t === "prompt.open")).toHaveLength(0);
-      session.broker.close(refusedPrompt);
+      expect(initialTransport.sent.filter((e) => e.t === "prompt.open")).toHaveLength(0);
 
-      // Operator runs `/rp device re-pair phone-1` in Pi, updating machine.key on disk.
+      // Negative check: while machine.key is NOT updated, subsequent outbound sends stay strictly fail-closed
+      // (never downgraded to plaintext), inbound sealed messages are rejected, and hello omits openPrompts.
+      const stillBlockedPrompt = session.broker.openSpec({ kind: "confirm", title: "STILL_BLOCKED_NO_REPAIR" }, true);
+      await waitForCondition(() => logs.some((l) => l.includes("earlier sealing failure is latched")));
+      expect(initialTransport.sent.filter((e) => e.t === "prompt.open")).toHaveLength(0);
+      expect(JSON.stringify(initialTransport.sent)).not.toContain("BLOCKED_BEFORE_REPAIR");
+      expect(JSON.stringify(initialTransport.sent)).not.toContain("STILL_BLOCKED_NO_REPAIR");
+      expect(session.makeHello().openPrompts).toEqual([]);
+
+      const newPhoneKey = deriveContentKey(createPrivateKey(newPhone.privateKeyPem), machine.pubkey, newPhone.keyId);
+      const blockedInbound = sealText(
+        newPhoneKey,
+        newPhone.keyId,
+        "Inbound before re-pair",
+        sealedAad(newPhone.keyId, "user.message", "m-before-repair"),
+      );
+      initialTransport.receive({
+        v: 1,
+        id: "env-before-repair",
+        t: "user.message",
+        ts: Date.now(),
+        d: { clientMsgId: "m-before-repair", deviceId: "phone-1", text: blockedInbound, delivery: "auto" },
+      });
+      await waitForCondition(() =>
+        initialTransport.sent.some((e) => e.t === "user.message.ack" && (e.d as any).clientMsgId === "m-before-repair"),
+      );
+      expect(
+        initialTransport.sent.find((e) => e.t === "user.message.ack" && (e.d as any).clientMsgId === "m-before-repair")!.d,
+      ).toEqual({ clientMsgId: "m-before-repair", disposition: "rejected", error: null });
+      expect(delivered).toHaveLength(0);
+
+      session.broker.close(refusedPrompt);
+      session.broker.close(stillBlockedPrompt);
+
+      // Operator runs `/rp device re-pair phone-1` in Pi: updates machine.key on disk ONLY.
+      // No reconnect and NO duplicate agent.devices.update frame from the relay!
       loadOrCreateMachineIdentity(keyPath).saveDevicePins([{ deviceId: "phone-1", pubkey: newPhone.pubkey }]);
 
-      // Relay sends agent.devices.update -> running bridged session reloads pins from disk and re-arms sealing!
-      tc.instance!.receive({
-        v: 1,
-        id: "du-reload-2",
-        t: "agent.devices.update",
-        ts: Date.now(),
-        d: { devices: [{ deviceId: "phone-1", pubkey: newPhone.pubkey, caps: [CAP_ENC] }] },
-      });
-
+      // 1) Outbound prompt.open immediately recovers on the already-connected session and sends sealed.
       const okPrompt = session.broker.openSpec({ kind: "confirm", title: "ALLOWED_AFTER_REPAIR" }, true);
-      await waitForCondition(() => tc.instance!.sent.some((e) => e.t === "prompt.open"));
+      await waitForCondition(() => initialTransport.sent.some((e) => e.t === "prompt.open"));
+      expect(tc.instance).toBe(initialTransport);
 
-      const sentOpen = tc.instance!.sent.find((e) => e.t === "prompt.open")!.d as Record<string, any>;
+      const sentOpen = initialTransport.sent.find((e) => e.t === "prompt.open")!.d as Record<string, any>;
       expect(sentOpen.sealedFor).toBe("phone-1");
-      const newPhoneKey = deriveContentKey(createPrivateKey(newPhone.privateKeyPem), machine.pubkey, newPhone.keyId);
+      expect(JSON.stringify(sentOpen)).not.toContain("ALLOWED_AFTER_REPAIR");
       expect(openText(newPhoneKey, sentOpen.title, sealedAad(machine.keyId, "prompt.open", sentOpen.promptId))).toBe(
         "ALLOWED_AFTER_REPAIR",
       );
+
+      // 2) Inbound sealed user.message also decrypts and delivers immediately on the same connection.
+      const okInbound = sealText(
+        newPhoneKey,
+        newPhone.keyId,
+        "Run npm test after re-pair",
+        sealedAad(newPhone.keyId, "user.message", "m-after-repair"),
+      );
+      initialTransport.receive({
+        v: 1,
+        id: "env-after-repair",
+        t: "user.message",
+        ts: Date.now(),
+        d: { clientMsgId: "m-after-repair", deviceId: "phone-1", text: okInbound, delivery: "auto" },
+      });
+      await waitForCondition(() => delivered.length === 1);
+      expect(delivered[0]).toEqual({ paneId: "pane-reload", text: "Run npm test after re-pair" });
+      await waitForCondition(() =>
+        initialTransport.sent.some((e) => e.t === "user.message.ack" && (e.d as any).clientMsgId === "m-after-repair"),
+      );
+      expect(
+        (initialTransport.sent.find((e) => e.t === "user.message.ack" && (e.d as any).clientMsgId === "m-after-repair")!.d as any)
+          .disposition,
+      ).toBe("typed");
       session.broker.close(okPrompt);
+
+      // 3) Verify inbound-first recovery after another rotation + local re-pair
+      //    (latched sealFailure cleared directly by inbound unseal without any duplicate directory frame).
+      initialTransport.receive({
+        v: 1,
+        id: "du-rotate-3",
+        t: "agent.devices.update",
+        ts: Date.now(),
+        d: { devices: [{ deviceId: "phone-1", pubkey: thirdPhone.pubkey, caps: [CAP_ENC] }] },
+      });
+      const refusalsBeforeRot3 = logs.filter((l) => l.includes("sealing refused")).length;
+      const blockedPrompt3 = session.broker.openSpec({ kind: "confirm", title: "BLOCKED_ROTATION_3" }, true);
+      await waitForCondition(() => logs.filter((l) => l.includes("sealing refused")).length > refusalsBeforeRot3);
+      expect(initialTransport.sent.filter((e) => e.t === "prompt.open")).toHaveLength(1);
+      expect(session.makeHello().openPrompts).toEqual([]);
+
+      // Update machine.key locally for thirdPhone (NO duplicate agent.devices.update, NO reconnect).
+      loadOrCreateMachineIdentity(keyPath).saveDevicePins([{ deviceId: "phone-1", pubkey: thirdPhone.pubkey }]);
+
+      // Inbound sealed user.message arrives FIRST -> reloads pins, decrypts, and clears latched sealFailure.
+      const thirdPhoneKey = deriveContentKey(createPrivateKey(thirdPhone.privateKeyPem), machine.pubkey, thirdPhone.keyId);
+      const inbound3 = sealText(
+        thirdPhoneKey,
+        thirdPhone.keyId,
+        "Inbound first after rotation 3",
+        sealedAad(thirdPhone.keyId, "user.message", "m-rot-3"),
+      );
+      initialTransport.receive({
+        v: 1,
+        id: "env-rot-3",
+        t: "user.message",
+        ts: Date.now(),
+        d: { clientMsgId: "m-rot-3", deviceId: "phone-1", text: inbound3, delivery: "auto" },
+      });
+      await waitForCondition(() => delivered.length === 2);
+      expect(delivered[1]).toEqual({ paneId: "pane-reload", text: "Inbound first after rotation 3" });
+
+      // Subsequent outbound prompt.open succeeds sealed on the same transport.
+      const okPrompt3 = session.broker.openSpec({ kind: "confirm", title: "ALLOWED_ROTATION_3" }, true);
+      await waitForCondition(() => initialTransport.sent.filter((e) => e.t === "prompt.open").length === 2);
+      const sentOpen3 = initialTransport.sent.filter((e) => e.t === "prompt.open")[1]!.d as Record<string, any>;
+      expect(sentOpen3.sealedFor).toBe("phone-1");
+      expect(openText(thirdPhoneKey, sentOpen3.title, sealedAad(machine.keyId, "prompt.open", sentOpen3.promptId))).toBe(
+        "ALLOWED_ROTATION_3",
+      );
+      expect(tc.instance).toBe(initialTransport);
+      session.broker.close(blockedPrompt3);
+      session.broker.close(okPrompt3);
+
+      // 4) Verify buildHelloOpenPrompts() reloads pins directly when issues().length > 0 without any send/receive first.
+      initialTransport.receive({
+        v: 1,
+        id: "du-rotate-4",
+        t: "agent.devices.update",
+        ts: Date.now(),
+        d: { devices: [{ deviceId: "phone-1", pubkey: oldPhone.pubkey, caps: [CAP_ENC] }] },
+      });
+      const refusalsBeforeRot4 = logs.filter((l) => l.includes("sealing refused")).length;
+      const helloPrompt = session.broker.openSpec({ kind: "confirm", title: "HELLO_AFTER_REPAIR" }, true);
+      await waitForCondition(() => logs.filter((l) => l.includes("sealing refused")).length > refusalsBeforeRot4);
+      expect(session.makeHello().openPrompts).toEqual([]);
+      loadOrCreateMachineIdentity(keyPath).saveDevicePins([{ deviceId: "phone-1", pubkey: oldPhone.pubkey }]);
+      const helloOpen = session.makeHello().openPrompts as unknown as Array<Record<string, any>>;
+      expect(helloOpen).toHaveLength(1);
+      expect(helloOpen[0]!.sealedFor).toBe("phone-1");
+      const oldPhoneKey = deriveContentKey(createPrivateKey(oldPhone.privateKeyPem), machine.pubkey, oldPhone.keyId);
+      expect(openText(oldPhoneKey, helloOpen[0]!.title, sealedAad(machine.keyId, "prompt.open", helloOpen[0]!.promptId))).toBe(
+        "HELLO_AFTER_REPAIR",
+      );
+      session.broker.close(helloPrompt);
     } finally {
       session.stop();
       fs.rmSync(dir, { recursive: true, force: true });

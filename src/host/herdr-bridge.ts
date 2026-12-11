@@ -333,6 +333,15 @@ export class BridgedAgentSession {
   private buildHelloOpenPrompts(): PromptOpen[] {
     const open = this.broker.openPrompts();
     if (!this.sealer || open.length === 0) return open;
+    if (this.sealer.issues().length > 0) {
+      try {
+        this.sealer.reloadPins?.();
+      } catch (err) {
+        this.d.onLog?.(
+          `[${this.info.agent}:${this.info.paneId}] e2e: failed to reload device pins from disk (${errMsg(err)})`,
+        );
+      }
+    }
     if (this.sealer.issues().length > 0 || this.sealer.awaitDirectory()) {
       this.d.onLog?.(
         `[${this.info.agent}:${this.info.paneId}] e2e: omitting ${open.length} openPrompt(s) from agent.hello until device directory is trusted`,
