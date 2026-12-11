@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { MAX_FRAME_BYTES } from "../shared/protocol.js";
 import { truncateBytes } from "../shared/util.js";
-import { HostError, isInside, resolveWithinRoots, validateGitRefName } from "./validate.js";
+import { HostError, isBlockedSecretPath, isInside, resolveWithinRoots, validateGitRefName } from "./validate.js";
 const MAX_DIFF_FILES = 100;
 const DIFF_BATCH_SIZE = 50;
 const MAX_FILE_PATCH_BYTES = 64 * 1024;
@@ -381,7 +381,11 @@ export async function gitDiff(cfg, requestedCwd, requestedPath, opts = {}) {
     const ceilingDirs = ceilingDirsFor(cfg, canonicalRoots);
     let validatedFilterPath;
     if (requestedPath !== undefined && requestedPath !== "") {
-        validatedFilterPath = validateRepoRelativePath(cwd, requestedPath).relPath;
+        const validatedReq = validateRepoRelativePath(cwd, requestedPath);
+        if (isBlockedSecretPath(validatedReq.absPath) || isBlockedSecretPath(validatedReq.relPath)) {
+            throw new HostError("bad_request", "diffing secret or credential files is forbidden");
+        }
+        validatedFilterPath = validatedReq.relPath;
     }
     const repo = await resolveGitRepoRoot(cwd, canonicalRoots, ceilingDirs, 5000);
     if (!repo.ok) {
@@ -417,6 +421,9 @@ export async function gitDiff(cfg, requestedCwd, requestedPath, opts = {}) {
             validated = validateRepoRelativePath(cwd, cwdRel);
         }
         catch {
+            continue;
+        }
+        if (isBlockedSecretPath(validated.absPath) || isBlockedSecretPath(validated.relPath)) {
             continue;
         }
         let status = "modified";

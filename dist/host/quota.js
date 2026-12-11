@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { errMsg } from "../shared/util.js";
 import { run as realRun } from "./runner.js";
 import { splitCommand } from "./validate.js";
 const DEFAULT_MISSING_BACKOFF_MS = 30 * 60 * 1000;
@@ -169,7 +170,7 @@ export class QuotaCollector {
                 parsed = JSON.parse(res.stdout);
             }
             catch (e) {
-                this.onLog?.(`quota command returned invalid JSON: ${e.message}`);
+                this.onLog?.(`quota command returned invalid JSON: ${errMsg(e)}`);
                 return this.lastQuotas;
             }
             const quotas = mapPiquotaJsonToMachineQuotas(parsed);
@@ -177,7 +178,7 @@ export class QuotaCollector {
             return quotas;
         }
         catch (e) {
-            this.onLog?.(`quota collection exception: ${e.message}`);
+            this.onLog?.(`quota collection exception: ${errMsg(e)}`);
             return this.lastQuotas;
         }
     }

@@ -12,6 +12,9 @@ export const ALLOW_SESSION = "Permitir siempre en esta sesión";
 export const DENY = "Denegar";
 export const DENY_REASON = "Denegar con motivo…";
 
+/** Tool sources emitted by RP permission gates whose fixed button labels remain visible under redactContent. */
+export const GATE_TOOL_SOURCES: ReadonlySet<string> = new Set(["gate", "agy-gate", "claude-gate"]);
+
 export function effectiveMode(cfgMode: GateMode, gentlePresent: boolean): EffectiveGateMode {
   if (cfgMode !== "auto-detect") return cfgMode;
   return gentlePresent ? "off" : "dangerous";

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { configPath, defaultInboxDir } from "../shared/platform.js";
-import { atomicWriteFileSync } from "../shared/util.js";
+import { atomicWriteFileSync, errMsg } from "../shared/util.js";
 export const DEFAULT_CONFIG = {
     relayUrl: null,
     machineId: null,
@@ -101,10 +101,21 @@ function normalizeDirect(raw) {
 export function loadConfig(env = process.env, platform = process.platform) {
     const p = configPath(env, platform);
     let raw = {};
+    let error;
     try {
-        raw = JSON.parse(fs.readFileSync(p, "utf8"));
+        const text = fs.readFileSync(p, "utf8");
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            raw = parsed;
+        }
+        else {
+            error = "config.json root must be a JSON object";
+        }
     }
-    catch {
+    catch (err) {
+        if (err?.code !== "ENOENT") {
+            error = errMsg(err);
+        }
         raw = {};
     }
     const cfg = normalizeConfig(raw);
@@ -112,7 +123,7 @@ export function loadConfig(env = process.env, platform = process.platform) {
         cfg.relayUrl = env.RP_RELAY_URL;
     if (env.RP_DISABLED === "1" || env.RP_DISABLED === "true")
         cfg.enabled = false;
-    return { cfg, path: p };
+    return error ? { cfg, path: p, error } : { cfg, path: p };
 }
 /** Atomic write with 0600 permissions. Persisted file never contains env overrides applied at load. */
 export function saveConfig(p, cfg) {

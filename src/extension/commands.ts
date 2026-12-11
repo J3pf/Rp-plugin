@@ -10,9 +10,10 @@ import { configDir, machineKeyPath, piHomes } from "../shared/platform.ts";
 import { keyFingerprint, loadOrCreateMachineIdentity, readDevicePins } from "../shared/e2e/identity.ts";
 import { errMsg, splitCommand } from "../shared/util.ts";
 import { GATE_MODES, updateConfigFile, type GateMode, type PreviousRelayConfig, type RpConfig } from "./config.ts";
-import { setActiveDirect, startDirectMode, stopActiveDirect } from "./direct.ts";
+import { beginDirectStartup, isDirectGenCurrent, setActiveDirect, startDirectMode, stopActiveDirect } from "./direct.ts";
+import { pairMachine } from "./pair.ts";
 import { loadHostConfig } from "../host/config.ts";
-import { resolveServeSettings } from "../host/serve/index.ts";
+import { resolveServeSettings, type ServeConfig } from "../host/serve/index.ts";
 import { GENTLE_RANGE, detectGentleVersion, gentleRangeLabel, gentleVersionSupported, hasGentleAskTools } from "./compat.ts";
 import type { Runtime } from "./runtime.ts";
 import { promptContext } from "./prompts/classify.ts";
@@ -149,18 +150,7 @@ async function cmdDevice(h: CommandHooks, tokens: string[], ctx: ExtensionComman
 
 // ---------- pair ----------
 
-export async function pairMachine(
-  relayUrl: string,
-  code: string,
-  body: { hostname: string; name?: string; context?: string; pubkey?: string },
-) {
-  const res = await httpRequest(toHttpUrl(relayUrl, "/v1/pair/machine"), { method: "POST", body: { code, ...body }, timeoutMs: 15_000 });
-  if (res.status !== 200 || !res.json?.machineId || !res.json?.machineToken) {
-    const reason = res.json?.message || res.json?.error?.message || `http ${res.status}`;
-    throw new Error(`el relay rechazó el emparejamiento (${reason})`);
-  }
-  return { machineId: String(res.json.machineId), machineToken: String(res.json.machineToken) };
-}
+export { pairMachine };
 
 async function cmdPair(h: CommandHooks, tokens: string[], ctx: ExtensionCommandContext): Promise<void> {
   const { positional, flags } = parseFlags(tokens);
@@ -196,9 +186,17 @@ async function cmdPair(h: CommandHooks, tokens: string[], ctx: ExtensionCommandC
     c.machineId = r.machineId;
     c.machineToken = r.machineToken;
     c.machine = { name, context };
+    c.direct = null;
     c.enabled = true;
   });
-  Object.assign(h.cfg, { relayUrl: saved.relayUrl, machineId: saved.machineId, machineToken: saved.machineToken, machine: saved.machine, enabled: true });
+  Object.assign(h.cfg, {
+    relayUrl: saved.relayUrl,
+    machineId: saved.machineId,
+    machineToken: saved.machineToken,
+    machine: saved.machine,
+    direct: null,
+    enabled: true,
+  });
   ctx.ui.notify(`RP: PC emparejada como "${name ?? os.hostname()}" (${context ?? "personal"}). Conectando…`, "info");
   await h.stopRuntime();
   h.startRuntime(ctx);
@@ -278,34 +276,36 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
   const flagPublicUrl = typeof flags["public-url"] === "string" ? flags["public-url"] : undefined;
   const flagTlsCert = typeof flags["tls-cert"] === "string" ? flags["tls-cert"] : undefined;
   const flagTlsKey = typeof flags["tls-key"] === "string" ? flags["tls-key"] : undefined;
-  const effectiveEnv: NodeJS.ProcessEnv = {
-    ...process.env,
-    ...(flagTunnel ? { RP_SERVE_TUNNEL: flagTunnel } : {}),
-    ...(flagTlsCert ? { RP_SERVE_TLS_CERT: flagTlsCert } : {}),
-    ...(flagTlsKey ? { RP_SERVE_TLS_KEY: flagTlsKey } : {}),
+  if (flagTunnelToken) {
+    ctx.ui.notify(
+      "RP serve: aviso — pasar --tunnel-token como argumento puede exponerlo en el historial/procesos; prefiere RP_SERVE_TUNNEL_TOKEN.",
+      "warning",
+    );
+  }
+  const cliServe: ServeConfig = {
+    ...(flagTunnel ? { tunnel: flagTunnel as ServeConfig["tunnel"] } : {}),
+    ...(typeof flags["relay-command"] === "string" ? { relayCommand: flags["relay-command"] } : {}),
+    ...(typeof flags["relay-path"] === "string" ? { relayPath: flags["relay-path"] } : {}),
+    ...(typeof flags["data-dir"] === "string" ? { dataDir: flags["data-dir"] } : {}),
+    ...(flagHost ? { lanHost: flagHost } : {}),
+    ...(flagTunnelToken ? { tunnelToken: flagTunnelToken } : {}),
+    ...(flagPublicUrl ? { publicUrl: flagPublicUrl } : {}),
+    ...(flagTlsCert ? { tlsCert: flagTlsCert } : {}),
+    ...(flagTlsKey ? { tlsKey: flagTlsKey } : {}),
   };
   let settings: ReturnType<typeof resolveServeSettings>;
   try {
     settings = resolveServeSettings(
       {
         serve: {
-          tunnel: (flagTunnel ?? hostServe.tunnel) as typeof hostServe.tunnel,
-          relayCommand: typeof flags["relay-command"] === "string" ? flags["relay-command"] : hostServe.relayCommand,
-          relayPath: typeof flags["relay-path"] === "string" ? flags["relay-path"] : hostServe.relayPath,
-          dataDir: typeof flags["data-dir"] === "string" ? flags["data-dir"] : (h.cfg.direct?.dataDir || hostServe.dataDir),
-          lanHost: flagHost ?? hostServe.lanHost,
-          tunnelToken: flagTunnelToken ?? hostServe.tunnelToken,
-          publicUrl: flagPublicUrl ?? hostServe.publicUrl,
-          tlsCert: flagTlsCert ?? hostServe.tlsCert,
-          tlsKey: flagTlsKey ?? hostServe.tlsKey,
+          ...hostServe,
+          dataDir: h.cfg.direct?.dataDir || hostServe.dataDir,
         },
       },
-      effectiveEnv,
+      process.env,
       process.platform,
+      cliServe,
     );
-    if (flagHost) settings = { ...settings, lanHost: flagHost.trim() || settings.lanHost };
-    if (flagTunnelToken) settings = { ...settings, tunnelToken: flagTunnelToken.trim() || settings.tunnelToken };
-    if (flagPublicUrl) settings = { ...settings, publicUrl: flagPublicUrl.trim() || settings.publicUrl };
   } catch (e) {
     ctx.ui.notify(`RP serve: ${errMsg(e)}`, "error");
     return;
@@ -314,6 +314,7 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
   // Stop any previously active direct-mode stack before starting a new one so processes and ports never leak.
   await stopActiveDirect();
 
+  const startup = beginDirectStartup();
   const previousRelay = capturePreviousRelay(h.cfg);
   const name = typeof flags.name === "string" ? flags.name : (h.cfg.machine.name ?? os.hostname());
   const context = typeof flags.context === "string" ? flags.context : (h.cfg.machine.context ?? "personal");
@@ -322,6 +323,7 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
   let activeEntry: { publicUrl: string; stop: () => Promise<void> } | null = null;
   let activeLocalUrl: string | null = null;
   let directStopped = false;
+  let stopDirectPromise: Promise<void> | null = null;
   const onUrlChange = (newUrl: string): void => {
     if (directStopped) return;
     if (activeEntry) activeEntry.publicUrl = newUrl;
@@ -370,49 +372,77 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
       context,
       onLog: (line) => process.stderr.write(`[rp serve] ${line}\n`),
       onUrlChange,
+      onFatal: (reason) => {
+        if (directStopped) return;
+        try {
+          ctx.ui.setStatus("rp", undefined);
+          ctx.ui.notify(`RP serve se detuvo por error fatal: ${reason}`, "error");
+        } catch {
+          /* ctx may be stale */
+        }
+        void stopActiveDirect();
+      },
+      signal: startup.signal,
     });
   } catch (e) {
-    ctx.ui.setStatus("rp", undefined);
-    ctx.ui.notify(`RP serve: ${errMsg(e)}`, "error");
+    startup.finish();
+    if (!startup.signal.aborted) {
+      ctx.ui.setStatus("rp", undefined);
+      ctx.ui.notify(`RP serve: ${errMsg(e)}`, "error");
+    }
+    return;
+  }
+
+  // If stopActiveDirect() ran while runDirect() was in flight, tear down immediately without touching config.
+  if (startup.signal.aborted || !isDirectGenCurrent(startup.gen)) {
+    try {
+      await run.stop();
+    } finally {
+      startup.finish();
+    }
     return;
   }
 
   activeLocalUrl = run.localUrl;
-  const stopDirect = async (): Promise<void> => {
-    if (directStopped) return;
+  const stopDirect = (): Promise<void> => {
+    if (stopDirectPromise) return stopDirectPromise;
     directStopped = true;
-    try {
-      await run.stop();
-    } finally {
-      if (previousRelay) {
-        try {
-          if (fs.existsSync(h.cfgPath)) {
-            const restored = updateConfigFile(h.cfgPath, (c) => {
-              if (c.relayUrl !== run.localUrl) return;
-              c.relayUrl = previousRelay.relayUrl;
-              c.machineId = previousRelay.machineId;
-              c.machineToken = previousRelay.machineToken;
-              if (c.direct) {
-                delete c.direct.previousRelay;
-              }
-            });
-            if (h.cfg.relayUrl === run.localUrl) {
-              Object.assign(h.cfg, {
-                relayUrl: restored.relayUrl,
-                machineId: restored.machineId,
-                machineToken: restored.machineToken,
-                direct: restored.direct,
+    stopDirectPromise = (async () => {
+      try {
+        await run.stop();
+      } finally {
+        if (previousRelay) {
+          try {
+            if (fs.existsSync(h.cfgPath)) {
+              const restored = updateConfigFile(h.cfgPath, (c) => {
+                if (c.relayUrl !== run.localUrl) return;
+                c.relayUrl = previousRelay.relayUrl;
+                c.machineId = previousRelay.machineId;
+                c.machineToken = previousRelay.machineToken;
+                if (c.direct) {
+                  delete c.direct.previousRelay;
+                }
               });
+              if (h.cfg.relayUrl === run.localUrl) {
+                Object.assign(h.cfg, {
+                  relayUrl: restored.relayUrl,
+                  machineId: restored.machineId,
+                  machineToken: restored.machineToken,
+                  direct: restored.direct,
+                });
+              }
             }
+          } catch {
+            /* best-effort config restore */
           }
-        } catch {
-          /* best-effort config restore */
         }
       }
-    }
+    })();
+    return stopDirectPromise;
   };
   activeEntry = { publicUrl: run.publicUrl, stop: stopDirect };
   setActiveDirect(activeEntry);
+  startup.finish();
 
   try {
     const saved = updateConfigFile(h.cfgPath, (c) => {

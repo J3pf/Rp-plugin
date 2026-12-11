@@ -1,5 +1,6 @@
 // "First answer wins": terminal dialog vs. phone answer (PLAN §8.2).
 import { newId } from "../../shared/protocol.js";
+import { GATE_TOOL_SOURCES } from "./gate.js";
 export function withSignal(opts, extra) {
     const signal = opts?.signal ? AbortSignal.any([opts.signal, extra]) : extra;
     return { ...(opts ?? {}), signal };
@@ -30,7 +31,7 @@ export class Broker {
         const redact = !!this.d.redact?.();
         let options;
         if (req.kind === "select") {
-            const keepLabels = cls.source?.tool === "gate" || cls.source?.tool === "agy-gate";
+            const keepLabels = typeof cls.source?.tool === "string" && GATE_TOOL_SOURCES.has(cls.source.tool);
             options = req.options.map((label, i) => ({
                 id: String(i),
                 label: redact && !keepLabels ? `[option ${i + 1}]` : label,

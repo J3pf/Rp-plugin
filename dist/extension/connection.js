@@ -447,6 +447,7 @@ export class Connection {
         if (this.wsRetryTimer)
             clearTimeout(this.wsRetryTimer);
         this.clearStabilityTimer();
+        this.suspendDirectoryWait();
         this.reconnectTimer = this.wsRetryTimer = null;
         this.queue = [];
         this.queueBytes = 0;
@@ -490,7 +491,7 @@ export class Connection {
                 this.sendHello();
                 // A welcome is now expectable: if sends are queued waiting for the directory, their bound starts here,
                 // not when they were queued offline.
-                if (this.queue.some((item) => item.pending))
+                if (this.o.sealer?.awaitDirectory?.() && this.queue.some((item) => item.pending))
                     this.armDirectoryWait();
             },
             onMessage: (env) => {
@@ -553,8 +554,10 @@ export class Connection {
             // S30 / R4-002: re-arm AFTER the directory has been recomputed, and only when there is a pinned,
             // single, enc1 peer to seal for. Clearing the latch before that let a hostile relay answer a pin
             // mismatch with a keyless welcome, empty the issue list and silently restore clear-text sending.
-            if (this.sealFailure && this.o.sealer?.target?.()) {
+            const targetSig = this.currentTargetSig();
+            if (this.sealFailure && targetSig !== null && targetSig !== this.sealFailureTargetSig) {
                 this.sealFailure = null;
+                this.sealFailureTargetSig = null;
                 this.o.onLog?.("e2e: a pinned enc1 peer is available again, re-arming the sealing latch");
             }
             this.flush();
@@ -570,8 +573,10 @@ export class Connection {
             else {
                 this.o.sealer?.updateDevices?.(body.devices, { trustFirstUse: true });
             }
-            if (this.sealFailure && this.o.sealer?.target?.()) {
+            const targetSig = this.currentTargetSig();
+            if (this.sealFailure && targetSig !== null && targetSig !== this.sealFailureTargetSig) {
                 this.sealFailure = null;
+                this.sealFailureTargetSig = null;
                 this.o.onLog?.("e2e: a pinned enc1 peer is available again, re-arming the sealing latch");
             }
             if (!this.o.sealer?.awaitDirectory?.()) {
@@ -590,7 +595,47 @@ export class Connection {
             this.o.onMessage(unsealed);
             return;
         }
+        if (env.t === "agent.control") {
+            const blockedReason = this.checkInboundControlAllowed();
+            if (blockedReason) {
+                const d = (env.d ?? {});
+                const reqId = typeof d.reqId === "string" ? d.reqId : "";
+                const action = typeof d.action === "string" ? d.action : "unknown";
+                this.log(`e2e: rejecting inbound agent.control (${action}): ${blockedReason}`);
+                this.o.onSealFailure?.(`RP: se rechazó agent.control entrante (${blockedReason})`);
+                if (reqId) {
+                    this.sendDirect("agent.control.result", {
+                        reqId,
+                        agentId: this.o.agentId,
+                        ok: false,
+                        action,
+                        error: `E2E sealing blocked: ${blockedReason}`,
+                    });
+                }
+                return;
+            }
+        }
         this.o.onMessage(env);
+    }
+    currentTargetSig() {
+        const t = this.o.sealer?.target?.();
+        if (!t || typeof t.deviceId !== "string" || typeof t.pubkey !== "string")
+            return null;
+        return `${t.deviceId}:${t.pubkey}`;
+    }
+    checkInboundControlAllowed() {
+        const sealer = this.o.sealer;
+        if (!sealer)
+            return null;
+        this.tryRecoverSealFailure();
+        if (this.sealFailure)
+            return this.sealFailure;
+        const issues = sealer.issues?.() ?? [];
+        if (issues.length > 0)
+            return issues.join("; ");
+        if (sealer.awaitDirectory?.())
+            return "device directory has not settled yet";
+        return null;
     }
     /**
      * Attempts to recover from a latched sealing failure or pin mismatch by reloading device pins from disk
@@ -600,10 +645,20 @@ export class Connection {
      */
     tryRecoverSealFailure() {
         const sealer = this.o.sealer;
-        if (!sealer?.reloadPins)
+        if (!sealer)
             return false;
         const hasIssues = (sealer.issues?.().length ?? 0) > 0;
-        if (!hasIssues)
+        if (!hasIssues) {
+            const targetSig = this.currentTargetSig();
+            if (this.sealFailure !== null && targetSig !== null && targetSig !== this.sealFailureTargetSig) {
+                this.sealFailure = null;
+                this.sealFailureTargetSig = null;
+                this.log("e2e: a pinned enc1 peer is available again, re-arming the sealing latch");
+                return true;
+            }
+            return false;
+        }
+        if (!sealer.reloadPins)
             return false;
         try {
             sealer.reloadPins();
@@ -613,9 +668,11 @@ export class Connection {
             return false;
         }
         const remainingIssues = sealer.issues?.() ?? [];
-        if (remainingIssues.length === 0 && sealer.target?.()) {
+        const targetSig = this.currentTargetSig();
+        if (remainingIssues.length === 0 && targetSig !== null) {
             if (this.sealFailure !== null) {
                 this.sealFailure = null;
+                this.sealFailureTargetSig = null;
                 this.log("e2e: reloaded device pins; a pinned enc1 peer is available again, re-arming the sealing latch");
             }
             return true;
@@ -682,6 +739,7 @@ export class Connection {
                 clearTimeout(this.reconnectTimer);
             if (this.wsRetryTimer)
                 clearTimeout(this.wsRetryTimer);
+            this.suspendDirectoryWait();
             this.reconnectTimer = this.wsRetryTimer = null;
             this.queue = [];
             this.queueBytes = 0;
@@ -795,6 +853,8 @@ export class Connection {
     }
     /** Send now if connected, otherwise queue. Bodies are sealed when the connection can address the directory. */
     send(t, d, opts = {}) {
+        if (this.stopped)
+            return;
         const sealer = this.o.sealer;
         if (!sealer) {
             this.sendEnvelope(t, d, opts);
@@ -802,31 +862,58 @@ export class Connection {
         }
         const mustWait = sealer.awaitDirectory?.() === true;
         if (this.connected && !mustWait) {
+            // Bypass sealChain allocation on high-frequency unsealed frames when the pipeline is idle and healthy.
+            if (t !== "prompt.open" &&
+                this.sealPending === 0 &&
+                !this.drainInFlight &&
+                this.queue.length === 0 &&
+                !this.sealFailure &&
+                (sealer.issues?.().length ?? 0) === 0) {
+                this.sendEnvelope(t, d, opts);
+                return;
+            }
             // Fast path: nothing to wait for, so this seals now and keeps the timing a sealed send had before the
             // flush rework (one hop). It still rides the shared chain AFTER a drain, so a queued send is never
             // overtaken by a later one (R4-002) and order stays call order.
+            this.sealPending++;
             this.sealChain = this.sealChain.then(async () => {
-                await this.startDrain();
-                this.tryRecoverSealFailure();
-                if (this.sealFailure) {
-                    // S31 / R3-002: every drop is surfaced, not just the first, and not only through onLog.
-                    this.log(`e2e: not sending ${t}, an earlier sealing failure is latched`);
-                    this.o.onSealFailure?.(`${this.sealFailure} (${t} también bloqueado)`);
-                    return;
-                }
-                let body = d;
                 try {
-                    body = await sealer.transform(t, d, { id: opts.id });
+                    if (this.stopped)
+                        return;
+                    await this.startDrain();
+                    if (this.stopped)
+                        return;
+                    this.tryRecoverSealFailure();
+                    if (this.sealFailure) {
+                        // S31 / R3-002: every drop is surfaced, not just the first, and not only through onLog.
+                        this.log(`e2e: not sending ${t}, an earlier sealing failure is latched`);
+                        this.o.onSealFailure?.(`${this.sealFailure} (${t} también bloqueado)`);
+                        return;
+                    }
+                    let body = d;
+                    try {
+                        body = await sealer.transform(t, d, { id: opts.id });
+                    }
+                    catch (err) {
+                        // Fail closed: sealing was selected, so this is not the documented clear-text degradation.
+                        const detail = errMsg(err);
+                        const message = `RP: no se pudo cifrar ${t}; el envío se canceló para no mandarlo en claro (${detail})`;
+                        this.sealFailure = message;
+                        this.sealFailureTargetSig = this.currentTargetSig();
+                        this.log(`e2e: sealing ${t} failed, send aborted: ${detail}`);
+                        this.o.onSealFailure?.(message);
+                        return;
+                    }
+                    if (this.stopped)
+                        return;
+                    this.sendEnvelope(t, body, opts);
                 }
                 catch (err) {
-                    // Fail closed: sealing was selected, so this is not the documented clear-text degradation.
-                    const message = `RP: no se pudo cifrar ${t}; el envío se canceló para no mandarlo en claro (${err.message})`;
-                    this.sealFailure = message;
-                    this.log(`e2e: sealing ${t} failed, send aborted: ${err.message}`);
-                    this.o.onSealFailure?.(message);
-                    return;
+                    this.log(`e2e: unexpected sealChain error for ${t}: ${errMsg(err)}`);
                 }
-                this.sendEnvelope(t, body, opts);
+                finally {
+                    this.sealPending = Math.max(0, this.sealPending - 1);
+                }
             });
             return;
         }
@@ -841,8 +928,11 @@ export class Connection {
     }
     /** One ordered pipeline for sealed sends and queue drains: sealing order is call order. */
     sealChain = Promise.resolve();
+    sealPending = 0;
     /** Set on the first sealing failure: nothing silently continues in clear for this session. */
     sealFailure = null;
+    /** Target signature (`deviceId:pubkey`) active when `sealFailure` latched, preventing false recovery on the same bad key. */
+    sealFailureTargetSig = null;
     sendEnvelope(t, d, opts = {}) {
         const env = envelope(t, d, opts);
         const payload = JSON.stringify(env);
@@ -998,7 +1088,7 @@ export class Connection {
         }
         if (this.connected && this.t?.send(env, payload))
             return true;
-        this.enqueue(env, critical, false, payload, bytes);
+        this.enqueue(env, critical, true, payload, bytes);
         return false;
     }
     async sealQueued(item) {
@@ -1032,12 +1122,15 @@ export class Connection {
                 return "defer";
             // The bound was reached. Never resolve the wait by sending clear, and never go mute.
             this.sealFailure = `RP: el directorio de dispositivos no asentó en ${waitMs} ms; ${this.queue.length} envío(s) no se mandaron para no salir en claro`;
+            this.sealFailureTargetSig = this.currentTargetSig();
             this.clearDirectoryTimer();
             this.directoryDeadline = null;
             this.log(`e2e: directory did not settle within ${waitMs} ms, dropping ${this.queue.length} queued send(s)`);
             this.o.onSealFailure?.(this.sealFailure);
             return "drop";
         }
+        if (!this.connected)
+            return "defer";
         this.directoryDeadline = null;
         this.clearDirectoryTimer();
         try {
@@ -1049,9 +1142,11 @@ export class Connection {
             return "ready";
         }
         catch (err) {
-            const message = `RP: no se pudo cifrar ${pending.t}; el envío se canceló para no mandarlo en claro (${err.message})`;
+            const detail = errMsg(err);
+            const message = `RP: no se pudo cifrar ${pending.t}; el envío se canceló para no mandarlo en claro (${detail})`;
             this.sealFailure = message;
-            this.log(`e2e: sealing ${pending.t} failed, send aborted: ${err.message}`);
+            this.sealFailureTargetSig = this.currentTargetSig();
+            this.log(`e2e: sealing ${pending.t} failed, send aborted: ${detail}`);
             this.o.onSealFailure?.(message);
             return "drop";
         }

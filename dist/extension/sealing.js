@@ -1,6 +1,7 @@
 import { keyFingerprint, keyIdForPubkey } from "../shared/e2e/identity.js";
 import { announcedDeviceCount, parseDevices, sealTarget, sealedDevices } from "../shared/e2e/directory.js";
 import { CAP_ENC, deriveContentKey, isSealed, openText, sealJson, sealText, sealedAad } from "../shared/e2e/seal.js";
+import { errMsg } from "../shared/util.js";
 const encoder = (v) => (typeof v === "string" ? v : null);
 /**
  * Content sealing for protocol v2 (PROTOCOLO-V2.md §4, §10).
@@ -19,13 +20,21 @@ export function createSealer(o) {
     const applyAdvertised = (nextAdvertised) => {
         const next = [];
         const nextIssues = [];
+        if (pins.length > 0 && announced > nextAdvertised.length) {
+            nextIssues.push(`unpinned or keyless device(s) announced (${announced - nextAdvertised.length}); sealing refused`);
+        }
         for (const device of nextAdvertised) {
             const pin = pins.find((candidate) => candidate.deviceId === device.deviceId);
             if (!pin) {
-                nextIssues.push(`unknown device, re-pair required: ${device.deviceId} (SHA-256 ${keyFingerprint(device.pubkey)})`);
+                if (pins.length > 0 || device.caps.includes(CAP_ENC)) {
+                    nextIssues.push(`unknown device, re-pair required: ${device.deviceId} (SHA-256 ${keyFingerprint(device.pubkey)})`);
+                }
             }
             else if (pin.pubkey !== device.pubkey) {
                 nextIssues.push(`device key changed, re-pair required: ${device.deviceId} (SHA-256 ${keyFingerprint(device.pubkey)})`);
+            }
+            else if (!device.caps.includes(CAP_ENC)) {
+                nextIssues.push(`pinned device omitted ${CAP_ENC} capability: ${device.deviceId}`);
             }
             else {
                 next.push(device);
@@ -110,12 +119,20 @@ export function createSealer(o) {
             body: sealJson(keyFor(device), o.identity.keyId, push, aad),
         }));
     };
+    const isMultiPinnedEncFanOut = () => pins.length > 0 &&
+        issues.length === 0 &&
+        announced > 1 &&
+        devices.length === announced &&
+        sealedDevices(devices).length === devices.length;
     const sealPromptOpen = (d) => {
         if (issues.length > 0) {
             throw new Error(`sealing refused: ${issues.join("; ")}`);
         }
         const promptId = String(d.promptId ?? "");
         const target = sealTarget(devices, announced);
+        if (pins.length > 0 && !target && !isMultiPinnedEncFanOut()) {
+            throw new Error("sealing refused: no trusted single enc1 peer available");
+        }
         const out = { ...d };
         out.push = pushBodies(d, promptId);
         if (!target)
@@ -159,19 +176,22 @@ export function createSealer(o) {
             announced = announcedDeviceCount(raw);
             const nextAdvertised = parseDevices(raw);
             if (opts.trustFirstUse && pins.length === 0 && nextAdvertised.length > 0) {
-                const firstUsePins = nextAdvertised.map(({ deviceId, pubkey }) => ({ deviceId, pubkey }));
-                try {
-                    o.savePins(firstUsePins);
-                    pins = firstUsePins;
-                }
-                catch (err) {
-                    // Fail closed. The pins did not persist, so no device is trusted: without this the sealer would
-                    // have no devices and no issues, cap would still advertise enc1, and the content would leave in
-                    // clear. Never report a defence that did not engage.
-                    applyAdvertised(nextAdvertised);
-                    devices = [];
-                    issues = [`pin persistence failed, sealing refused: ${err.message}`];
-                    return;
+                const encPeers = sealedDevices(nextAdvertised);
+                if (encPeers.length > 0) {
+                    const firstUsePins = encPeers.map(({ deviceId, pubkey }) => ({ deviceId, pubkey }));
+                    try {
+                        o.savePins(firstUsePins);
+                        pins = firstUsePins;
+                    }
+                    catch (err) {
+                        // Fail closed. The pins did not persist, so no device is trusted: without this the sealer would
+                        // have no devices and no issues, cap would still advertise enc1, and the content would leave in
+                        // clear. Never report a defence that did not engage.
+                        applyAdvertised(nextAdvertised);
+                        devices = [];
+                        issues = [`pin persistence failed, sealing refused: ${errMsg(err)}`];
+                        return;
+                    }
                 }
             }
             applyAdvertised(nextAdvertised);
@@ -211,7 +231,7 @@ export function createSealer(o) {
         // counting peers dropped for an unknown or changed pin as still-present pairings.
         target: () => sealTarget(devices, announced),
         sealPromptOpen,
-        async transform(t, d, opts) {
+        async transform(t, d, _opts) {
             if (!d || typeof d !== "object")
                 return d;
             // Fail closed on a pin problem. Returning a null target would take the documented clear path,
@@ -222,16 +242,9 @@ export function createSealer(o) {
                 throw new Error(`sealing refused: ${issues.join("; ")}`);
             }
             const body = d;
-            const target = sealTarget(devices, announced);
             switch (t) {
                 case "prompt.open":
                     return sealPromptOpen(body);
-                case "prompt.settled": {
-                    if (!target)
-                        return d;
-                    const promptId = String(body.promptId ?? opts?.id ?? "");
-                    return { ...body, preview: sealString(body.preview, target, "prompt.settled", promptId) };
-                }
                 default:
                     return d;
             }
@@ -239,47 +252,89 @@ export function createSealer(o) {
         unsealInbound(t, d, opts) {
             if (!d || typeof d !== "object")
                 return d;
+            if (t !== "user.message" && t !== "prompt.answer")
+                return d;
+            if (issues.length > 0) {
+                throw new Error(`unsealing refused: ${issues.join("; ")}`);
+            }
+            if (pins.length > 0 && announced === 0) {
+                throw new Error("unsealing refused: device directory has not settled yet");
+            }
+            const requireSealed = pins.length > 0 && sealedDevices(devices).length > 0;
             const body = d;
             const senderDeviceId = typeof body.deviceId === "string" && body.deviceId ? body.deviceId : undefined;
             switch (t) {
                 case "user.message": {
-                    if (!isSealed(body.text))
-                        return d;
-                    const clientMsgId = typeof body.clientMsgId === "string" ? body.clientMsgId : (opts?.id ?? "");
-                    const plain = openSealedField(body.text, "user.message", clientMsgId, senderDeviceId);
-                    return { ...body, text: plain };
+                    if (isSealed(body.text)) {
+                        const clientMsgId = typeof body.clientMsgId === "string" ? body.clientMsgId : (opts?.id ?? "");
+                        const plain = openSealedField(body.text, "user.message", clientMsgId, senderDeviceId);
+                        return { ...body, text: plain };
+                    }
+                    if (requireSealed && body.text !== undefined && body.text !== null && (typeof body.text !== "string" || body.text.length > 0)) {
+                        throw new Error("unsealing refused: unsealed user.message.text rejected while E2E is pinned");
+                    }
+                    return d;
                 }
                 case "prompt.answer": {
                     const promptId = typeof body.promptId === "string" ? body.promptId : (opts?.id ?? "");
+                    let nextBody = body;
+                    let changed = false;
                     if (body.answer && typeof body.answer === "object") {
                         const ans = body.answer;
+                        let nextAns = ans;
+                        let ansChanged = false;
                         if (isSealed(ans.text)) {
                             const plain = openSealedField(ans.text, "prompt.answer", promptId, senderDeviceId);
-                            return { ...body, answer: { ...ans, text: plain } };
+                            nextAns = { ...nextAns, text: plain };
+                            ansChanged = true;
+                        }
+                        else if (requireSealed &&
+                            ans.text !== undefined &&
+                            ans.text !== null &&
+                            (typeof ans.text !== "string" || ans.text.length > 0)) {
+                            throw new Error("unsealing refused: unsealed prompt.answer text rejected while E2E is pinned");
                         }
                         if (Array.isArray(ans.answers)) {
-                            let changed = false;
+                            let answersChanged = false;
                             const nextAnswers = ans.answers.map((entry) => {
                                 if (!entry || typeof entry !== "object")
                                     return entry;
                                 const item = entry;
-                                if (!isSealed(item.text))
-                                    return entry;
-                                changed = true;
-                                return { ...item, text: openSealedField(item.text, "prompt.answer", promptId, senderDeviceId) };
+                                if (isSealed(item.text)) {
+                                    answersChanged = true;
+                                    return { ...item, text: openSealedField(item.text, "prompt.answer", promptId, senderDeviceId) };
+                                }
+                                if (requireSealed &&
+                                    item.text !== undefined &&
+                                    item.text !== null &&
+                                    (typeof item.text !== "string" || item.text.length > 0)) {
+                                    throw new Error("unsealing refused: unsealed questionnaire answer text rejected while E2E is pinned");
+                                }
+                                return entry;
                             });
-                            if (changed)
-                                return { ...body, answer: { ...ans, answers: nextAnswers } };
+                            if (answersChanged) {
+                                nextAns = { ...nextAns, answers: nextAnswers };
+                                ansChanged = true;
+                            }
+                        }
+                        if (ansChanged) {
+                            nextBody = { ...nextBody, answer: nextAns };
+                            changed = true;
                         }
                     }
                     if (isSealed(body.text)) {
                         const plain = openSealedField(body.text, "prompt.answer", promptId, senderDeviceId);
-                        return { ...body, text: plain };
+                        nextBody = { ...nextBody, text: plain };
+                        changed = true;
                     }
-                    return d;
+                    else if (requireSealed &&
+                        body.text !== undefined &&
+                        body.text !== null &&
+                        (typeof body.text !== "string" || body.text.length > 0)) {
+                        throw new Error("unsealing refused: unsealed prompt.answer body.text rejected while E2E is pinned");
+                    }
+                    return changed ? nextBody : d;
                 }
-                default:
-                    return d;
             }
         },
     };

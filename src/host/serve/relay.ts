@@ -2,9 +2,11 @@ import { X509Certificate } from "node:crypto";
 import fs from "node:fs";
 import https from "node:https";
 import net from "node:net";
-import path from "node:path";
 import type tls from "node:tls";
+import { atomicWriteFileSync, errMsg, splitCommand } from "../../shared/util.ts";
 import { ChildSupervisor } from "./supervisor.ts";
+
+export { splitCommand };
 
 /** The subset of the relay config the embedded instance needs; the relay owns the rest by default. */
 export interface EmbeddedRelayConfig {
@@ -44,38 +46,6 @@ export function buildRelayConfig(o: {
     backup: { enabled: false, intervalMinutes: 1440, keepDays: 1 },
     ...(o.logLevel ? { logLevel: o.logLevel } : {}),
   };
-}
-
-/** Splits a command line without invoking a shell, honouring single and double quotes. */
-export function splitCommand(line: string): string[] {
-  const out: string[] = [];
-  let current = "";
-  let quote: '"' | "'" | null = null;
-  let started = false;
-  for (const ch of line.trim()) {
-    if (quote) {
-      if (ch === quote) quote = null;
-      else current += ch;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      started = true;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (started) {
-        out.push(current);
-        current = "";
-        started = false;
-      }
-      continue;
-    }
-    current += ch;
-    started = true;
-  }
-  if (started) out.push(current);
-  return out;
 }
 
 /** Relay argv prefix: explicit path > explicit command > `rp-relay` on PATH. */
@@ -122,8 +92,23 @@ export async function pickFreePort(
   return tryBindPort(host, 0);
 }
 
-function probePinnedHttpsHealth(url: string, expectedFingerprint256: string, timeoutMs: number): Promise<{ ok: boolean; status: number }> {
+function probePinnedHttpsHealth(
+  url: string,
+  expectedFingerprint256: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{ ok: boolean; status: number }> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error("health probe aborted"));
+      return;
+    }
+    const onAbort = () => {
+      req.destroy(new Error("health probe aborted"));
+    };
+    const cleanup = () => {
+      signal?.removeEventListener("abort", onAbort);
+    };
     const req = https.get(
       url,
       {
@@ -134,6 +119,7 @@ function probePinnedHttpsHealth(url: string, expectedFingerprint256: string, tim
       (res) => {
         const peer = (res.socket as tls.TLSSocket | null)?.getPeerCertificate?.();
         res.resume();
+        cleanup();
         if (!peer?.fingerprint256 || peer.fingerprint256 !== expectedFingerprint256) {
           reject(new Error("TLS health probe certificate fingerprint mismatch"));
           return;
@@ -142,10 +128,33 @@ function probePinnedHttpsHealth(url: string, expectedFingerprint256: string, tim
         resolve({ ok: status >= 200 && status < 300, status });
       },
     );
+    signal?.addEventListener("abort", onAbort, { once: true });
     req.on("timeout", () => {
       req.destroy(new Error("health probe timeout"));
     });
-    req.on("error", reject);
+    req.on("error", (err) => {
+      cleanup();
+      reject(err);
+    });
+  });
+}
+
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -155,6 +164,8 @@ export async function waitForHealth(o: {
   intervalMs?: number;
   /** When probing a local HTTPS relay configured with `--tls-cert`, pin this PEM certificate's SHA-256 fingerprint. */
   tlsCertPath?: string;
+  /** Optional abort signal to terminate the polling loop immediately on startup cancellation or fatal child crash. */
+  signal?: AbortSignal;
 }): Promise<void> {
   const timeoutMs = o.timeoutMs ?? 30_000;
   const intervalMs = o.intervalMs ?? 250;
@@ -165,21 +176,30 @@ export async function waitForHealth(o: {
       : null;
   let lastError = "";
   while (Date.now() < deadline) {
+    if (o.signal?.aborted) {
+      throw new Error(`health check aborted for ${o.url}`);
+    }
     try {
       const probeTimeout = Math.min(2_000, intervalMs * 8);
       if (expectedFingerprint) {
-        const res = await probePinnedHttpsHealth(o.url, expectedFingerprint, probeTimeout);
+        const res = await probePinnedHttpsHealth(o.url, expectedFingerprint, probeTimeout, o.signal);
         if (res.ok) return;
         lastError = `HTTP ${res.status}`;
       } else {
-        const res = await fetch(o.url, { signal: AbortSignal.timeout(probeTimeout) });
+        const probeSignal = o.signal
+          ? AbortSignal.any([AbortSignal.timeout(probeTimeout), o.signal])
+          : AbortSignal.timeout(probeTimeout);
+        const res = await fetch(o.url, { signal: probeSignal });
         if (res.ok) return;
         lastError = `HTTP ${res.status}`;
       }
     } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
+      if (o.signal?.aborted) {
+        throw new Error(`health check aborted for ${o.url}`);
+      }
+      lastError = errMsg(err);
     }
-    await new Promise((r) => setTimeout(r, intervalMs));
+    await abortableDelay(intervalMs, o.signal);
   }
   throw new Error(`relay did not become healthy at ${o.url} within ${timeoutMs}ms${lastError ? ` (${lastError})` : ""}`);
 }
@@ -191,6 +211,10 @@ export interface RelayProcessOptions {
   /** Optional TLS cert path to pin during HTTPS loopback health probes. */
   tlsCertPath?: string;
   onLog: (line: string) => void;
+  /** Invoked if the supervised relay permanently fails after startup has completed. */
+  onFatal?: (reason: string) => void;
+  /** Optional abort signal to cancel startup mid-flight. */
+  signal?: AbortSignal;
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
 }
@@ -206,17 +230,28 @@ export interface RelayProcessHandle {
  * extension's dependency tree, so it stays outside the plugin process entirely.
  */
 export async function startRelayProcess(o: RelayProcessOptions): Promise<RelayProcessHandle> {
+  if (o.signal?.aborted) {
+    throw new Error("relay startup aborted");
+  }
   const recent: string[] = [];
   const note = (line: string) => {
     recent.push(line);
     if (recent.length > 20) recent.shift();
   };
+  let started = false;
   let fatalReason: string | null = null;
   let rejectFatal!: (err: Error) => void;
   const fatal = new Promise<never>((_, reject) => {
     rejectFatal = reject;
   });
   fatal.catch(() => {});
+
+  const healthAc = new AbortController();
+  const onAbort = () => {
+    healthAc.abort();
+    rejectFatal(new Error("relay startup aborted"));
+  };
+  o.signal?.addEventListener("abort", onAbort, { once: true });
 
   const supervisor = new ChildSupervisor({
     name: "relay",
@@ -229,7 +264,12 @@ export async function startRelayProcess(o: RelayProcessOptions): Promise<RelayPr
     },
     onFatal: (reason) => {
       fatalReason = reason;
-      rejectFatal(new Error(reason));
+      if (!started) {
+        healthAc.abort();
+        rejectFatal(new Error(reason));
+      } else {
+        o.onFatal?.(reason);
+      }
     },
     restart: { enabled: true, initialDelayMs: 500, maxDelayMs: 15_000, maxAttempts: 4, resetAfterMs: 60_000 },
   });
@@ -237,16 +277,29 @@ export async function startRelayProcess(o: RelayProcessOptions): Promise<RelayPr
   await supervisor.start();
   try {
     await Promise.race([
-      waitForHealth({ url: o.healthUrl, timeoutMs: o.timeoutMs ?? 30_000, tlsCertPath: o.tlsCertPath }),
+      waitForHealth({
+        url: o.healthUrl,
+        timeoutMs: o.timeoutMs ?? 30_000,
+        tlsCertPath: o.tlsCertPath,
+        signal: healthAc.signal,
+      }),
       fatal,
     ]);
+    if (o.signal?.aborted) {
+      throw new Error("relay startup aborted");
+    }
+    started = true;
   } catch (err) {
+    healthAc.abort();
     await supervisor.stop();
-    const reason = err instanceof Error ? err.message : String(err);
+    const reason = errMsg(err);
     if (reason.includes("could not be started")) throw new Error(`${reason} — ${INSTALL_HINT}`);
     if (fatalReason) throw new Error(fatalReason);
     const tail = recent.filter((l) => !l.startsWith("relay: restarting")).slice(-5);
     throw new Error(`${reason}${tail.length ? `\nlast relay output:\n${tail.join("\n")}` : ""}`);
+  } finally {
+    healthAc.abort();
+    o.signal?.removeEventListener("abort", onAbort);
   }
 
   return {
@@ -258,13 +311,5 @@ export async function startRelayProcess(o: RelayProcessOptions): Promise<RelayPr
 
 /** Writes the embedded relay config next to the plugin's own config, mode 0600. */
 export function writeRelayConfig(configPath: string, cfg: EmbeddedRelayConfig): void {
-  fs.mkdirSync(path.dirname(configPath), { recursive: true, mode: 0o700 });
-  const tmp = `${configPath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(cfg, null, 2)}\n`, { mode: 0o600 });
-  try {
-    fs.chmodSync(tmp, 0o600);
-  } catch {
-    /* Windows: ACLs inherit from the user profile */
-  }
-  fs.renameSync(tmp, configPath);
+  atomicWriteFileSync(configPath, `${JSON.stringify(cfg, null, 2)}\n`, 0o600);
 }

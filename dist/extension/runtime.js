@@ -1,4 +1,5 @@
 // Per-session state: created in session_start, destroyed in session_shutdown (PLAN §5).
+import fs from "node:fs";
 import os from "node:os";
 import { CLOSE, newId } from "../shared/protocol.js";
 import { hasSealed } from "../shared/e2e/seal.js";
@@ -14,7 +15,7 @@ import { createSealer } from "./sealing.js";
 import { loadOrCreateMachineIdentity, readDevicePins } from "../shared/e2e/identity.js";
 import { machineKeyPath } from "../shared/platform.js";
 import { Forwarder } from "./forwarder.js";
-import { buildSnapshotEntries } from "./snapshot.js";
+import { buildSnapshotEntries, collectSnapshotToolCallIds } from "./snapshot.js";
 import { StatusTracker } from "./status.js";
 import { HerdrBlocker, herdrHello } from "./herdr.js";
 import { Osc7501Emitter } from "./osc7501.js";
@@ -265,12 +266,23 @@ export class Runtime {
      * break the session: the plugin then runs in clear, exactly like a v1 client.
      */
     buildSealer() {
+        const keyPath = machineKeyPath();
         try {
-            const stored = loadOrCreateMachineIdentity(machineKeyPath());
+            const stored = loadOrCreateMachineIdentity(keyPath);
             return createSealer({
                 identity: stored.identity,
                 pins: stored.devicePins,
                 savePins: stored.saveDevicePins,
+                loadPins: () => {
+                    if (!fs.existsSync(keyPath)) {
+                        throw new Error(`machine key at ${keyPath} is missing; refusing to reload device pins`);
+                    }
+                    const reloaded = loadOrCreateMachineIdentity(keyPath);
+                    if (reloaded.identity.keyId !== stored.identity.keyId) {
+                        throw new Error(`machine key at ${keyPath} changed; refusing to reload device pins`);
+                    }
+                    return reloaded.devicePins;
+                },
                 ctx: () => ({
                     agentId: this.agentId,
                     agentLabel: this.info.sessionName ?? `pi@${os.hostname()}`,
@@ -282,7 +294,7 @@ export class Runtime {
             });
         }
         catch (err) {
-            this.notify(`RP: sin cifrado de extremo a extremo (${err.message})`, "warning");
+            this.notify(`RP: sin cifrado de extremo a extremo (${errMsg(err)})`, "warning");
             return null;
         }
     }
@@ -294,7 +306,10 @@ export class Runtime {
         return this.sealer?.rePairCandidate(deviceId) ?? null;
     }
     rePairDevice(deviceId, expectedPubkey) {
-        return this.sealer?.rePairDevice(deviceId, expectedPubkey) ?? false;
+        const ok = this.sealer?.rePairDevice(deviceId, expectedPubkey) ?? false;
+        if (ok)
+            this.conn.tryRecoverSealFailure();
+        return ok;
     }
     // ---------- lifecycle ----------
     start() {
@@ -564,13 +579,21 @@ export class Runtime {
         }
     }
     applyDeviceDirectory(devices) {
+        if (!this.sealer)
+            return;
         try {
-            this.sealer?.updateDevices(devices, { trustFirstUse: true });
-            for (const issue of this.sealer?.issues() ?? [])
+            this.sealer.reloadPins?.();
+        }
+        catch (err) {
+            this.log(`e2e: failed to reload device pins from disk (${errMsg(err)})`);
+        }
+        try {
+            this.sealer.updateDevices(devices, { trustFirstUse: true });
+            for (const issue of this.sealer.issues())
                 this.notify(`RP: ${issue}`, "error");
         }
         catch (err) {
-            this.notify(`RP: no se pudieron guardar las claves de dispositivos; el cifrado se rechaza y no se envía contenido en claro (${err.message})`, "error");
+            this.notify(`RP: no se pudieron guardar las claves de dispositivos; el cifrado se rechaza y no se envía contenido en claro (${errMsg(err)})`, "error");
         }
     }
     onWelcome(w) {
@@ -826,11 +849,19 @@ export class Runtime {
         const open = this.broker.openPrompts();
         if (!this.sealer || open.length === 0)
             return open;
+        if (this.sealer.issues().length > 0) {
+            try {
+                this.sealer.reloadPins?.();
+            }
+            catch (err) {
+                this.log(`e2e: failed to reload device pins from disk (${errMsg(err)})`);
+            }
+        }
         if (this.sealer.issues().length > 0 || this.sealer.awaitDirectory()) {
             this.log(`e2e: omitting ${open.length} openPrompt(s) from agent.hello until device directory is trusted`);
             return [];
         }
-        if (this.sealer.devices().length === 0)
+        if (this.sealer.pins().length === 0 && this.sealer.devices().length === 0)
             return open;
         const sealed = [];
         for (const prompt of open) {
@@ -1079,31 +1110,6 @@ export class Runtime {
             preview: preview(this.sessionId),
         };
     }
-}
-function collectSnapshotToolCallIds(entries) {
-    const ids = new Set();
-    for (const entry of entries) {
-        if (!entry.msg || typeof entry.msg !== "object")
-            continue;
-        const msg = entry.msg;
-        if (entry.kind === "tool_result" && typeof msg.toolCallId === "string" && msg.toolCallId) {
-            ids.add(msg.toolCallId);
-            continue;
-        }
-        if (entry.kind === "assistant" && Array.isArray(msg.content)) {
-            for (const block of msg.content) {
-                if (block &&
-                    typeof block === "object" &&
-                    block.type === "toolCall" &&
-                    typeof block.id === "string") {
-                    const id = block.id;
-                    if (id)
-                        ids.add(id);
-                }
-            }
-        }
-    }
-    return ids;
 }
 export function toolDetail(name, args) {
     if (!args || typeof args !== "object")

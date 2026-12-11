@@ -531,8 +531,20 @@ export async function ensureHostService(spec, run = realRun) {
             args = ["--user", "start", "rp-host"];
         }
         else if (spec.platform === "darwin") {
-            command = "launchctl";
-            args = ["kickstart", "-k", `${launchdDomain()}/${LAUNCHD_LABEL}`];
+            const domain = launchdDomain();
+            const target = `${domain}/${LAUNCHD_LABEL}`;
+            let started = await run("launchctl", ["kickstart", "-k", target]);
+            if (started.code !== 0) {
+                const plist = launchdPath(spec.home ?? os.homedir());
+                if (fs.existsSync(plist)) {
+                    await run("launchctl", ["bootstrap", domain, plist]);
+                    started = await run("launchctl", ["kickstart", "-k", target]);
+                }
+            }
+            if (started.code !== 0) {
+                throw new Error(`launchctl start failed: ${started.stderr.trim() || started.stdout.trim() || `exit code ${started.code}`}`);
+            }
+            return { action: "started", inspection };
         }
         else if (spec.platform === "win32") {
             command = "schtasks";

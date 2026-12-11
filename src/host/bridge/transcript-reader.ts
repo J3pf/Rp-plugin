@@ -1,5 +1,6 @@
 // Shared stateful transcript reader contract, bounded snapshot compaction, and inline media helpers
 // for bridged external coding agents (agy, claude, codex).
+import fs from "node:fs";
 import path from "node:path";
 import { IMAGE_MIMES, lookupInboxBlobMeta, parseMobileAttachmentPaths } from "../../extension/attachments.ts";
 import { MAX_SNAPSHOT_BYTES, SNAPSHOT_LIMIT, type SnapshotEntry } from "../../extension/snapshot.ts";
@@ -163,6 +164,44 @@ export function collectMobileAttachmentImageBlocks(
     }
   }
   return blocks;
+}
+
+export const MAX_PENDING_TOOLS = 200;
+
+/** Computes the latest activity timestamp (ms) from buffered entries, falling back to transcript file mtime. */
+export function computeLastActivityAt(entries: readonly SnapshotEntry[], transcriptPath: string): number | null {
+  if (entries.length > 0) {
+    let maxAt = 0;
+    for (const e of entries) {
+      if (typeof e.at === "number" && Number.isFinite(e.at) && e.at > maxAt) {
+        maxAt = e.at;
+      }
+    }
+    if (maxAt > 0) return maxAt;
+  }
+  try {
+    const st = fs.statSync(transcriptPath);
+    if (Number.isFinite(st.mtimeMs) && st.mtimeMs > 0) return Math.floor(st.mtimeMs);
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+/** Clones a SubagentUpdateEvent, scrubbing sensitive fields when redactContent is enabled. */
+export function cloneSubagentEvent(sub: SubagentUpdateEvent, isRedacted: boolean): SubagentUpdateEvent {
+  const copy: SubagentUpdateEvent = {
+    ...sub,
+    ...(sub.tools ? { tools: [...sub.tools] } : {}),
+    ...(sub.tokens ? { tokens: { ...sub.tokens } } : {}),
+  };
+  if (isRedacted) {
+    copy.label = "[redacted]";
+    delete copy.thinking;
+    delete copy.result;
+    delete copy.error;
+  }
+  return copy;
 }
 
 export function collectMarkdownImageBlocks(

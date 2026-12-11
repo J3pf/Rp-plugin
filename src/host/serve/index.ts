@@ -1,7 +1,9 @@
 import os from "node:os";
 import path from "node:path";
 import { configDir, expandHome } from "../../shared/platform.ts";
+import { errMsg } from "../../shared/util.ts";
 import {
+  type RelayProcessHandle,
   buildRelayConfig,
   pickFreePort,
   resolveRelayCommand,
@@ -62,6 +64,10 @@ export interface ServeOptions extends Omit<ServeSettings, "relayPath" | "relayCo
   onLog: (line: string) => void;
   /** Invoked when a quick tunnel (cloudflared) restarts with a new public URL. */
   onUrlChange?: (newUrl: string) => void;
+  /** Invoked if the embedded relay or tunnel permanently fails after startup has completed. */
+  onFatal?: (reason: string) => void;
+  /** Optional abort signal to cancel direct-mode startup mid-flight. */
+  signal?: AbortSignal;
   /** Preferred port to try first before falling back to an ephemeral port. */
   preferredPort?: number;
   /** When true (or automatically for `cloudflare-named` with `preferredPort`), fail fast if `preferredPort` is busy. */
@@ -115,33 +121,52 @@ function validateTlsPair(certRaw: string | null | undefined, keyRaw: string | nu
 }
 
 /**
- * Resolves the embedded stack settings: explicit environment overrides win over `host.json`,
+ * Resolves the embedded stack settings with strict precedence:
+ * `cli > env > host.json > defaults`,
  * and the relay data lives under the RP config directory so it survives upgrades.
  */
 export function resolveServeSettings(
   host: { serve?: ServeConfig | null },
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
+  cli?: ServeConfig | null,
 ): ServeSettings {
   const cfg = host.serve ?? {};
-  const tunnelRaw = env.RP_SERVE_TUNNEL ?? cfg.tunnel ?? "cloudflared";
+  const tunnelRaw =
+    cleanOptional(cli?.tunnel) ??
+    cleanOptional(env.RP_SERVE_TUNNEL) ??
+    cleanOptional(cfg.tunnel) ??
+    "cloudflared";
   const tunnel = String(tunnelRaw).trim().toLowerCase() as TunnelProviderName;
   if (!TUNNEL_PROVIDERS.includes(tunnel)) {
     throw new Error(`unknown serve.tunnel "${String(tunnelRaw)}" (expected ${PROVIDER_HINT})`);
   }
   const tls = validateTlsPair(
-    cleanOptional(env.RP_SERVE_TLS_CERT) ?? cleanOptional(cfg.tlsCert),
-    cleanOptional(env.RP_SERVE_TLS_KEY) ?? cleanOptional(cfg.tlsKey),
+    cleanOptional(cli?.tlsCert) ?? cleanOptional(env.RP_SERVE_TLS_CERT) ?? cleanOptional(cfg.tlsCert),
+    cleanOptional(cli?.tlsKey) ?? cleanOptional(env.RP_SERVE_TLS_KEY) ?? cleanOptional(cfg.tlsKey),
   );
-  const dataDir = env.RP_SERVE_DATA_DIR ?? cfg.dataDir ?? path.join(configDir(env, platform, os.homedir()), "direct");
+  const dataDir =
+    cleanOptional(cli?.dataDir) ??
+    cleanOptional(env.RP_SERVE_DATA_DIR) ??
+    cleanOptional(cfg.dataDir) ??
+    path.join(configDir(env, platform, os.homedir()), "direct");
   return {
     tunnel,
-    relayCommand: env.RP_SERVE_RELAY_COMMAND ?? cfg.relayCommand ?? null,
-    relayPath: cfg.relayPath ?? env.RP_SERVE_RELAY_PATH ?? env.RP_RELAY_PATH ?? null,
+    relayCommand:
+      cleanOptional(cli?.relayCommand) ??
+      cleanOptional(env.RP_SERVE_RELAY_COMMAND) ??
+      cleanOptional(cfg.relayCommand),
+    relayPath:
+      cleanOptional(cli?.relayPath) ??
+      cleanOptional(env.RP_SERVE_RELAY_PATH) ??
+      cleanOptional(env.RP_RELAY_PATH) ??
+      cleanOptional(cfg.relayPath),
     dataDir: path.resolve(dataDir),
-    lanHost: cleanOptional(env.RP_SERVE_LAN_HOST) ?? cleanOptional(cfg.lanHost),
-    tunnelToken: cleanOptional(env.RP_SERVE_TUNNEL_TOKEN) ?? cleanOptional(cfg.tunnelToken),
-    publicUrl: cleanOptional(env.RP_SERVE_PUBLIC_URL) ?? cleanOptional(cfg.publicUrl),
+    lanHost: cleanOptional(cli?.lanHost) ?? cleanOptional(env.RP_SERVE_LAN_HOST) ?? cleanOptional(cfg.lanHost),
+    tunnelToken:
+      cleanOptional(cli?.tunnelToken) ?? cleanOptional(env.RP_SERVE_TUNNEL_TOKEN) ?? cleanOptional(cfg.tunnelToken),
+    publicUrl:
+      cleanOptional(cli?.publicUrl) ?? cleanOptional(env.RP_SERVE_PUBLIC_URL) ?? cleanOptional(cfg.publicUrl),
     tlsCert: tls?.cert ?? null,
     tlsKey: tls?.key ?? null,
   };
@@ -152,17 +177,61 @@ export function resolveServeSettings(
  * then the relay as a supervised child. A failure anywhere tears the whole stack down.
  */
 export async function startServe(o: ServeOptions): Promise<ServeHandle> {
+  if (o.signal?.aborted) {
+    throw new Error("direct mode startup aborted");
+  }
   const tlsPair = validateTlsPair(o.tlsCert, o.tlsKey);
   const lanTls = o.tunnel === "lan" ? tlsPair : null;
   const listenHost = o.host ?? (o.tunnel === "lan" ? "0.0.0.0" : "127.0.0.1");
   const strictPort = o.strictPort ?? (o.tunnel === "cloudflare-named" && o.preferredPort !== undefined);
   const port = await pickFreePort(listenHost, o.preferredPort, { strictPort });
+  if (o.signal?.aborted) {
+    throw new Error("direct mode startup aborted");
+  }
   const relayConfigPath = path.join(o.dataDir, "relay.json");
+  const relayCommand = resolveRelayCommand({ relayCommand: o.relayCommand, relayPath: o.relayPath });
+  const healthUrl = `${lanTls ? "https" : "http"}://127.0.0.1:${port}/healthz`;
+
+  let currentRelay: RelayProcessHandle | null = null;
+  let stopped = false;
+  let stopPromise: Promise<void> | null = null;
+  let fatalReported = false;
+  let reloadChain: Promise<void> = Promise.resolve();
+  let tunnelRef: Awaited<ReturnType<typeof startTunnel>> | null = null;
+
+  const stop = (): Promise<void> => {
+    if (stopPromise) return stopPromise;
+    stopped = true;
+    stopPromise = (async () => {
+      await reloadChain.catch(() => {});
+      const r = currentRelay;
+      currentRelay = null;
+      try {
+        await r?.stop();
+      } finally {
+        await tunnelRef?.stop();
+      }
+    })();
+    return stopPromise;
+  };
+
+  const handleFatal = (reason: string): void => {
+    if (stopped || fatalReported) return;
+    fatalReported = true;
+    o.onLog(`serve: fatal child failure (${reason}); tearing down direct stack`);
+    void stop().finally(() => {
+      o.onFatal?.(reason);
+    });
+  };
+
   const tunnel = await startTunnel({
     provider: o.tunnel,
     localPort: port,
     onLog: o.onLog,
+    onFatal: handleFatal,
+    signal: o.signal,
     onUrlChange: (newUrl) => {
+      if (stopped) return;
       try {
         writeRelayConfig(
           relayConfigPath,
@@ -176,7 +245,33 @@ export async function startServe(o: ServeOptions): Promise<ServeHandle> {
           }),
         );
       } catch (err) {
-        o.onLog(`serve: failed to update relay.json with new tunnel URL: ${(err as Error).message}`);
+        o.onLog(`serve: failed to update relay.json with new tunnel URL: ${errMsg(err)}`);
+      }
+      // Reload the live embedded relay serialized against stop() so it advertises the rotated URL.
+      if (currentRelay && !stopped) {
+        reloadChain = reloadChain.then(async () => {
+          if (stopped) return;
+          try {
+            const prev = currentRelay;
+            currentRelay = null;
+            await prev?.stop();
+            if (stopped) return;
+            currentRelay = await startRelayProcess({
+              command: relayCommand,
+              configPath: relayConfigPath,
+              healthUrl,
+              ...(lanTls ? { tlsCertPath: lanTls.cert } : {}),
+              onLog: o.onLog,
+              onFatal: handleFatal,
+              timeoutMs: o.healthTimeoutMs,
+              env: { ...process.env, RP_SERVE_CHILD: "1" },
+            });
+          } catch (err) {
+            const detail = errMsg(err);
+            o.onLog(`serve: failed to reload embedded relay after URL change: ${detail}`);
+            handleFatal(`relay reload failed after URL change: ${detail}`);
+          }
+        });
       }
       o.onUrlChange?.(newUrl);
     },
@@ -189,9 +284,12 @@ export async function startServe(o: ServeOptions): Promise<ServeHandle> {
     publicUrl: o.publicUrl,
     tls: lanTls !== null,
   });
+  tunnelRef = tunnel;
 
-  let relay: Awaited<ReturnType<typeof startRelayProcess>>;
   try {
+    if (o.signal?.aborted) {
+      throw new Error("direct mode startup aborted");
+    }
     writeRelayConfig(
       relayConfigPath,
       buildRelayConfig({
@@ -203,12 +301,14 @@ export async function startServe(o: ServeOptions): Promise<ServeHandle> {
         logLevel: o.logLevel,
       }),
     );
-    relay = await startRelayProcess({
-      command: resolveRelayCommand({ relayCommand: o.relayCommand, relayPath: o.relayPath }),
+    currentRelay = await startRelayProcess({
+      command: relayCommand,
       configPath: relayConfigPath,
-      healthUrl: `${lanTls ? "https" : "http"}://127.0.0.1:${port}/healthz`,
+      healthUrl,
       ...(lanTls ? { tlsCertPath: lanTls.cert } : {}),
       onLog: o.onLog,
+      onFatal: handleFatal,
+      signal: o.signal,
       timeoutMs: o.healthTimeoutMs,
       env: { ...process.env, RP_SERVE_CHILD: "1" },
     });
@@ -217,7 +317,6 @@ export async function startServe(o: ServeOptions): Promise<ServeHandle> {
     throw err;
   }
 
-  let stopped = false;
   return {
     get publicUrl() {
       return tunnel.publicUrl;
@@ -228,13 +327,8 @@ export async function startServe(o: ServeOptions): Promise<ServeHandle> {
     dataDir: o.dataDir,
     relayConfigPath,
     provider: o.tunnel,
-    stopped: () => stopped,
-    stop: async () => {
-      if (stopped) return;
-      stopped = true;
-      await relay.stop();
-      await tunnel.stop();
-    },
+    stopped: () => stopped || (currentRelay?.stopped() ?? true) || tunnel.stopped(),
+    stop,
   };
 }
 

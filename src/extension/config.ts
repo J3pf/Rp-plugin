@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { configPath, defaultInboxDir } from "../shared/platform.ts";
-import { atomicWriteFileSync } from "../shared/util.ts";
+import { atomicWriteFileSync, errMsg } from "../shared/util.ts";
 
 export type GateMode = "auto-detect" | "off" | "dangerous" | "writes" | "all";
 export type DeliveryConfigMethod = "auto" | "api" | "interactive" | "herdr";
@@ -147,21 +147,33 @@ function normalizeDirect(raw: unknown): DirectConfig | null {
 export interface LoadedConfig {
   cfg: RpConfig;
   path: string;
+  /** Set when config.json exists but could not be read or parsed. */
+  error?: string;
 }
 
 /** Sync, read-only load (the extension factory must not do I/O beyond this). Applies env overrides. */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): LoadedConfig {
   const p = configPath(env, platform);
   let raw: unknown = {};
+  let error: string | undefined;
   try {
-    raw = JSON.parse(fs.readFileSync(p, "utf8"));
-  } catch {
+    const text = fs.readFileSync(p, "utf8");
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      raw = parsed;
+    } else {
+      error = "config.json root must be a JSON object";
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      error = errMsg(err);
+    }
     raw = {};
   }
   const cfg = normalizeConfig(raw);
   if (env.RP_RELAY_URL) cfg.relayUrl = env.RP_RELAY_URL;
   if (env.RP_DISABLED === "1" || env.RP_DISABLED === "true") cfg.enabled = false;
-  return { cfg, path: p };
+  return error ? { cfg, path: p, error } : { cfg, path: p };
 }
 
 /** Atomic write with 0600 permissions. Persisted file never contains env overrides applied at load. */

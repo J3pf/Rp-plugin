@@ -3,21 +3,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { NO_ROOTS_HINT, missingRoots, type HostConfig } from "./config.ts";
 import { SAFE_CONV_ID_RE, splitCommand } from "../shared/util.ts";
+import { isBlockedSecretPath, isInside } from "../shared/path-guard.ts";
 
-export { splitCommand };
+export { isBlockedSecretPath, isInside, splitCommand };
 
 export class HostError extends Error {
   constructor(public code: "bad_request" | "not_found" | "conflict" | "internal", message: string) {
     super(message);
   }
-}
-
-export function isInside(root: string, target: string, platform: NodeJS.Platform = process.platform): boolean {
-  const p = platform === "win32" ? path.win32 : path.posix;
-  const r = platform === "win32" ? root.toLowerCase() : root;
-  const t = platform === "win32" ? target.toLowerCase() : target;
-  const rel = p.relative(r, t);
-  return rel === "" || (!rel.startsWith("..") && !p.isAbsolute(rel));
 }
 
 /** Canonicalize with realpath and require the result to live under one of the roots without leaking outside existence/type. */
@@ -134,48 +127,6 @@ export function validateSessionId(id: unknown): string {
 }
 
 export const MAX_EXPORT_FILE_BYTES = 25 * 1024 * 1024;
-
-const BLOCKED_SECRET_DIRS = new Set([".ssh", ".gnupg", ".aws", ".docker", ".git", ".rp", ".pi"]);
-const BLOCKED_SECRET_EXACT = new Set([
-  ".env",
-  ".netrc",
-  ".npmrc",
-  ".pypirc",
-  ".pgpass",
-  "keystore.properties",
-  "google-services.json",
-  "googleservice-info.plist",
-  "host.json",
-  "credentials",
-  "credentials.json",
-  "secrets.json",
-  "secrets.yaml",
-  "secrets.yml",
-  "id_rsa",
-  "id_ed25519",
-  "id_ecdsa",
-  "id_dsa",
-]);
-const BLOCKED_SECRET_EXTS = new Set([".pem", ".key", ".p8", ".p12", ".pfx", ".jks", ".keystore"]);
-
-/** Returns true if any path segment or filename matches known secret, key, or VCS credential patterns. */
-export function isBlockedSecretPath(filePath: string, platform: NodeJS.Platform = process.platform): boolean {
-  const normalized = filePath.replace(/\\/g, "/");
-  const segments = normalized.split("/").filter(Boolean);
-  if (segments.length === 0) return true;
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i]!.toLowerCase();
-    if (BLOCKED_SECRET_DIRS.has(seg)) return true;
-    if (i === segments.length - 1) {
-      if (BLOCKED_SECRET_EXACT.has(seg)) return true;
-      if (seg.startsWith(".env")) return true;
-      if (/^id_(?:rsa|ed25519|ecdsa|dsa)(?:\..+)?$/.test(seg)) return true;
-      const ext = (platform === "win32" ? path.win32 : path.posix).extname(seg);
-      if (ext && BLOCKED_SECRET_EXTS.has(ext)) return true;
-    }
-  }
-  return false;
-}
 
 const EXPORT_MIME_BY_EXT: Record<string, string> = {
   ".pdf": "application/pdf",

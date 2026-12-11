@@ -195,13 +195,11 @@ describe("sealing outbound content", () => {
     expect(opener(phone, machine.pubkey, phone.keyId)(sealed.title, "prompt.open", "P1")).toBeNull();
   });
 
-  it("seals prompt.settled preview and leaves agent.event / agent.snapshot wire payloads untouched", async () => {
+  it("leaves agent.event, agent.snapshot, and prompt.resolved wire payloads untouched", async () => {
     const { sealer } = makeSealer({ devices: [device(phone, "dev-1")] });
-    const open = opener(phone, machine.pubkey, phone.keyId);
 
-    const settled = (await sealer.transform("prompt.settled", { promptId: "P1", preview: "Permitir" })) as Record<string, any>;
-    expect(settled.promptId).toBe("P1");
-    expect(open(settled.preview, "prompt.settled", "P1")).toBe("Permitir");
+    const resolvedBody = { promptId: "P1", by: "remote", answer: { confirmed: true } };
+    expect(await sealer.transform("prompt.resolved", resolvedBody)).toEqual(resolvedBody);
 
     const eventBody = { epoch: "E1", seq: 3, e: { type: "message_update", delta: "hola" } };
     expect(await sealer.transform("agent.event", eventBody)).toEqual(eventBody);
@@ -320,8 +318,8 @@ describe("unsealing inbound content (JD-01)", () => {
     ]);
   });
 
-  it("passes clear v1 user.message and prompt.answer bodies through untouched", () => {
-    const { sealer } = makeSealer({ devices: [device(phone, "dev-1")] });
+  it("passes clear v1 user.message and prompt.answer bodies through untouched when no enc1 peer is pinned", () => {
+    const { sealer } = makeSealer({ devices: [{ deviceId: "v1-phone", caps: [] }] }, [], false);
     const clearMsg = { clientMsgId: "m-clear", text: "plain hello" };
     expect(sealer.unsealInbound("user.message", clearMsg)).toBe(clearMsg);
 

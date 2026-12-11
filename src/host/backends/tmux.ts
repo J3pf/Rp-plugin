@@ -43,6 +43,11 @@ export class TmuxBackend implements Backend {
 
   async kill(rec: SpawnRecord): Promise<void> {
     if (!rec.tmuxSession) return;
-    await this.d.run("tmux", ["kill-session", "-t", rec.tmuxSession]);
+    const r = await this.d.run("tmux", ["kill-session", "-t", rec.tmuxSession]);
+    if (r.code !== 0) {
+      const msg = `${r.stderr}\n${r.stdout}`.trim();
+      if (/can't find session|no server running|session not found|not found/i.test(msg)) return;
+      throw new HostError("internal", `tmux kill-session failed: ${msg || `exit ${r.code}`}`);
+    }
   }
 }

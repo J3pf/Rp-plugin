@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { errMsg } from "../shared/util.ts";
 
 export interface RunResult {
   code: number;
@@ -33,7 +34,7 @@ export const run: Runner = (cmd, args, opts = {}) =>
         clearTimeout(killTimer);
         if (err) {
           const code = typeof (err as any).code === "number" ? (err as any).code : -1;
-          resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr || (err as Error).message) });
+          resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr || errMsg(err)) });
         } else {
           resolve({ code: 0, stdout: String(stdout), stderr: String(stderr) });
         }

@@ -59,7 +59,13 @@ export function killScript(spawnId) {
     return `Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*--rp-spawn-id ${safeId}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`;
 }
 async function killByFlag(d, spawnId) {
-    await d.run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", killScript(spawnId)]);
+    const r = await d.run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", killScript(spawnId)]);
+    if (r.code !== 0) {
+        const msg = `${r.stderr}\n${r.stdout}`.trim();
+        if (/cannot find a process|no process/i.test(msg))
+            return;
+        throw new HostError("internal", `powershell kill failed: ${msg || `exit ${r.code}`}`);
+    }
 }
 export class WindowsTerminalBackend {
     d;

@@ -67,6 +67,8 @@ export function toSnapshotEntry(entry, redact, opts) {
         case "model_change":
             return { eid, kind: "model_change", at: at(entry), msg: { provider: entry.provider, modelId: entry.modelId } };
         case "custom_message":
+            if (entry.customType === "rp-direct-qr")
+                return null;
             return {
                 eid,
                 kind: "custom",
@@ -107,4 +109,30 @@ export function buildSnapshotEntries(branch, redact, maxBytes = MAX_SNAPSHOT_BYT
     }
     picked.reverse();
     return { entries: picked, truncated };
+}
+/** Collect all toolCall/toolResult IDs present in a snapshot so subagent replay knows which finished tasks remain visible. */
+export function collectSnapshotToolCallIds(entries) {
+    const ids = new Set();
+    for (const entry of entries) {
+        if (!entry.msg || typeof entry.msg !== "object")
+            continue;
+        const msg = entry.msg;
+        if (entry.kind === "tool_result" && typeof msg.toolCallId === "string" && msg.toolCallId) {
+            ids.add(msg.toolCallId);
+            continue;
+        }
+        if (entry.kind === "assistant" && Array.isArray(msg.content)) {
+            for (const block of msg.content) {
+                if (block &&
+                    typeof block === "object" &&
+                    block.type === "toolCall" &&
+                    typeof block.id === "string") {
+                    const id = block.id;
+                    if (id)
+                        ids.add(id);
+                }
+            }
+        }
+    }
+    return ids;
 }

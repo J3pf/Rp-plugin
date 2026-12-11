@@ -1,4 +1,4 @@
-import { createHash, createPrivateKey, createPublicKey, diffieHellman, hkdfSync, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, hkdfSync, randomBytes } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 import { b64url, b64urlDecode, keyIdForPubkey } from "./identity.ts";
 
@@ -65,12 +65,10 @@ export function deriveContentKey(privateKey: KeyObject | string, peerPubkey: str
   return Buffer.from(hkdfSync("sha256", shared, salt, Buffer.from(HKDF_INFO, "utf8"), 32));
 }
 
-/** Same pair key, derived from the wire form of both sides (no private key at hand). */
+/** Alias for `sealedAad(keyId, t, id)` retained for call sites that pass a sender `keyId`. */
 export function contentKeyIdAad(keyId: string, t: string, id?: string | null): Buffer {
   return sealedAad(keyId, t, id);
 }
-
-import { createCipheriv, createDecipheriv } from "node:crypto";
 
 /** Seals a text with the pair key. `nonce` is only passed by tests that pin a vector. */
 export function sealText(key: Buffer, keyId: string, plain: string, aad: Buffer, nonce?: Buffer): Sealed {
@@ -90,8 +88,10 @@ export function openText(key: Buffer, value: SealedText, aad: Buffer): string | 
   if (!isSealed(value)) return null;
   try {
     const raw = b64urlDecode(value.c);
-    if (raw.length < 17) return null;
-    const decipher = createDecipheriv("aes-256-gcm", key, b64urlDecode(value.n));
+    if (raw.length < 16) return null;
+    const iv = b64urlDecode(value.n);
+    if (iv.length !== 12) return null;
+    const decipher = createDecipheriv("aes-256-gcm", key, iv);
     decipher.setAAD(aad);
     decipher.setAuthTag(raw.subarray(raw.length - 16));
     return Buffer.concat([decipher.update(raw.subarray(0, raw.length - 16)), decipher.final()]).toString("utf8");

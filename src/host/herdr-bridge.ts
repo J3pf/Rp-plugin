@@ -13,6 +13,7 @@ import { routeInbound, pendingAnswers } from "../extension/inbound.ts";
 import { Broker, type OpenPrompt } from "../extension/prompts/broker.ts";
 import { Classifier, promptContext } from "../extension/prompts/classify.ts";
 import { ALLOW, ALLOW_SESSION, DENY, DENY_REASON, allowKey, compilePatterns, decide } from "../extension/prompts/gate.ts";
+import { collectSnapshotToolCallIds } from "../extension/snapshot.ts";
 import { pluginVersion } from "../extension/version.ts";
 import { parseJson } from "./backends/herdr.ts";
 import { run as realRun, type Runner } from "./runner.ts";
@@ -348,7 +349,7 @@ export class BridgedAgentSession {
       );
       return [];
     }
-    if (this.sealer.devices().length === 0) return open;
+    if (this.sealer.pins().length === 0 && this.sealer.devices().length === 0) return open;
     const sealed: PromptOpen[] = [];
     for (const prompt of open) {
       try {
@@ -1565,8 +1566,10 @@ export class BridgedAgentSession {
     const plan = buildAskQuestionKeystrokePlan(spec, answer, questionOffset);
     if (!plan || !this.info.paneId) {
       this.d.onLog?.(`[${this.agentId}] rejected malformed or undeliverable ask_question answer`);
+      this.activeAskQuestion = null;
       this.broker.ack(prompt.id, false);
       this.broker.close(prompt);
+      this.broker.resolved(prompt, "cancelled", null);
       return;
     }
 
@@ -2039,6 +2042,7 @@ export class HerdrAgentBridge {
             this.o.onLog?.(`multiplexer agent list failed: ${failedSummary.join("; ")}`);
           }
         }
+        this.expireIdleGateSessions(Date.now());
         return;
       }
       this.consecutiveListFailures = 0;
@@ -2155,6 +2159,8 @@ export class HerdrAgentBridge {
         }
       }
 
+      this.expireIdleGateSessions(now, seenKeys);
+
       // Retire any session persisted from a previous rp-host run that is no longer present in its multiplexer
       for (const [key, persisted] of this.persistedSessions.entries()) {
         const persistedAdapter = persisted.adapterName ?? "herdr";
@@ -2172,6 +2178,33 @@ export class HerdrAgentBridge {
     }
   }
 
+  /**
+   * Idle-expires on-demand gate-created sessions even when their multiplexer adapter is unavailable
+   * (e.g. `herdr` not running), preventing unbounded BridgedAgentSession leaks.
+   */
+  private expireIdleGateSessions(now: number, seenKeys?: Set<string>): void {
+    const idleTtlMs = 10 * 60 * 1000;
+    for (const [key, createdAt] of this.gateCreatedAt.entries()) {
+      if (seenKeys?.has(key)) {
+        this.gateCreatedAt.delete(key);
+        continue;
+      }
+      const session = this.sessionsByKey.get(key);
+      if (!session) {
+        this.gateCreatedAt.delete(key);
+        continue;
+      }
+      if (session.broker.openCount > 0) continue;
+      if (now - createdAt >= idleTtlMs) {
+        session.closeFromHerdr("pane_closed");
+        this.sessionsByKey.delete(key);
+        this.missingPolls.delete(key);
+        this.gateCreatedAt.delete(key);
+        this.persistedSessions.delete(key);
+      }
+    }
+  }
+
   private async handleGateApprovalRequest(
     req: GateSocketRequest,
     signal: AbortSignal,
@@ -2179,24 +2212,56 @@ export class HerdrAgentBridge {
     const { conversationId, paneId, command } = req;
     const rawKey = sanitizeIdPart(conversationId);
     let session = this.sessionsByKey.get(rawKey);
+    let matchedKey: string | null = session ? rawKey : null;
     if (!session) {
       for (const adapter of this.adapters) {
-        const candidate = this.sessionsByKey.get(this.sessionMapKey(adapter.name, rawKey));
+        const mapKey = this.sessionMapKey(adapter.name, rawKey);
+        const candidate = this.sessionsByKey.get(mapKey);
         if (candidate) {
           session = candidate;
+          matchedKey = mapKey;
           break;
         }
       }
     }
     if (!session && paneId) {
-      for (const existing of this.sessionsByKey.values()) {
+      for (const [mapKey, existing] of this.sessionsByKey.entries()) {
         if (existing.paneId === paneId) {
           session = existing;
+          matchedKey = mapKey;
           break;
         }
       }
     }
+    if (session && matchedKey && this.gateCreatedAt.has(matchedKey)) {
+      this.gateCreatedAt.set(matchedKey, Date.now());
+    }
     if (!session) {
+      const maxSessions = 128;
+      if (this.sessionsByKey.size >= maxSessions) {
+        this.expireIdleGateSessions(Date.now());
+        if (this.sessionsByKey.size >= maxSessions) {
+          // Evict oldest idle gate-created session to enforce bounded memory.
+          let oldestKey: string | null = null;
+          let oldestTs = Infinity;
+          for (const [k, ts] of this.gateCreatedAt.entries()) {
+            const candidate = this.sessionsByKey.get(k);
+            if (candidate && candidate.broker.openCount === 0 && ts < oldestTs) {
+              oldestTs = ts;
+              oldestKey = k;
+            }
+          }
+          if (oldestKey) {
+            this.sessionsByKey.get(oldestKey)?.closeFromHerdr("pane_closed");
+            this.sessionsByKey.delete(oldestKey);
+            this.missingPolls.delete(oldestKey);
+            this.gateCreatedAt.delete(oldestKey);
+            this.persistedSessions.delete(oldestKey);
+          } else {
+            return { decision: "ask", reason: "RP: demasiadas sesiones activas en bridge; confirmar en terminal" };
+          }
+        }
+      }
       const adapter =
         (paneId.startsWith("block:") ? this.adapterByName.get("rex") : undefined) ??
         this.adapterByName.get("herdr") ??
@@ -2286,19 +2351,4 @@ export class HerdrAgentBridge {
     }
     return ports;
   }
-}
-
-function collectSnapshotToolCallIds(entries: { kind: string; msg?: unknown }[]): Set<string> {
-  const ids = new Set<string>();
-  for (const entry of entries) {
-    if (entry.kind !== "assistant") continue;
-    const content = entry.msg && typeof entry.msg === "object" ? (entry.msg as any).content : null;
-    if (!Array.isArray(content)) continue;
-    for (const block of content) {
-      if (block && typeof block === "object" && (block as any).type === "toolCall" && typeof (block as any).id === "string") {
-        ids.add((block as any).id);
-      }
-    }
-  }
-  return ids;
 }

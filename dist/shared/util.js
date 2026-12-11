@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,9 +15,9 @@ export function stripAnsi(s) {
 export function atomicWriteFileSync(filePath, content, mode = 0o600) {
     const dir = path.dirname(filePath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const tmp = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    const tmp = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
     try {
-        fs.writeFileSync(tmp, content, { mode });
+        fs.writeFileSync(tmp, content, { mode, flag: "wx" });
         try {
             fs.chmodSync(tmp, mode);
         }
@@ -185,12 +185,38 @@ export class LruMap extends Map {
         return this;
     }
 }
+/** Splits a command line without invoking a shell, honouring single and double quotes. */
 export function splitCommand(command) {
     const out = [];
-    const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
-    let m;
-    while ((m = re.exec(command)))
-        out.push(m[1] ?? m[2] ?? m[3]);
+    let current = "";
+    let quote = null;
+    let started = false;
+    for (const ch of command.trim()) {
+        if (quote) {
+            if (ch === quote)
+                quote = null;
+            else
+                current += ch;
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            started = true;
+            continue;
+        }
+        if (/\s/.test(ch)) {
+            if (started) {
+                out.push(current);
+                current = "";
+                started = false;
+            }
+            continue;
+        }
+        current += ch;
+        started = true;
+    }
+    if (started)
+        out.push(current);
     return out;
 }
 export function safeUser() {

@@ -11,7 +11,7 @@ import { AGY_CLAUDE_CONTEXT_WINDOW, AGY_CONTEXT_WINDOW, AGY_GEMINI_CONTEXT_WINDO
 import { AGY_TAIL_WINDOW_BYTES, MODEL_CHANGE_RE, inferAgyHomeFromTranscriptPath, readTailBuffer, resolveAgyTranscriptPath, } from "./bridge/agy-paths.js";
 import { readAgySessionModel } from "./bridge/external-metadata.js";
 import { isAgyAskQuestionToolName, parseAgyAskQuestionArgs, } from "./bridge/agy-ask-question.js";
-import { attachUploadedMediaToEntries, buildBoundedTranscriptSnapshot, } from "./bridge/transcript-reader.js";
+import { MAX_PENDING_TOOLS, attachUploadedMediaToEntries, buildBoundedTranscriptSnapshot, cloneSubagentEvent, computeLastActivityAt, } from "./bridge/transcript-reader.js";
 import { isInside } from "./validate.js";
 export { AGY_CLAUDE_CONTEXT_WINDOW, AGY_CONTEXT_WINDOW, AGY_GEMINI_CONTEXT_WINDOW, AGY_GPT_OSS_CONTEXT_WINDOW, AGY_TAIL_WINDOW_BYTES, MODEL_CHANGE_RE, extractAgyUserText, extractSessionTopic, inferAgyHomeFromTranscriptPath, normalizeAgyToolCall, normalizeAgyToolCalls, parseAgyArgs, readTailBuffer, resolveAgyContextWindow, resolveAgyTranscriptPath, summarizeAgyToolTask, };
 const MAX_SUBAGENTS = 100;
@@ -168,18 +168,7 @@ export class AgyTranscriptReader {
         return Array.from(this.subagents.values(), (sub) => this.cloneSubagent(sub, isRedacted));
     }
     cloneSubagent(sub, isRedacted = this.redact()) {
-        const copy = {
-            ...sub,
-            ...(sub.tools ? { tools: [...sub.tools] } : {}),
-            ...(sub.tokens ? { tokens: { ...sub.tokens } } : {}),
-        };
-        if (isRedacted) {
-            copy.label = "[redacted]";
-            delete copy.thinking;
-            delete copy.result;
-            delete copy.error;
-        }
-        return copy;
+        return cloneSubagentEvent(sub, isRedacted);
     }
     getSessionTopic() {
         if (this.redact())
@@ -235,25 +224,7 @@ export class AgyTranscriptReader {
     }
     /** Return the timestamp (ms) of the most recent conversation entry, or the transcript file mtime. */
     getLastActivityAt() {
-        if (this.entries.length > 0) {
-            let maxAt = 0;
-            for (const e of this.entries) {
-                if (typeof e.at === "number" && Number.isFinite(e.at) && e.at > maxAt) {
-                    maxAt = e.at;
-                }
-            }
-            if (maxAt > 0)
-                return maxAt;
-        }
-        try {
-            const st = fs.statSync(this.transcriptPath);
-            if (Number.isFinite(st.mtimeMs) && st.mtimeMs > 0)
-                return Math.floor(st.mtimeMs);
-        }
-        catch {
-            /* ignore */
-        }
-        return null;
+        return computeLastActivityAt(this.entries, this.transcriptPath);
     }
     /** Load or refresh the transcript from disk and return the current snapshot (capped by count and byte budget). */
     readSnapshot() {
@@ -970,6 +941,9 @@ export class AgyTranscriptReader {
                 ...(subagentIds.length > 0 ? { subagentIds } : {}),
                 ...(askQuestionSpec ? { askQuestionSpec } : {}),
             });
+            while (this.pendingTools.length > MAX_PENDING_TOOLS) {
+                this.pendingTools.shift();
+            }
             for (const norm of norms) {
                 outEvents.push({
                     type: "tool_execution_start",

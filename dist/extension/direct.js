@@ -2,12 +2,12 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { b64url } from "../shared/e2e/identity.js";
+import { b64url, loadOrCreateMachineIdentity } from "../shared/e2e/identity.js";
 import { machineKeyPath } from "../shared/platform.js";
-import { loadOrCreateMachineIdentity } from "../shared/e2e/identity.js";
+import { atomicWriteFileSync } from "../shared/util.js";
 import { resolveRelayCommand, splitCommand } from "../host/serve/relay.js";
 import { startServe } from "../host/serve/index.js";
-import { pairMachine as defaultPairMachine } from "./commands.js";
+import { pairMachine as defaultPairMachine } from "./pair.js";
 /**
  * `rp://pair?u=&c=&k=&f=&n=` — v2 adds the endpoint kind and the fingerprint.
  * A relay pairing keeps the v1 shape so old readers stay compatible.
@@ -44,22 +44,16 @@ function readStoredMachine(file) {
     }
 }
 function writeStoredMachine(file, value) {
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-    try {
-        fs.chmodSync(tmp, 0o600);
-    }
-    catch {
-        /* Windows: ACLs inherit from the user profile */
-    }
-    fs.renameSync(tmp, file);
+    atomicWriteFileSync(file, `${JSON.stringify(value, null, 2)}\n`, 0o600);
 }
 /**
  * Direct mode bring-up: tunnel + embedded relay, this PC paired against it, and a v2 pairing
  * QR for the phone. Every failure after the stack is up tears the stack down.
  */
 export async function startDirectMode(req) {
+    if (req.signal?.aborted) {
+        throw new Error("direct mode startup aborted");
+    }
     const deps = req.deps ?? {};
     const configPath = path.join(req.dataDir, "relay.json");
     const identity = loadOrCreateMachineIdentity(req.keyPath ?? machineKeyPath()).identity;
@@ -81,13 +75,19 @@ export async function startDirectMode(req) {
         dataDir: req.dataDir,
         onLog: req.onLog,
         ...(req.onUrlChange ? { onUrlChange: req.onUrlChange } : {}),
+        ...(req.onFatal ? { onFatal: req.onFatal } : {}),
+        ...(req.signal ? { signal: req.signal } : {}),
     });
     const localUrl = serve.tls ? serve.publicUrl : `http://127.0.0.1:${serve.port}`;
     try {
+        if (req.signal?.aborted)
+            throw new Error("direct mode startup aborted");
         let stored = readStoredMachine(path.join(req.dataDir, MACHINE_FILE));
         const machinePaired = stored === null;
         if (!stored) {
             const issued = await cli(["pair", "machine", "--json", "--name", req.name ?? hostname, "--context", req.context ?? "personal"], configPath);
+            if (req.signal?.aborted)
+                throw new Error("direct mode startup aborted");
             if (issued.code !== 0)
                 throw new Error(`could not create the machine pairing code: ${(issued.stderr || issued.stdout).trim() || `exit ${issued.code}`}`);
             const code = parseJson(issued.stdout)?.code;
@@ -99,6 +99,8 @@ export async function startDirectMode(req) {
                 context: req.context,
                 pubkey: identity.pubkey,
             });
+            if (req.signal?.aborted)
+                throw new Error("direct mode startup aborted");
             stored = {
                 v: 1,
                 machineId: result.machineId,
@@ -110,6 +112,8 @@ export async function startDirectMode(req) {
             writeStoredMachine(path.join(req.dataDir, MACHINE_FILE), stored);
         }
         const device = await cli(["pair", "device", "--json"], configPath);
+        if (req.signal?.aborted)
+            throw new Error("direct mode startup aborted");
         if (device.code !== 0)
             throw new Error(`could not create the device pairing code: ${(device.stderr || device.stdout).trim() || `exit ${device.code}`}`);
         const deviceCode = parseJson(device.stdout)?.code;
@@ -123,6 +127,8 @@ export async function startDirectMode(req) {
             name: req.name ?? hostname,
         });
         const painted = await cli(["qr", uri], configPath);
+        if (req.signal?.aborted)
+            throw new Error("direct mode startup aborted");
         if (painted.code !== 0)
             throw new Error(`could not render the pairing QR: ${(painted.stderr || painted.stdout).trim() || `exit ${painted.code}`}`);
         return {
@@ -160,6 +166,31 @@ function parseJson(text) {
 export { b64url, splitCommand };
 /** The live direct-mode stack of this session, so `/rp off` and `/rp unpair` can tear it down. */
 let activeDirect = null;
+let activeStartup = null;
+let directGen = 0;
+/** Registers an in-flight direct-mode startup so `stopActiveDirect()` can cancel and await it safely. */
+export function beginDirectStartup() {
+    const gen = ++directGen;
+    const ac = new AbortController();
+    let resolveDone;
+    const done = new Promise((r) => {
+        resolveDone = r;
+    });
+    const entry = { gen, ac, done };
+    activeStartup = entry;
+    return {
+        gen,
+        signal: ac.signal,
+        finish: () => {
+            if (activeStartup === entry)
+                activeStartup = null;
+            resolveDone();
+        },
+    };
+}
+export function isDirectGenCurrent(gen) {
+    return gen === directGen;
+}
 export function setActiveDirect(run) {
     activeDirect = run;
 }
@@ -167,6 +198,13 @@ export function getActiveDirect() {
     return activeDirect;
 }
 export async function stopActiveDirect() {
+    directGen++;
+    const startup = activeStartup;
+    if (startup) {
+        activeStartup = null;
+        startup.ac.abort();
+        await startup.done;
+    }
     const run = activeDirect;
     activeDirect = null;
     await run?.stop();

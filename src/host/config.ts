@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { atomicWriteFileSync } from "../shared/util.ts";
+import { atomicWriteFileSync, errMsg } from "../shared/util.ts";
 import { expandHome, hostConfigPath } from "../shared/platform.ts";
 import { type ServeConfig, TUNNEL_PROVIDERS } from "./serve/index.ts";
 
@@ -126,12 +126,23 @@ export function missingRoots(cfg: HostConfig): boolean {
 }
 
 function readRawHostConfig(p: string): Record<string, unknown> {
+  let text: string;
   try {
-    const raw = JSON.parse(fs.readFileSync(p, "utf8"));
-    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-  } catch {
-    return {};
+    text = fs.readFileSync(p, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return {};
+    throw new Error(`could not read host.json at ${p} (${errMsg(err)}); refusing to overwrite it`);
   }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`host.json at ${p} is malformed JSON (${errMsg(err)}); refusing to overwrite it`);
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`host.json at ${p} must be a JSON object; refusing to overwrite it`);
+  }
+  return raw as Record<string, unknown>;
 }
 
 function writeRawHostConfig(p: string, raw: Record<string, unknown>): void {
@@ -175,12 +186,45 @@ export function removeRoot(p: string, dir: string, home?: string): string[] {
   return roots.map((r) => path.resolve(expandHome(r, home)));
 }
 
-export function loadHostConfig(env: NodeJS.ProcessEnv = process.env): { cfg: HostConfig; path: string; exists: boolean } {
+export function loadHostConfig(env: NodeJS.ProcessEnv = process.env): {
+  cfg: HostConfig;
+  path: string;
+  exists: boolean;
+  error?: string;
+} {
   const p = hostConfigPath(env);
+  let text: string;
   try {
-    return { cfg: withDetectedRoots(normalizeHostConfig(JSON.parse(fs.readFileSync(p, "utf8")))), path: p, exists: true };
-  } catch {
-    return { cfg: withDetectedRoots(normalizeHostConfig({})), path: p, exists: false };
+    text = fs.readFileSync(p, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { cfg: withDetectedRoots(normalizeHostConfig({})), path: p, exists: false };
+    }
+    return {
+      cfg: withDetectedRoots(normalizeHostConfig({})),
+      path: p,
+      exists: true,
+      error: `could not read host.json (${errMsg(err)})`,
+    };
+  }
+  try {
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {
+        cfg: withDetectedRoots(normalizeHostConfig({})),
+        path: p,
+        exists: true,
+        error: "host.json root must be a JSON object",
+      };
+    }
+    return { cfg: withDetectedRoots(normalizeHostConfig(parsed)), path: p, exists: true };
+  } catch (err) {
+    return {
+      cfg: withDetectedRoots(normalizeHostConfig({})),
+      path: p,
+      exists: true,
+      error: `malformed host.json (${errMsg(err)})`,
+    };
   }
 }
 
@@ -191,6 +235,7 @@ export function writeDefaultHostConfig(p: string): void {
     launchers: DEFAULT_HOST_CONFIG.launchers,
     defaultLauncher: DEFAULT_HOST_CONFIG.defaultLauncher,
     herdrSession: null,
+    rexServer: null,
     quotaEnabled: DEFAULT_HOST_CONFIG.quotaEnabled,
     quotaCommand: DEFAULT_HOST_CONFIG.quotaCommand,
     quotaIntervalSec: DEFAULT_HOST_CONFIG.quotaIntervalSec,

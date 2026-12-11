@@ -8,7 +8,7 @@ import { loadConfig, resolveInboxDir } from "../extension/config.ts";
 import { expandHome } from "../shared/platform.ts";
 // Only the serve stack is imported eagerly: `parseServeArgs` validates against `TUNNEL_PROVIDERS` at
 // module scope. Every other host module stays lazy (`await import`) exactly as `origin/main` wrote it.
-import { type ServeHandle, TUNNEL_PROVIDERS, resolveServeSettings, startServe } from "./serve/index.ts";
+import { type ServeConfig, type ServeHandle, TUNNEL_PROVIDERS, resolveServeSettings, startServe } from "./serve/index.ts";
 
 const HELP = `rp-host — create Pi agents from the RP phone app
 
@@ -16,11 +16,13 @@ Usage: rp-host <command>
   run         Connect to the relay and serve spawn requests (default)
   serve       Direct mode: run an embedded relay behind a tunnel and print its public URL
               --tunnel <cloudflared|cloudflare-named|tailscale|tailscale-serve|lan|none>   tunnel provider (default from host.json)
+              --funnel                                alias for --tunnel tailscale
+              --no-tunnel                             alias for --tunnel none (loopback only)
               --port <port>                           preferred port for the embedded relay
               --host <lan-ip>                         explicit LAN IP/hostname for --tunnel lan (binds 0.0.0.0; HTTP by default, HTTPS with --tls-cert/--tls-key)
               --tls-cert <pem>                        TLS certificate PEM path for --tunnel lan HTTPS (or RP_SERVE_TLS_CERT)
               --tls-key <pem>                         TLS private key PEM path for --tunnel lan HTTPS (or RP_SERVE_TLS_KEY)
-              --tunnel-token <token>                  Cloudflare named tunnel token (or RP_SERVE_TUNNEL_TOKEN)
+              --tunnel-token <token>                  Cloudflare named tunnel token (prefer RP_SERVE_TUNNEL_TOKEN env var)
               --public-url <https://...>              permanent HTTPS public URL for --tunnel cloudflare-named (or RP_SERVE_PUBLIC_URL)
               --data-dir <path>                       where the embedded relay keeps its data
               --relay-command <cmd>                   how to launch the relay (default: rp-relay)
@@ -134,18 +136,6 @@ export interface MainDeps {
   waitForStop: () => Promise<void>;
 }
 
-function waitForStopSignal(): Promise<void> {
-  return new Promise<void>((resolve) => {
-    const done = () => {
-      process.off("SIGINT", done);
-      process.off("SIGTERM", done);
-      resolve();
-    };
-    process.on("SIGINT", done);
-    process.on("SIGTERM", done);
-  });
-}
-
 /** Parses `serve` flags; an unknown tunnel provider fails with the accepted list. */
 export function parseServeArgs(argv: string[]): {
   tunnel?: string;
@@ -179,8 +169,8 @@ export function parseServeArgs(argv: string[]): {
       if (!v) throw new Error(`${flag} requires a value`);
       return v;
     };
-    if (flag === "--tunnel" || flag === "--no-tunnel") {
-      const tunnel = flag === "--no-tunnel" ? "none" : value();
+    if (flag === "--tunnel" || flag === "--no-tunnel" || flag === "--funnel") {
+      const tunnel = flag === "--no-tunnel" ? "none" : flag === "--funnel" ? "tailscale" : value();
       const normalized = tunnel.trim().toLowerCase();
       if (!TUNNEL_PROVIDERS.includes(normalized as (typeof TUNNEL_PROVIDERS)[number])) {
         throw new Error(`unknown tunnel \"${tunnel}\" (expected ${TUNNEL_PROVIDERS.join(", ")})`);
@@ -229,46 +219,100 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
       return;
     case "serve": {
       const flags = parseServeArgs(argv.slice(1));
+      if (flags.tunnelToken) {
+        console.error(
+          "[rp-host] warning: passing --tunnel-token via CLI argv exposes it in process listings; prefer RP_SERVE_TUNNEL_TOKEN env var",
+        );
+      }
       // Lazy, like every other host-config reader in this file: `origin/main` made those imports runtime-only.
       const { loadHostConfig } = await import("./config.ts");
-      const { cfg } = loadHostConfig();
-      const effectiveEnv: NodeJS.ProcessEnv = {
-        ...process.env,
-        ...(flags.tunnel ? { RP_SERVE_TUNNEL: flags.tunnel } : {}),
-        ...(flags.tlsCert ? { RP_SERVE_TLS_CERT: flags.tlsCert } : {}),
-        ...(flags.tlsKey ? { RP_SERVE_TLS_KEY: flags.tlsKey } : {}),
+      const { cfg, error: hostCfgError } = loadHostConfig();
+      if (hostCfgError) {
+        console.error(`[rp-host] warning: ${hostCfgError}; continuing with defaults and CLI/env overrides`);
+      }
+      const cliServe: ServeConfig = {
+        ...(flags.tunnel ? { tunnel: flags.tunnel as ServeConfig["tunnel"] } : {}),
+        ...(flags.relayCommand ? { relayCommand: flags.relayCommand } : {}),
+        ...(flags.relayPath ? { relayPath: flags.relayPath } : {}),
+        ...(flags.dataDir ? { dataDir: flags.dataDir } : {}),
+        ...(flags.host ? { lanHost: flags.host } : {}),
+        ...(flags.tunnelToken ? { tunnelToken: flags.tunnelToken } : {}),
+        ...(flags.publicUrl ? { publicUrl: flags.publicUrl } : {}),
+        ...(flags.tlsCert ? { tlsCert: flags.tlsCert } : {}),
+        ...(flags.tlsKey ? { tlsKey: flags.tlsKey } : {}),
       };
-      let settings = resolveServeSettings(
-        {
-          serve: {
-            tunnel: (flags.tunnel ?? cfg.serve.tunnel) as typeof cfg.serve.tunnel,
-            relayCommand: flags.relayCommand ?? cfg.serve.relayCommand,
-            relayPath: flags.relayPath ?? cfg.serve.relayPath,
-            dataDir: flags.dataDir ?? cfg.serve.dataDir,
-            lanHost: flags.host ?? cfg.serve.lanHost,
-            tunnelToken: flags.tunnelToken ?? cfg.serve.tunnelToken,
-            publicUrl: flags.publicUrl ?? cfg.serve.publicUrl,
-            tlsCert: flags.tlsCert ?? cfg.serve.tlsCert,
-            tlsKey: flags.tlsKey ?? cfg.serve.tlsKey,
-          },
-        },
-        effectiveEnv,
-        process.platform,
-      );
-      if (flags.tunnel) settings = { ...settings, tunnel: flags.tunnel as typeof settings.tunnel };
-      if (flags.host) settings = { ...settings, lanHost: flags.host.trim() || settings.lanHost };
-      if (flags.tunnelToken) settings = { ...settings, tunnelToken: flags.tunnelToken.trim() || settings.tunnelToken };
-      if (flags.publicUrl) settings = { ...settings, publicUrl: flags.publicUrl.trim() || settings.publicUrl };
-      const runServe = deps.startServe ?? startServe;
-      const serve: ServeHandle = await runServe({
-        ...settings,
-        ...(flags.port !== undefined ? { preferredPort: flags.port, strictPort: true } : {}),
-        onLog: (m) => console.error(`[rp-host] ${m}`),
+      const settings = resolveServeSettings({ serve: cfg.serve }, process.env, process.platform, cliServe);
+
+      const startupAc = new AbortController();
+      let stopSignalResolved = false;
+      let resolveStopSignal!: () => void;
+      const signalWait = new Promise<void>((resolve) => {
+        resolveStopSignal = () => {
+          if (stopSignalResolved) return;
+          stopSignalResolved = true;
+          resolve();
+        };
       });
-      // Machine-readable readiness line: the extension parses it to paint the pairing QR (T6).
-      console.log(JSON.stringify({ publicUrl: serve.publicUrl, port: serve.port, dataDir: serve.dataDir, tunnel: serve.provider }));
-      await (deps.waitForStop ?? waitForStopSignal)();
-      await serve.stop();
+      const onStopSignal = () => {
+        startupAc.abort();
+        resolveStopSignal();
+      };
+      // Attach signal handlers BEFORE starting children so mid-flight SIGINT/SIGTERM tears down cleanly.
+      if (!deps.waitForStop) {
+        process.on("SIGINT", onStopSignal);
+        process.on("SIGTERM", onStopSignal);
+      }
+
+      let fatalReason: string | null = null;
+      let resolveFatal!: () => void;
+      const fatalWait = new Promise<void>((resolve) => {
+        resolveFatal = resolve;
+      });
+      let serveRef: ServeHandle | null = null;
+
+      try {
+        const runServe = deps.startServe ?? startServe;
+        const serve: ServeHandle = await runServe({
+          ...settings,
+          ...(flags.port !== undefined ? { preferredPort: flags.port, strictPort: true } : {}),
+          onLog: (m) => console.error(`[rp-host] ${m}`),
+          onUrlChange: (newUrl) => {
+            if (!serveRef) return;
+            console.log(
+              JSON.stringify({
+                publicUrl: newUrl,
+                port: serveRef.port,
+                dataDir: serveRef.dataDir,
+                tunnel: serveRef.provider,
+                urlChanged: true,
+              }),
+            );
+          },
+          onFatal: (reason) => {
+            fatalReason = reason;
+            console.error(`[rp-host] fatal: ${reason}`);
+            resolveFatal();
+          },
+          signal: startupAc.signal,
+        });
+        serveRef = serve;
+        if (startupAc.signal.aborted) {
+          await serve.stop();
+          return;
+        }
+        // Machine-readable readiness line: the extension parses it to paint the pairing QR (T6).
+        console.log(JSON.stringify({ publicUrl: serve.publicUrl, port: serve.port, dataDir: serve.dataDir, tunnel: serve.provider }));
+        await Promise.race([deps.waitForStop ? deps.waitForStop() : signalWait, fatalWait]);
+        await serve.stop();
+        if (fatalReason) {
+          process.exitCode = 1;
+        }
+      } finally {
+        if (!deps.waitForStop) {
+          process.off("SIGINT", onStopSignal);
+          process.off("SIGTERM", onStopSignal);
+        }
+      }
       return;
     }
     case "agy-hook": {
@@ -293,7 +337,10 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
     }
     case "init": {
       const { loadHostConfig, writeDefaultHostConfig } = await import("./config.ts");
-      const { path: p, exists } = loadHostConfig();
+      const { path: p, exists, error } = loadHostConfig();
+      if (error) {
+        throw new Error(`refusing to overwrite ${p}: ${error}`);
+      }
       if (exists) console.log(`already exists: ${p}`);
       else {
         writeDefaultHostConfig(p);
@@ -428,8 +475,10 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
         import("./runner.ts"),
         import("./manager.ts"),
       ]);
-      const { cfg: host, path: hp, exists } = loadHostConfig();
-      if (!exists) {
+      const { cfg: host, path: hp, exists, error: hostCfgError } = loadHostConfig();
+      if (hostCfgError) {
+        console.error(`[rp-host] warning: ${hostCfgError}; refusing to overwrite ${hp}`);
+      } else if (!exists) {
         try {
           writeDefaultHostConfig(hp);
           fs.chmodSync(hp, 0o600);
@@ -454,6 +503,8 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
           if (rec.backend === "herdr" || rec.backend === "rex") void bridge?.triggerPoll();
         },
       });
+      let stopping = false;
+      let stop = (_exitCode = 0) => {};
       const conn = new HostConnection({
         relayUrl: cfg.relayUrl,
         machineId: cfg.machineId,
@@ -465,6 +516,10 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
         resolveTerminalAdapter: (backend) => bridge?.getAdapter(backend) ?? null,
         getActiveDevPorts: () => bridge?.getActiveDevPorts() ?? new Set<number>(),
         onLog: (m) => console.error(`[rp-host] ${m}`),
+        onFatal: (code, reason) => {
+          console.error(`[rp-host] fatal host connection error (${code}): ${reason}; exiting`);
+          stop(1);
+        },
       });
       bridge = new HerdrAgentBridge({
         relayUrl: cfg.relayUrl,
@@ -478,11 +533,7 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
         ],
         onLog: (m) => console.error(`[rp-host] ${m}`),
       });
-      conn.start();
-      bridge.start();
-      console.error(`[rp-host] running (roots: ${host.roots.join(", ")})`);
-      let stopping = false;
-      const stop = () => {
+      stop = (exitCode = 0) => {
         if (stopping) return;
         stopping = true;
         clearTimeout(inboxInitialTimer);
@@ -490,11 +541,15 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
         bridge?.stop();
         conn.stop();
         // Allow a brief flush window for final close/agent.closed frames before exit.
-        const exitTimer = setTimeout(() => process.exit(0), 80);
+        const exitTimer = setTimeout(() => process.exit(exitCode), 80);
         exitTimer.unref?.();
       };
-      process.on("SIGINT", stop);
-      process.on("SIGTERM", stop);
+      conn.start();
+      bridge.start();
+      console.error(`[rp-host] running (roots: ${host.roots.join(", ")})`);
+      const onSig = () => stop(0);
+      process.on("SIGINT", onSig);
+      process.on("SIGTERM", onSig);
       await new Promise(() => {});
       return;
     }

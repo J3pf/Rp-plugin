@@ -72,7 +72,12 @@ export function killScript(spawnId: string): string {
 }
 
 async function killByFlag(d: BackendDeps, spawnId: string): Promise<void> {
-  await d.run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", killScript(spawnId)]);
+  const r = await d.run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", killScript(spawnId)]);
+  if (r.code !== 0) {
+    const msg = `${r.stderr}\n${r.stdout}`.trim();
+    if (/cannot find a process|no process/i.test(msg)) return;
+    throw new HostError("internal", `powershell kill failed: ${msg || `exit ${r.code}`}`);
+  }
 }
 
 export class WindowsTerminalBackend implements Backend {

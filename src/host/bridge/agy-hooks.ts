@@ -7,7 +7,7 @@ import path from "node:path";
 import type { RpConfig } from "../../extension/config.ts";
 import { compilePatterns, decide } from "../../extension/prompts/gate.ts";
 import { configDir } from "../../shared/platform.ts";
-import { atomicWriteFileSync, safeUser } from "../../shared/util.ts";
+import { atomicWriteFileSync, errMsg, safeUser } from "../../shared/util.ts";
 import { parseAgyArgs } from "./agy-normalize.ts";
 
 export const AGY_GATE_SOCKET_TIMEOUT_MS = 300_000;
@@ -245,11 +245,25 @@ export function installAgyHooks(
 ): string {
   const hooksFile = path.join(home, ".gemini", "config", "hooks.json");
   let current: Record<string, unknown> = {};
+  let rawText: string | null = null;
   try {
-    current = JSON.parse(fs.readFileSync(hooksFile, "utf8"));
-    if (!current || typeof current !== "object" || Array.isArray(current)) current = {};
-  } catch {
-    current = {};
+    rawText = fs.readFileSync(hooksFile, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw new Error(`could not read ${hooksFile} (${errMsg(err)}); refusing to overwrite it`);
+    }
+  }
+  if (rawText !== null && rawText.trim().length > 0) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (err) {
+      throw new Error(`${hooksFile} is malformed JSON (${errMsg(err)}); refusing to overwrite it`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`${hooksFile} must be a JSON object; refusing to overwrite it`);
+    }
+    current = parsed as Record<string, unknown>;
   }
 
   const hookCommand = formatHookCommand(nodePath, scriptPath, "agy-hook", platform);

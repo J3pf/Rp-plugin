@@ -15,10 +15,12 @@ import {
 import type { ContextUsageInfo } from "./bridge/agy-paths.ts";
 import { CODEX_DEFAULT_WINDOW } from "./bridge/external-metadata.ts";
 import {
+  MAX_PENDING_TOOLS,
   attachUploadedMediaToEntries,
   buildBoundedTranscriptSnapshot,
   collectMarkdownImageBlocks,
   collectMobileAttachmentImageBlocks,
+  computeLastActivityAt,
   type AgentTranscriptReader,
   type TranscriptMediaOptions,
   type TranscriptReaderSnapshot,
@@ -353,22 +355,7 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
   }
 
   getLastActivityAt(): number | null {
-    if (this.entries.length > 0) {
-      let maxAt = 0;
-      for (const e of this.entries) {
-        if (typeof e.at === "number" && Number.isFinite(e.at) && e.at > maxAt) {
-          maxAt = e.at;
-        }
-      }
-      if (maxAt > 0) return maxAt;
-    }
-    try {
-      const st = fs.statSync(this.transcriptPath);
-      if (Number.isFinite(st.mtimeMs) && st.mtimeMs > 0) return Math.floor(st.mtimeMs);
-    } catch {
-      /* ignore */
-    }
-    return null;
+    return computeLastActivityAt(this.entries, this.transcriptPath);
   }
 
   readSnapshot(): TranscriptReaderSnapshot {
@@ -600,12 +587,18 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
         ...(this.lastUsage ? { usage: { ...this.lastUsage } } : {}),
       };
       this.entries.push({ eid, kind: "assistant", at, msg });
+      this.pendingTools.delete(norm.toolCallId);
       this.pendingTools.set(norm.toolCallId, {
         toolCallId: norm.toolCallId,
         name: norm.name,
         args: norm.args,
         at,
       });
+      while (this.pendingTools.size > MAX_PENDING_TOOLS) {
+        const oldest = this.pendingTools.keys().next().value;
+        if (!oldest) break;
+        this.pendingTools.delete(oldest);
+      }
 
       if (!isRedacted) {
         outEvents.push({ type: "message_end", message: msg });

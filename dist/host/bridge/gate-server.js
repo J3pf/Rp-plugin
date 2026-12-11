@@ -6,12 +6,15 @@ import { SAFE_CONV_ID_RE, errMsg } from "../../shared/util.js";
 import { validatePaneId } from "../validate.js";
 import { AGY_GATE_SOCKET_TIMEOUT_MS, GATE_MAX_LINE_BYTES, probeUnixSocketAlive, signGatePayload, verifyGateSignature, } from "./agy-hooks.js";
 const GATE_MAX_CONNECTIONS = 64;
+const GATE_BIND_RETRY_DELAYS_MS = [150, 300, 600, 1_200, 2_000];
 export class AgyGateServer {
     opts;
     _server = null;
     _ownsSocket = false;
     socketIno = null;
     clientSockets = new Set();
+    retryTimer = null;
+    bindAttempt = 0;
     stopped = false;
     constructor(opts) {
         this.opts = opts;
@@ -23,6 +26,30 @@ export class AgyGateServer {
         return this._ownsSocket;
     }
     start() {
+        this.stopped = false;
+        this.bindAttempt = 0;
+        this.attemptStart();
+    }
+    scheduleRetry(reason) {
+        if (this.stopped)
+            return;
+        if (this.bindAttempt >= GATE_BIND_RETRY_DELAYS_MS.length) {
+            this.opts.onLog?.(`${reason}; giving up after ${this.bindAttempt} retries`);
+            return;
+        }
+        const delay = GATE_BIND_RETRY_DELAYS_MS[this.bindAttempt++];
+        this.opts.onLog?.(`${reason}; retrying in ${delay}ms (attempt ${this.bindAttempt}/${GATE_BIND_RETRY_DELAYS_MS.length})`);
+        if (this.retryTimer)
+            clearTimeout(this.retryTimer);
+        this.retryTimer = setTimeout(() => {
+            this.retryTimer = null;
+            this.attemptStart();
+        }, delay);
+        this.retryTimer.unref?.();
+    }
+    attemptStart() {
+        if (this.stopped)
+            return;
         try {
             if (process.platform !== "win32") {
                 const sockDir = path.dirname(this.opts.sockPath);
@@ -38,7 +65,7 @@ export class AgyGateServer {
                         if (this.stopped)
                             return;
                         if (alive) {
-                            this.opts.onLog?.(`gate socket already held by another live process: ${this.opts.sockPath}`);
+                            this.scheduleRetry(`gate socket already held by another live process: ${this.opts.sockPath}`);
                             return;
                         }
                         try {
@@ -60,6 +87,10 @@ export class AgyGateServer {
     }
     stop() {
         this.stopped = true;
+        if (this.retryTimer) {
+            clearTimeout(this.retryTimer);
+            this.retryTimer = null;
+        }
         if (this._server) {
             try {
                 this._server.close();
@@ -151,7 +182,22 @@ export class AgyGateServer {
             });
         });
         server.maxConnections = GATE_MAX_CONNECTIONS;
-        server.on("error", (e) => this.opts.onLog?.(`gate socket error: ${errMsg(e)}`));
+        server.on("error", (e) => {
+            const code = e?.code;
+            if (code === "EADDRINUSE" && !this.stopped && !this._ownsSocket) {
+                if (this._server === server)
+                    this._server = null;
+                try {
+                    server.close();
+                }
+                catch {
+                    /* ignore */
+                }
+                this.scheduleRetry(`gate socket EADDRINUSE: ${this.opts.sockPath}`);
+                return;
+            }
+            this.opts.onLog?.(`gate socket error: ${errMsg(e)}`);
+        });
         server.listen(this.opts.sockPath, () => {
             if (this.stopped) {
                 try {

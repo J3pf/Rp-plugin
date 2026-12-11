@@ -59,8 +59,11 @@ import {
   type PendingAgyAskQuestion,
 } from "./bridge/agy-ask-question.ts";
 import {
+  MAX_PENDING_TOOLS,
   attachUploadedMediaToEntries,
   buildBoundedTranscriptSnapshot,
+  cloneSubagentEvent,
+  computeLastActivityAt,
   type AgentTranscriptReader,
   type TranscriptMediaOptions,
 } from "./bridge/transcript-reader.ts";
@@ -307,18 +310,7 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
   }
 
   private cloneSubagent(sub: SubagentUpdateEvent, isRedacted = this.redact()): SubagentUpdateEvent {
-    const copy: SubagentUpdateEvent = {
-      ...sub,
-      ...(sub.tools ? { tools: [...sub.tools] } : {}),
-      ...(sub.tokens ? { tokens: { ...sub.tokens } } : {}),
-    };
-    if (isRedacted) {
-      copy.label = "[redacted]";
-      delete copy.thinking;
-      delete copy.result;
-      delete copy.error;
-    }
-    return copy;
+    return cloneSubagentEvent(sub, isRedacted);
   }
 
   getSessionTopic(): string | null {
@@ -376,22 +368,7 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
 
   /** Return the timestamp (ms) of the most recent conversation entry, or the transcript file mtime. */
   getLastActivityAt(): number | null {
-    if (this.entries.length > 0) {
-      let maxAt = 0;
-      for (const e of this.entries) {
-        if (typeof e.at === "number" && Number.isFinite(e.at) && e.at > maxAt) {
-          maxAt = e.at;
-        }
-      }
-      if (maxAt > 0) return maxAt;
-    }
-    try {
-      const st = fs.statSync(this.transcriptPath);
-      if (Number.isFinite(st.mtimeMs) && st.mtimeMs > 0) return Math.floor(st.mtimeMs);
-    } catch {
-      /* ignore */
-    }
-    return null;
+    return computeLastActivityAt(this.entries, this.transcriptPath);
   }
 
   /** Load or refresh the transcript from disk and return the current snapshot (capped by count and byte budget). */
@@ -1167,6 +1144,9 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
         ...(subagentIds.length > 0 ? { subagentIds } : {}),
         ...(askQuestionSpec ? { askQuestionSpec } : {}),
       });
+      while (this.pendingTools.length > MAX_PENDING_TOOLS) {
+        this.pendingTools.shift();
+      }
       for (const norm of norms) {
         outEvents.push({
           type: "tool_execution_start",

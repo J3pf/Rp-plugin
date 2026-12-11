@@ -82,7 +82,12 @@ export class RexBackend implements Backend {
 
   async kill(rec: SpawnRecord): Promise<void> {
     if (!rec.rex?.sessionId) return;
-    await this.d.run("rex", [...this.serverArgs(), "kill", rec.rex.sessionId]);
+    const r = await this.d.run("rex", [...this.serverArgs(), "kill", rec.rex.sessionId]);
+    if (r.code !== 0) {
+      const msg = `${r.stderr}\n${r.stdout}`.trim();
+      if (/not found|no session|no such session|already exited|does not exist/i.test(msg)) return;
+      throw new HostError("internal", `rex kill failed: ${msg || `exit ${r.code}`}`);
+    }
   }
 
   async closeBlock(blockId: string): Promise<{ ok: boolean; error: string | null }> {

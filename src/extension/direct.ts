@@ -2,13 +2,13 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { b64url } from "../shared/e2e/identity.ts";
+import { b64url, loadOrCreateMachineIdentity } from "../shared/e2e/identity.ts";
 import { machineKeyPath } from "../shared/platform.ts";
-import { loadOrCreateMachineIdentity } from "../shared/e2e/identity.ts";
+import { atomicWriteFileSync } from "../shared/util.ts";
 import { resolveRelayCommand, splitCommand } from "../host/serve/relay.ts";
 import { type ServeHandle, type ServeOptions, startServe } from "../host/serve/index.ts";
 import type { TunnelProviderName } from "../host/serve/tunnel.ts";
-import { pairMachine as defaultPairMachine } from "./commands.ts";
+import { pairMachine as defaultPairMachine } from "./pair.ts";
 
 export type EndpointKind = "relay" | "direct";
 
@@ -75,6 +75,10 @@ export interface DirectRequest {
   onLog: (line: string) => void;
   /** Invoked when a quick tunnel restarts and receives a new public URL. */
   onUrlChange?: (newUrl: string) => void;
+  /** Invoked if the embedded relay or tunnel permanently fails after startup has completed. */
+  onFatal?: (reason: string) => void;
+  /** Optional abort signal to cancel startup mid-flight. */
+  signal?: AbortSignal;
   deps?: DirectDeps;
 }
 
@@ -135,15 +139,7 @@ function readStoredMachine(file: string): StoredMachine | null {
 }
 
 function writeStoredMachine(file: string, value: StoredMachine): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-  try {
-    fs.chmodSync(tmp, 0o600);
-  } catch {
-    /* Windows: ACLs inherit from the user profile */
-  }
-  fs.renameSync(tmp, file);
+  atomicWriteFileSync(file, `${JSON.stringify(value, null, 2)}\n`, 0o600);
 }
 
 /**
@@ -151,6 +147,9 @@ function writeStoredMachine(file: string, value: StoredMachine): void {
  * QR for the phone. Every failure after the stack is up tears the stack down.
  */
 export async function startDirectMode(req: DirectRequest): Promise<DirectRun> {
+  if (req.signal?.aborted) {
+    throw new Error("direct mode startup aborted");
+  }
   const deps = req.deps ?? {};
   const configPath = path.join(req.dataDir, "relay.json");
   const identity = loadOrCreateMachineIdentity(req.keyPath ?? machineKeyPath()).identity;
@@ -173,14 +172,18 @@ export async function startDirectMode(req: DirectRequest): Promise<DirectRun> {
     dataDir: req.dataDir,
     onLog: req.onLog,
     ...(req.onUrlChange ? { onUrlChange: req.onUrlChange } : {}),
+    ...(req.onFatal ? { onFatal: req.onFatal } : {}),
+    ...(req.signal ? { signal: req.signal } : {}),
   });
   const localUrl = serve.tls ? serve.publicUrl : `http://127.0.0.1:${serve.port}`;
 
   try {
+    if (req.signal?.aborted) throw new Error("direct mode startup aborted");
     let stored = readStoredMachine(path.join(req.dataDir, MACHINE_FILE));
     const machinePaired = stored === null;
     if (!stored) {
       const issued = await cli(["pair", "machine", "--json", "--name", req.name ?? hostname, "--context", req.context ?? "personal"], configPath);
+      if (req.signal?.aborted) throw new Error("direct mode startup aborted");
       if (issued.code !== 0) throw new Error(`could not create the machine pairing code: ${(issued.stderr || issued.stdout).trim() || `exit ${issued.code}`}`);
       const code = parseJson<{ code?: string }>(issued.stdout)?.code;
       if (!code) throw new Error(`the relay CLI did not return a pairing code: ${issued.stdout.trim()}`);
@@ -191,6 +194,7 @@ export async function startDirectMode(req: DirectRequest): Promise<DirectRun> {
         context: req.context,
         pubkey: identity.pubkey,
       });
+      if (req.signal?.aborted) throw new Error("direct mode startup aborted");
       stored = {
         v: 1,
         machineId: result.machineId,
@@ -203,6 +207,7 @@ export async function startDirectMode(req: DirectRequest): Promise<DirectRun> {
     }
 
     const device = await cli(["pair", "device", "--json"], configPath);
+    if (req.signal?.aborted) throw new Error("direct mode startup aborted");
     if (device.code !== 0) throw new Error(`could not create the device pairing code: ${(device.stderr || device.stdout).trim() || `exit ${device.code}`}`);
     const deviceCode = parseJson<{ code?: string }>(device.stdout)?.code;
     if (!deviceCode) throw new Error(`the relay CLI did not return a device code: ${device.stdout.trim()}`);
@@ -216,6 +221,7 @@ export async function startDirectMode(req: DirectRequest): Promise<DirectRun> {
     });
 
     const painted = await cli(["qr", uri], configPath);
+    if (req.signal?.aborted) throw new Error("direct mode startup aborted");
     if (painted.code !== 0) throw new Error(`could not render the pairing QR: ${(painted.stderr || painted.stdout).trim() || `exit ${painted.code}`}`);
 
     return {
@@ -254,6 +260,32 @@ export { b64url, splitCommand };
 
 /** The live direct-mode stack of this session, so `/rp off` and `/rp unpair` can tear it down. */
 let activeDirect: { publicUrl: string; stop: () => Promise<void> } | null = null;
+let activeStartup: { gen: number; ac: AbortController; done: Promise<void> } | null = null;
+let directGen = 0;
+
+/** Registers an in-flight direct-mode startup so `stopActiveDirect()` can cancel and await it safely. */
+export function beginDirectStartup(): { gen: number; signal: AbortSignal; finish: () => void } {
+  const gen = ++directGen;
+  const ac = new AbortController();
+  let resolveDone!: () => void;
+  const done = new Promise<void>((r) => {
+    resolveDone = r;
+  });
+  const entry = { gen, ac, done };
+  activeStartup = entry;
+  return {
+    gen,
+    signal: ac.signal,
+    finish: () => {
+      if (activeStartup === entry) activeStartup = null;
+      resolveDone();
+    },
+  };
+}
+
+export function isDirectGenCurrent(gen: number): boolean {
+  return gen === directGen;
+}
 
 export function setActiveDirect(run: { publicUrl: string; stop: () => Promise<void> } | null): void {
   activeDirect = run;
@@ -264,6 +296,13 @@ export function getActiveDirect(): { publicUrl: string; stop: () => Promise<void
 }
 
 export async function stopActiveDirect(): Promise<void> {
+  directGen++;
+  const startup = activeStartup;
+  if (startup) {
+    activeStartup = null;
+    startup.ac.abort();
+    await startup.done;
+  }
   const run = activeDirect;
   activeDirect = null;
   await run?.stop();

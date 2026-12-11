@@ -75,7 +75,13 @@ export class RexBackend {
     async kill(rec) {
         if (!rec.rex?.sessionId)
             return;
-        await this.d.run("rex", [...this.serverArgs(), "kill", rec.rex.sessionId]);
+        const r = await this.d.run("rex", [...this.serverArgs(), "kill", rec.rex.sessionId]);
+        if (r.code !== 0) {
+            const msg = `${r.stderr}\n${r.stdout}`.trim();
+            if (/not found|no session|no such session|already exited|does not exist/i.test(msg))
+                return;
+            throw new HostError("internal", `rex kill failed: ${msg || `exit ${r.code}`}`);
+        }
     }
     async closeBlock(blockId) {
         const r = await this.d.run("rex", [...this.serverArgs(), "block", "close", "--", blockId]);

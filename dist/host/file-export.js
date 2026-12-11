@@ -138,6 +138,11 @@ async function streamMultipartUpload(url, token, agent, fd, filename, mime, maxB
                     mime: typeof json.mime === "string" ? json.mime : mime,
                 });
             });
+            res.on("close", () => {
+                if (!res.complete) {
+                    done(new HostError("internal", "file upload response closed prematurely"));
+                }
+            });
             res.on("error", (err) => done(new HostError("internal", err.message)));
         });
         const timer = setTimeout(() => {

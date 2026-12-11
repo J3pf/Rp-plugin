@@ -6,6 +6,7 @@ const DEFAULT_RESTART = {
     maxAttempts: 5,
     resetAfterMs: 30_000,
 };
+const MAX_LINE_BUFFER_BYTES = 64 * 1024;
 /**
  * Supervises one long-lived child process: line-oriented logging, restart with exponential backoff,
  * a hard attempt limit, and deterministic shutdown. Used for the embedded relay and the tunnel.
@@ -20,8 +21,9 @@ export class ChildSupervisor {
     attempts = 0;
     startedAt = 0;
     restartTimer = null;
-    exitWaiters = [];
     lineWaiters = [];
+    lastFatal = null;
+    stopPromise = null;
     exitPromise;
     resolveExit;
     constructor(spec) {
@@ -56,6 +58,10 @@ export class ChildSupervisor {
     }
     /** Resolves with the first output line (stdout or stderr) accepted by `match`. */
     waitForLine(match, timeoutMs = 30_000) {
+        if (this.lastFatal)
+            return Promise.reject(this.lastFatal);
+        if (this.stopped)
+            return Promise.reject(new Error(`${this.spec.name}: stopped`));
         return new Promise((resolve, reject) => {
             const waiter = {
                 match,
@@ -74,8 +80,14 @@ export class ChildSupervisor {
             this.lineWaiters.push(waiter);
         });
     }
-    async stop() {
+    stop() {
+        if (this.stopPromise)
+            return this.stopPromise;
         this.stopped = true;
+        this.stopPromise = this.doStop();
+        return this.stopPromise;
+    }
+    async doStop() {
         if (this.restartTimer) {
             clearTimeout(this.restartTimer);
             this.restartTimer = null;
@@ -156,7 +168,6 @@ export class ChildSupervisor {
             this.spec.onLog(`${this.spec.name}: exited (${signal ?? `code ${code}`})`);
             if (!this.stopped)
                 this.scheduleRestart(code, signal, ranFor);
-            this.flushExitWaiters();
         });
     }
     scheduleRestart(code, signal, ranFor) {
@@ -195,6 +206,10 @@ export class ChildSupervisor {
                 this.emitLine(raw);
                 index = buffer.search(/\r?\n/);
             }
+            if (buffer.length > MAX_LINE_BUFFER_BYTES) {
+                this.emitLine(buffer.slice(0, MAX_LINE_BUFFER_BYTES));
+                buffer = "";
+            }
         });
         stream.on("end", () => {
             if (buffer.trim())
@@ -213,8 +228,10 @@ export class ChildSupervisor {
     }
     reportFatal(reason) {
         const text = `${this.spec.name}: ${reason}`;
+        const err = new Error(text);
+        this.lastFatal = err;
         this.spec.onLog(text);
-        this.rejectLineWaiters(new Error(text));
+        this.rejectLineWaiters(err);
         this.resolveExitOnce();
         this.spec.onFatal?.(text);
     }
@@ -223,12 +240,7 @@ export class ChildSupervisor {
             waiter.reject(err);
         this.lineWaiters = [];
     }
-    flushExitWaiters() {
-        for (const resolve of this.exitWaiters.splice(0))
-            resolve();
-    }
     resolveExitOnce() {
-        this.exitWaiters = [];
         this.resolveExit();
     }
 }

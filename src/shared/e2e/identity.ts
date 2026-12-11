@@ -1,6 +1,7 @@
 import { createHash, createPublicKey, generateKeyPairSync } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { atomicWriteFileSync } from "../util.ts";
 
 /** base64url without padding: the encoding used on the wire for every key and nonce. */
 export function b64url(buf: Buffer): string {
@@ -88,23 +89,28 @@ function parseDevicePins(value: unknown, keyPath: string): DevicePin[] {
 }
 
 function writeStoredKey(keyPath: string, stored: StoredKey): void {
-  fs.mkdirSync(path.dirname(keyPath), { recursive: true, mode: 0o700 });
-  const tmp = `${keyPath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(stored, null, 2)}\n`, { mode: 0o600 });
-  try {
-    fs.chmodSync(tmp, 0o600);
-  } catch {
-    /* Windows: ACLs inherit from the user profile */
-  }
-  fs.renameSync(tmp, keyPath);
+  atomicWriteFileSync(keyPath, `${JSON.stringify(stored, null, 2)}\n`, 0o600);
 }
 
-function createPinWriter(keyPath: string, keyId: string): (pins: DevicePin[]) => void {
+function createPinWriter(keyPath: string, keyId: string, initialPins: DevicePin[]): (pins: DevicePin[]) => void {
+  let knownIds = new Set(initialPins.map((pin) => pin.deviceId));
   return (pins) => {
     const current = readStoredKey(keyPath);
     const currentKeyId = keyIdForPubkey(spkiFromPrivateKey(current.privateKeyPem));
     if (currentKeyId !== keyId) throw new Error(`machine key at ${keyPath} changed; refusing to save device pins`);
-    const devicePins = parseDevicePins(pins, keyPath);
+    const incoming = parseDevicePins(pins, keyPath);
+    // Preserve pins concurrently added by sibling processes that this caller had not observed yet.
+    const merged = new Map<string, DevicePin>();
+    for (const existing of current.devicePins ?? []) {
+      if (!knownIds.has(existing.deviceId)) {
+        merged.set(existing.deviceId, existing);
+      }
+    }
+    for (const pin of incoming) {
+      merged.set(pin.deviceId, pin);
+    }
+    const devicePins = [...merged.values()];
+    knownIds = new Set(devicePins.map((pin) => pin.deviceId));
     writeStoredKey(keyPath, { ...current, devicePins });
   };
 }
@@ -113,6 +119,24 @@ function createPinWriter(keyPath: string, keyId: string): (pins: DevicePin[]) =>
 export function readDevicePins(keyPath: string): DevicePin[] {
   if (!fs.existsSync(keyPath)) return [];
   return readStoredKey(keyPath).devicePins ?? [];
+}
+
+function loadExistingMachineIdentity(keyPath: string): {
+  identity: MachineIdentity;
+  created: false;
+  devicePins: DevicePin[];
+  saveDevicePins(pins: DevicePin[]): void;
+} {
+  const stored = readStoredKey(keyPath);
+  const pubkey = spkiFromPrivateKey(stored.privateKeyPem);
+  const identity = { pubkey, keyId: keyIdForPubkey(pubkey), privateKeyPem: stored.privateKeyPem };
+  const devicePins = stored.devicePins ?? [];
+  return {
+    identity,
+    created: false,
+    devicePins,
+    saveDevicePins: createPinWriter(keyPath, identity.keyId, devicePins),
+  };
 }
 
 /**
@@ -127,19 +151,24 @@ export function loadOrCreateMachineIdentity(keyPath: string): {
   saveDevicePins(pins: DevicePin[]): void;
 } {
   if (fs.existsSync(keyPath)) {
-    const stored = readStoredKey(keyPath);
-    const pubkey = spkiFromPrivateKey(stored.privateKeyPem);
-    const identity = { pubkey, keyId: keyIdForPubkey(pubkey), privateKeyPem: stored.privateKeyPem };
-    return {
-      identity,
-      created: false,
-      devicePins: stored.devicePins ?? [],
-      saveDevicePins: createPinWriter(keyPath, identity.keyId),
-    };
+    return loadExistingMachineIdentity(keyPath);
   }
 
   const identity = generateMachineIdentity();
   const stored: StoredKey = { v: 1, created: new Date().toISOString(), privateKeyPem: identity.privateKeyPem, devicePins: [] };
-  writeStoredKey(keyPath, stored);
-  return { identity, created: true, devicePins: [], saveDevicePins: createPinWriter(keyPath, identity.keyId) };
+  fs.mkdirSync(path.dirname(keyPath), { recursive: true, mode: 0o700 });
+  try {
+    fs.writeFileSync(keyPath, `${JSON.stringify(stored, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    try {
+      fs.chmodSync(keyPath, 0o600);
+    } catch {
+      /* Windows: ACLs inherit from the user profile */
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+      return loadExistingMachineIdentity(keyPath);
+    }
+    throw err;
+  }
+  return { identity, created: true, devicePins: [], saveDevicePins: createPinWriter(keyPath, identity.keyId, []) };
 }

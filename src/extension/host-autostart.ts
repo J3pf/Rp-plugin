@@ -12,7 +12,7 @@ const AUTOSTART_STAMP_FILENAME = "host-check.stamp";
 type AutostartConfig = Pick<RpConfig, "hostAutostart" | "machineToken" | "relayUrl"> & { enabled?: boolean };
 type FlagReader = { getFlag(name: string): boolean | string | undefined };
 
-let lastAutostartCheckAt: number | undefined;
+const lastAutostartCheckByStamp = new Map<string, number>();
 const writtenStampPaths = new Set<string>();
 
 function logError(...args: unknown[]): void {
@@ -61,19 +61,20 @@ export function shouldCheckHostAutostart(
   if (pi.getFlag("rp-no-auto-host") || pi.getFlag("rp-off")) return false;
   if (!Boolean(cfg.machineToken && cfg.relayUrl)) return false;
   if (env.RP_NO_AUTO_HOST === "1" || env.RP_DISABLED === "1") return false;
-  if (lastAutostartCheckAt !== undefined && now >= lastAutostartCheckAt && now - lastAutostartCheckAt < AUTOSTART_COOLDOWN_MS) {
+  const resolvedStamp = stampPath ?? path.join(configDir(env), AUTOSTART_STAMP_FILENAME);
+  const lastCheckAt = lastAutostartCheckByStamp.get(resolvedStamp);
+  if (lastCheckAt !== undefined && now >= lastCheckAt && now - lastCheckAt < AUTOSTART_COOLDOWN_MS) {
     return false;
   }
 
-  const resolvedStamp = stampPath ?? path.join(configDir(env), AUTOSTART_STAMP_FILENAME);
   const stampTs = readStampTimestamp(resolvedStamp);
   if (stampTs !== null && stampTs <= now && now - stampTs < AUTOSTART_COOLDOWN_MS) {
-    lastAutostartCheckAt = stampTs;
+    lastAutostartCheckByStamp.set(resolvedStamp, stampTs);
     return false;
   }
 
   // Reserve the cooldown before starting asynchronous work so concurrent sessions/processes cannot race.
-  lastAutostartCheckAt = now;
+  lastAutostartCheckByStamp.set(resolvedStamp, now);
   writeStampTimestamp(resolvedStamp, now);
   return true;
 }
@@ -127,7 +128,7 @@ export async function ensureHostAutostart(options: EnsureHostAutostartOptions): 
 }
 
 export function resetAutostartCooldownForTests(): void {
-  lastAutostartCheckAt = undefined;
+  lastAutostartCheckByStamp.clear();
   for (const p of writtenStampPaths) {
     try {
       fs.rmSync(p, { force: true });

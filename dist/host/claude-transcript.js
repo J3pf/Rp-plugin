@@ -1,14 +1,11 @@
-// Claude Code stateful JSONL transcript reader for RemotePi.
-import fs from "node:fs";
 import { LIMITS, truncateJsonValue } from "../extension/forwarder.js";
 import { MAX_SNAPSHOT_BYTES, SNAPSHOT_LIMIT } from "../extension/snapshot.js";
 import { LruSet, safeDurationMs, truncateBytes } from "../shared/util.js";
 import { extractSessionTopic, readTranscriptChunk, summarizeAgyToolTask, toNonNegInt, } from "./bridge/agy-normalize.js";
 import { resolveClaudeContextWindow } from "./bridge/external-metadata.js";
-import { attachUploadedMediaToEntries, buildBoundedTranscriptSnapshot, collectMarkdownImageBlocks, collectMobileAttachmentImageBlocks, } from "./bridge/transcript-reader.js";
+import { MAX_PENDING_TOOLS, attachUploadedMediaToEntries, buildBoundedTranscriptSnapshot, cloneSubagentEvent, collectMarkdownImageBlocks, collectMobileAttachmentImageBlocks, computeLastActivityAt, } from "./bridge/transcript-reader.js";
 const MAX_SUBAGENTS = 100;
 const MAX_SUBAGENT_RESULT_BYTES = 4096;
-const MAX_PENDING_TOOLS = 200;
 const MAX_SEEN_IDS = 8192;
 const IGNORED_ENTRY_TYPES = new Set([
     "queue-operation",
@@ -256,25 +253,7 @@ export class ClaudeTranscriptReader {
         return [];
     }
     getLastActivityAt() {
-        if (this.entries.length > 0) {
-            let maxAt = 0;
-            for (const e of this.entries) {
-                if (typeof e.at === "number" && Number.isFinite(e.at) && e.at > maxAt) {
-                    maxAt = e.at;
-                }
-            }
-            if (maxAt > 0)
-                return maxAt;
-        }
-        try {
-            const st = fs.statSync(this.transcriptPath);
-            if (Number.isFinite(st.mtimeMs) && st.mtimeMs > 0)
-                return Math.floor(st.mtimeMs);
-        }
-        catch {
-            /* ignore */
-        }
-        return null;
+        return computeLastActivityAt(this.entries, this.transcriptPath);
     }
     readSnapshot() {
         const events = this.pollNewEvents();
@@ -654,18 +633,7 @@ export class ClaudeTranscriptReader {
         }
     }
     cloneSubagent(sub, isRedacted = this.redact()) {
-        const copy = {
-            ...sub,
-            ...(sub.tools ? { tools: [...sub.tools] } : {}),
-            ...(sub.tokens ? { tokens: { ...sub.tokens } } : {}),
-        };
-        if (isRedacted) {
-            copy.label = "[redacted]";
-            delete copy.thinking;
-            delete copy.result;
-            delete copy.error;
-        }
-        return copy;
+        return cloneSubagentEvent(sub, isRedacted);
     }
     setSubagent(taskId, sub) {
         this.subagents.set(taskId, sub);

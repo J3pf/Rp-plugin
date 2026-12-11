@@ -12,6 +12,7 @@ import { routeInbound, pendingAnswers } from "../extension/inbound.js";
 import { Broker } from "../extension/prompts/broker.js";
 import { Classifier, promptContext } from "../extension/prompts/classify.js";
 import { ALLOW, ALLOW_SESSION, DENY, DENY_REASON, allowKey, compilePatterns, decide } from "../extension/prompts/gate.js";
+import { collectSnapshotToolCallIds } from "../extension/snapshot.js";
 import { pluginVersion } from "../extension/version.js";
 import { run as realRun } from "./runner.js";
 import { AgyTranscriptReader, resolveAgyTranscriptPath } from "./agy-transcript.js";
@@ -246,7 +247,7 @@ export class BridgedAgentSession {
             this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] e2e: omitting ${open.length} openPrompt(s) from agent.hello until device directory is trusted`);
             return [];
         }
-        if (this.sealer.devices().length === 0)
+        if (this.sealer.pins().length === 0 && this.sealer.devices().length === 0)
             return open;
         const sealed = [];
         for (const prompt of open) {
@@ -1401,8 +1402,10 @@ export class BridgedAgentSession {
         const plan = buildAskQuestionKeystrokePlan(spec, answer, questionOffset);
         if (!plan || !this.info.paneId) {
             this.d.onLog?.(`[${this.agentId}] rejected malformed or undeliverable ask_question answer`);
+            this.activeAskQuestion = null;
             this.broker.ack(prompt.id, false);
             this.broker.close(prompt);
+            this.broker.resolved(prompt, "cancelled", null);
             return;
         }
         const cancelled = answer.cancelled === true;
@@ -1860,6 +1863,7 @@ export class HerdrAgentBridge {
                         this.o.onLog?.(`multiplexer agent list failed: ${failedSummary.join("; ")}`);
                     }
                 }
+                this.expireIdleGateSessions(Date.now());
                 return;
             }
             this.consecutiveListFailures = 0;
@@ -1972,6 +1976,7 @@ export class HerdrAgentBridge {
                     this.missingPolls.set(key, misses);
                 }
             }
+            this.expireIdleGateSessions(now, seenKeys);
             // Retire any session persisted from a previous rp-host run that is no longer present in its multiplexer
             for (const [key, persisted] of this.persistedSessions.entries()) {
                 const persistedAdapter = persisted.adapterName ?? "herdr";
@@ -1989,28 +1994,88 @@ export class HerdrAgentBridge {
             this.o.onLog?.(`herdr bridge poll error: ${errMsg(e)}`);
         }
     }
+    /**
+     * Idle-expires on-demand gate-created sessions even when their multiplexer adapter is unavailable
+     * (e.g. `herdr` not running), preventing unbounded BridgedAgentSession leaks.
+     */
+    expireIdleGateSessions(now, seenKeys) {
+        const idleTtlMs = 10 * 60 * 1000;
+        for (const [key, createdAt] of this.gateCreatedAt.entries()) {
+            if (seenKeys?.has(key)) {
+                this.gateCreatedAt.delete(key);
+                continue;
+            }
+            const session = this.sessionsByKey.get(key);
+            if (!session) {
+                this.gateCreatedAt.delete(key);
+                continue;
+            }
+            if (session.broker.openCount > 0)
+                continue;
+            if (now - createdAt >= idleTtlMs) {
+                session.closeFromHerdr("pane_closed");
+                this.sessionsByKey.delete(key);
+                this.missingPolls.delete(key);
+                this.gateCreatedAt.delete(key);
+                this.persistedSessions.delete(key);
+            }
+        }
+    }
     async handleGateApprovalRequest(req, signal) {
         const { conversationId, paneId, command } = req;
         const rawKey = sanitizeIdPart(conversationId);
         let session = this.sessionsByKey.get(rawKey);
+        let matchedKey = session ? rawKey : null;
         if (!session) {
             for (const adapter of this.adapters) {
-                const candidate = this.sessionsByKey.get(this.sessionMapKey(adapter.name, rawKey));
+                const mapKey = this.sessionMapKey(adapter.name, rawKey);
+                const candidate = this.sessionsByKey.get(mapKey);
                 if (candidate) {
                     session = candidate;
+                    matchedKey = mapKey;
                     break;
                 }
             }
         }
         if (!session && paneId) {
-            for (const existing of this.sessionsByKey.values()) {
+            for (const [mapKey, existing] of this.sessionsByKey.entries()) {
                 if (existing.paneId === paneId) {
                     session = existing;
+                    matchedKey = mapKey;
                     break;
                 }
             }
         }
+        if (session && matchedKey && this.gateCreatedAt.has(matchedKey)) {
+            this.gateCreatedAt.set(matchedKey, Date.now());
+        }
         if (!session) {
+            const maxSessions = 128;
+            if (this.sessionsByKey.size >= maxSessions) {
+                this.expireIdleGateSessions(Date.now());
+                if (this.sessionsByKey.size >= maxSessions) {
+                    // Evict oldest idle gate-created session to enforce bounded memory.
+                    let oldestKey = null;
+                    let oldestTs = Infinity;
+                    for (const [k, ts] of this.gateCreatedAt.entries()) {
+                        const candidate = this.sessionsByKey.get(k);
+                        if (candidate && candidate.broker.openCount === 0 && ts < oldestTs) {
+                            oldestTs = ts;
+                            oldestKey = k;
+                        }
+                    }
+                    if (oldestKey) {
+                        this.sessionsByKey.get(oldestKey)?.closeFromHerdr("pane_closed");
+                        this.sessionsByKey.delete(oldestKey);
+                        this.missingPolls.delete(oldestKey);
+                        this.gateCreatedAt.delete(oldestKey);
+                        this.persistedSessions.delete(oldestKey);
+                    }
+                    else {
+                        return { decision: "ask", reason: "RP: demasiadas sesiones activas en bridge; confirmar en terminal" };
+                    }
+                }
+            }
             const adapter = (paneId.startsWith("block:") ? this.adapterByName.get("rex") : undefined) ??
                 this.adapterByName.get("herdr") ??
                 this.adapters[0];
@@ -2093,20 +2158,4 @@ export class HerdrAgentBridge {
         }
         return ports;
     }
-}
-function collectSnapshotToolCallIds(entries) {
-    const ids = new Set();
-    for (const entry of entries) {
-        if (entry.kind !== "assistant")
-            continue;
-        const content = entry.msg && typeof entry.msg === "object" ? entry.msg.content : null;
-        if (!Array.isArray(content))
-            continue;
-        for (const block of content) {
-            if (block && typeof block === "object" && block.type === "toolCall" && typeof block.id === "string") {
-                ids.add(block.id);
-            }
-        }
-    }
-    return ids;
 }

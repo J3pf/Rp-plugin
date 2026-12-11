@@ -1,7 +1,7 @@
 // rp-host ⇄ relay: wss://<relay>/ws/host (PROTOCOLO §9).
 import os from "node:os";
 import WebSocket from "ws";
-import { CLOSE, envelope, parseEnvelope } from "../shared/protocol.js";
+import { CLOSE, MAX_FRAME_BYTES, envelope, parseEnvelope } from "../shared/protocol.js";
 import { WsKeepalive, createRelayWebSocket, isFatalCloseCode, toWsUrl } from "../shared/http.js";
 import { backoffDelay, errMsg } from "../shared/util.js";
 import { HostError, listDirs, validateSessionId } from "./validate.js";
@@ -17,6 +17,10 @@ const MAX_QUEUED_RPCS = 32;
 const STABILITY_WINDOW_MS = 5_000;
 const QUOTA_HEARTBEAT_MS = 30 * 60 * 1000;
 const QUOTA_HELLO_FRESH_MS = 60_000;
+const TUNNEL_WS_HIGH_WATER_BYTES = 1 * 1024 * 1024;
+const TUNNEL_BACKPRESSURE_POLL_MS = 15;
+const TUNNEL_BACKPRESSURE_MAX_WAIT_MS = 5_000;
+const STOP_TERMINATE_FALLBACK_MS = 500;
 function quotaSemanticSignature(quotas) {
     return JSON.stringify(quotas.map((q) => ({
         family: q.family,
@@ -87,13 +91,30 @@ export class HostConnection {
         if (this.timer)
             clearTimeout(this.timer);
         this.timer = null;
+        for (const wake of this.rpcQueue.splice(0))
+            wake(false);
         const ws = this.ws;
         this.ws = null;
-        try {
-            ws?.close(1000);
-        }
-        catch {
-            /* ignore */
+        if (ws) {
+            try {
+                ws.close(1000);
+            }
+            catch {
+                /* ignore */
+            }
+            if (ws.readyState !== WebSocket.CLOSED) {
+                const termTimer = setTimeout(() => {
+                    try {
+                        if (ws.readyState !== WebSocket.CLOSED)
+                            ws.terminate();
+                    }
+                    catch {
+                        /* ignore */
+                    }
+                }, STOP_TERMINATE_FALLBACK_MS);
+                termTimer.unref?.();
+                ws.once("close", () => clearTimeout(termTimer));
+            }
         }
     }
     computeRestartDelay() {
@@ -102,12 +123,13 @@ export class HostConnection {
         const factor = 2 ** Math.min(this.restartAttempt++, 5);
         return Math.min(30_000, Math.round(baseJitter * factor));
     }
-    scheduleReconnect(code) {
+    scheduleReconnect(code, reason = "") {
         if (this.stopped)
             return;
         if (isFatalCloseCode(code)) {
             this.log(`relay closed the connection with ${code}; not reconnecting`);
             this.stopped = true;
+            this.o.onFatal?.(code ?? 4401, reason || `relay closed with fatal code ${code}`);
             return;
         }
         let delay;
@@ -179,6 +201,7 @@ export class HostConnection {
             if (res.statusCode === 401 || res.statusCode === 403) {
                 this.log(`relay rejected auth with http ${res.statusCode}; not reconnecting`);
                 this.stopped = true;
+                this.o.onFatal?.(res.statusCode, `relay rejected auth with http ${res.statusCode}`);
             }
             else {
                 this.log(`relay rejected upgrade with http ${res.statusCode ?? "unknown"}`);
@@ -200,19 +223,41 @@ export class HostConnection {
             const reason = Buffer.isBuffer(reasonBuf) ? reasonBuf.toString("utf8").trim() : String(reasonBuf ?? "").trim();
             const details = [reason ? `reason=${reason}` : "", lastWsError ? `error=${lastWsError}` : ""].filter(Boolean).join(", ");
             this.log(`ws closed (code=${code}${details ? `, ${details}` : ""})`);
-            this.scheduleReconnect(code);
+            this.scheduleReconnect(code, reason);
         });
     }
     sendEnv(e) {
         if (this.ws?.readyState !== WebSocket.OPEN)
-            return;
+            return false;
+        const payload = JSON.stringify(e);
+        const bytes = Buffer.byteLength(payload, "utf8");
+        if (bytes > MAX_FRAME_BYTES) {
+            this.log(`dropping oversized host frame ${e.t} (${bytes} bytes > MAX_FRAME_BYTES ${MAX_FRAME_BYTES})`);
+            return false;
+        }
         try {
-            this.ws.send(JSON.stringify(e));
+            this.ws.send(payload);
             this.keepalive.markActivity();
+            return true;
         }
         catch {
             /* ignore transient send error */
+            return false;
         }
+    }
+    async waitForSocketDrain(ws) {
+        const deadline = Date.now() + TUNNEL_BACKPRESSURE_MAX_WAIT_MS;
+        while (!this.stopped && this.ws === ws && ws.readyState === WebSocket.OPEN) {
+            if (ws.bufferedAmount <= TUNNEL_WS_HIGH_WATER_BYTES)
+                return true;
+            if (Date.now() >= deadline)
+                return false;
+            await new Promise((r) => {
+                const t = setTimeout(r, TUNNEL_BACKPRESSURE_POLL_MS);
+                t.unref?.();
+            });
+        }
+        return false;
     }
     startQuotaTimer() {
         this.stopQuotaTimer();
@@ -250,7 +295,7 @@ export class HostConnection {
             }
         }
         catch (e) {
-            this.log(`error polling quotas: ${e.message}`);
+            this.log(`error polling quotas: ${errMsg(e)}`);
         }
         finally {
             this.quotaPolling = false;
@@ -285,6 +330,8 @@ export class HostConnection {
         }
     }
     async acquireRpcSlot() {
+        if (this.stopped)
+            return false;
         const maxConcurrent = Math.max(1, this.o.maxConcurrentRpcs ?? MAX_CONCURRENT_RPCS);
         const maxQueued = Math.max(0, this.o.maxQueuedRpcs ?? MAX_QUEUED_RPCS);
         if (this.inFlightRpcs < maxConcurrent) {
@@ -294,16 +341,19 @@ export class HostConnection {
         if (this.rpcQueue.length >= maxQueued) {
             return false;
         }
-        await new Promise((resolve) => {
+        return new Promise((resolve) => {
             this.rpcQueue.push(resolve);
         });
-        // Slot ownership is transferred synchronously by releaseRpcSlot().
-        return true;
     }
     releaseRpcSlot() {
         const next = this.rpcQueue.shift();
         if (next) {
-            next();
+            if (this.stopped) {
+                this.inFlightRpcs = Math.max(0, this.inFlightRpcs - 1);
+                next(false);
+                return;
+            }
+            next(true);
             return;
         }
         this.inFlightRpcs = Math.max(0, this.inFlightRpcs - 1);
@@ -311,7 +361,9 @@ export class HostConnection {
     /** Handle one relay request; always answers with `re` = request id. */
     async handle(env) {
         const d = env.d ?? {};
-        const reply = (t, body) => this.sendEnv(envelope(t, body, { re: env.id }));
+        const reply = (t, body) => {
+            this.sendEnv(envelope(t, body, { re: env.id }));
+        };
         if (env.t === "error") {
             this.log(`relay error: ${d.code} ${d.message}`);
             return;
@@ -422,8 +474,19 @@ export class HostConnection {
                         },
                     });
                     reply("host.tunnel.http.res", res);
+                    const ws = this.ws;
                     for (const chunk of queuedChunks) {
-                        this.sendEnv(envelope("host.tunnel.http.chunk", chunk));
+                        if (this.stopped || !ws || this.ws !== ws || ws.readyState !== WebSocket.OPEN)
+                            break;
+                        if (ws.bufferedAmount > TUNNEL_WS_HIGH_WATER_BYTES) {
+                            const drained = await this.waitForSocketDrain(ws);
+                            if (!drained) {
+                                this.log(`aborting tunnel stream ${chunk.streamId}: websocket backpressure timeout`);
+                                break;
+                            }
+                        }
+                        if (!this.sendEnv(envelope("host.tunnel.http.chunk", chunk)))
+                            break;
                     }
                     return;
                 }

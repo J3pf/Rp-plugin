@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { compilePatterns, decide } from "../../extension/prompts/gate.js";
 import { configDir } from "../../shared/platform.js";
-import { atomicWriteFileSync, safeUser } from "../../shared/util.js";
+import { atomicWriteFileSync, errMsg, safeUser } from "../../shared/util.js";
 import { parseAgyArgs } from "./agy-normalize.js";
 export const AGY_GATE_SOCKET_TIMEOUT_MS = 300_000;
 export const AGY_HOOK_CLIENT_TIMEOUT_MS = 280_000;
@@ -199,13 +199,27 @@ export async function runAgyHook(cfg, stdinText, sockPath = gateSocketPath()) {
 export function installAgyHooks(nodePath, scriptPath, home = os.homedir(), platform = process.platform) {
     const hooksFile = path.join(home, ".gemini", "config", "hooks.json");
     let current = {};
+    let rawText = null;
     try {
-        current = JSON.parse(fs.readFileSync(hooksFile, "utf8"));
-        if (!current || typeof current !== "object" || Array.isArray(current))
-            current = {};
+        rawText = fs.readFileSync(hooksFile, "utf8");
     }
-    catch {
-        current = {};
+    catch (err) {
+        if (err?.code !== "ENOENT") {
+            throw new Error(`could not read ${hooksFile} (${errMsg(err)}); refusing to overwrite it`);
+        }
+    }
+    if (rawText !== null && rawText.trim().length > 0) {
+        let parsed;
+        try {
+            parsed = JSON.parse(rawText);
+        }
+        catch (err) {
+            throw new Error(`${hooksFile} is malformed JSON (${errMsg(err)}); refusing to overwrite it`);
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error(`${hooksFile} must be a JSON object; refusing to overwrite it`);
+        }
+        current = parsed;
     }
     const hookCommand = formatHookCommand(nodePath, scriptPath, "agy-hook", platform);
     current["rp-gate"] = {

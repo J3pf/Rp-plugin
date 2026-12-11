@@ -142,7 +142,7 @@ export const validators: Record<string, (d: any) => string[]> = {
         host: (v) => isObj(v) && isStr(v.hostname) && typeof v.user === "string" && isNum(v.pid) && isStr(v.os),
         launcher: isStr,
         herdr: nullable((v) => isObj(v) && isStr(v.paneId)),
-        gentle: nullable((v) => isObj(v) && oneOf("normal", "auto", "yolo", "unknown")(v.mode)),
+        gentle: nullable((v) => isObj(v) && oneOf("normal", "auto", "yolo", "super-yolo", "unknown")(v.mode)),
         transport: oneOf("ws", "longpoll"),
         redacted: isBool,
         cwd: isStr,
@@ -215,6 +215,7 @@ export const validators: Record<string, (d: any) => string[]> = {
         error: nullable(oneOf("agent_blocked", "herdr_unavailable", "interactive_unavailable")),
       },
       "user.message.ack",
+      ["method"],
     ),
   "host.hello": (d) =>
     check(

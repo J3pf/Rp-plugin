@@ -10,9 +10,9 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { isBlockedSecretPath } from "../host/validate.ts";
+import { isBlockedSecretPath } from "./path-guard.ts";
 import { getProxyAgent, toHttpUrl } from "./http.ts";
-import { sanitizeFileName } from "./util.ts";
+import { errMsg, sanitizeFileName } from "./util.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -374,15 +374,45 @@ function parseRetryAfterMs(headerVal: string | string[] | undefined): number | u
 }
 
 const MAX_CONCURRENT_MEDIA_UPLOADS = 2;
+const MAX_MEDIA_UPLOAD_WAITERS = 32;
+const MAX_SESSION_PENDING_UPLOADS = 16;
 const MAX_RATE_LIMIT_RETRIES = 2;
 const FAILED_RATE_LIMIT_SHA_COOLDOWN_MS = 60_000;
 
 let activeMediaUploads = 0;
 const mediaUploadWaiters: Array<() => void> = [];
-let globalRateLimitedUntilMs = 0;
+const rateLimitedUntilByRelay = new Map<string, number>();
+
+function normalizeRelayKey(relayUrl: string): string {
+  return relayUrl.trim().replace(/\/+$/, "").toLowerCase();
+}
+
+function getRelayRateLimitUntil(relayKey: string): number {
+  return rateLimitedUntilByRelay.get(relayKey) ?? 0;
+}
+
+function setRelayRateLimitUntil(relayKey: string, untilMs: number): void {
+  const prev = rateLimitedUntilByRelay.get(relayKey) ?? 0;
+  if (untilMs > prev) {
+    rateLimitedUntilByRelay.set(relayKey, untilMs);
+  }
+  if (rateLimitedUntilByRelay.size > 64) {
+    const now = Date.now();
+    for (const [k, exp] of rateLimitedUntilByRelay) {
+      if (exp <= now) rateLimitedUntilByRelay.delete(k);
+    }
+  }
+}
+
+function clearRelayRateLimit(relayKey: string): void {
+  rateLimitedUntilByRelay.delete(relayKey);
+}
 
 async function withSharedMediaUploadSlot<T>(fn: () => Promise<T>): Promise<T> {
   if (activeMediaUploads >= MAX_CONCURRENT_MEDIA_UPLOADS) {
+    if (mediaUploadWaiters.length >= MAX_MEDIA_UPLOAD_WAITERS) {
+      throw new Error("media upload queue full");
+    }
     await new Promise<void>((resolve) => mediaUploadWaiters.push(resolve));
   } else {
     activeMediaUploads++;
@@ -488,6 +518,11 @@ export async function uploadAgentMediaBlob(opts: {
             size: json.size,
             mime: typeof json.mime === "string" ? json.mime : opts.mime,
           });
+        });
+        res.on("close", () => {
+          if (!res.complete) {
+            done(new Error("agent_media upload response closed prematurely"));
+          }
         });
         res.on("error", (err) => done(err));
       },
@@ -653,6 +688,10 @@ export class AgentMediaUploader {
     const active = this.inFlight.get(rawSha);
     if (active) return active;
 
+    if (this.inFlight.size >= MAX_SESSION_PENDING_UPLOADS) {
+      return null;
+    }
+
     const cooldownUntil = this.rateLimitedShaUntil.get(rawSha);
     if (cooldownUntil !== undefined) {
       if (Date.now() < cooldownUntil) {
@@ -661,6 +700,7 @@ export class AgentMediaUploader {
       this.rateLimitedShaUntil.delete(rawSha);
     }
 
+    const relayKey = normalizeRelayKey(this.opts.relayUrl);
     const task = (async (): Promise<ImageRef | null> => {
       try {
         if (this.opts.redact()) return null;
@@ -691,11 +731,12 @@ export class AgentMediaUploader {
         let attempt = 0;
         let cooldownDeferrals = 0;
         while (attempt <= MAX_RATE_LIMIT_RETRIES) {
-          const waitGlobal = globalRateLimitedUntilMs - Date.now();
+          const relayCooldownUntil = getRelayRateLimitUntil(relayKey);
+          const waitGlobal = relayCooldownUntil - Date.now();
           if (waitGlobal > 0) {
             await sleepMs(Math.min(waitGlobal, MAX_RATE_LIMIT_WAIT_MS));
-          } else if (globalRateLimitedUntilMs > 0) {
-            globalRateLimitedUntilMs = 0;
+          } else if (relayCooldownUntil > 0) {
+            clearRelayRateLimit(relayKey);
           }
           if (this.opts.redact()) return null;
           let deferredMs = 0;
@@ -704,12 +745,13 @@ export class AgentMediaUploader {
               { kind: "ok"; value: UploadResult } | { kind: "redacted" } | { kind: "cooldown"; waitMs: number }
             > => {
               if (this.opts.redact()) return { kind: "redacted" };
-              const remainingCooldown = globalRateLimitedUntilMs - Date.now();
+              const currentCooldownUntil = getRelayRateLimitUntil(relayKey);
+              const remainingCooldown = currentCooldownUntil - Date.now();
               if (remainingCooldown > 0) {
                 return { kind: "cooldown", waitMs: Math.min(remainingCooldown, MAX_RATE_LIMIT_WAIT_MS) };
               }
-              if (globalRateLimitedUntilMs > 0) {
-                globalRateLimitedUntilMs = 0;
+              if (currentCooldownUntil > 0) {
+                clearRelayRateLimit(relayKey);
               }
               try {
                 const value = await this.uploadFn({
@@ -725,7 +767,7 @@ export class AgentMediaUploader {
                     typeof err?.retryAfterMs === "number" && Number.isFinite(err.retryAfterMs) && err.retryAfterMs > 0
                       ? Math.min(MAX_RATE_LIMIT_WAIT_MS, err.retryAfterMs)
                       : Math.min(15_000, 1_500 * 2 ** attempt);
-                  globalRateLimitedUntilMs = Math.max(globalRateLimitedUntilMs, Date.now() + retryMs);
+                  setRelayRateLimitUntil(relayKey, Date.now() + retryMs);
                 }
                 throw err;
               }
@@ -740,7 +782,7 @@ export class AgentMediaUploader {
           } catch (err: any) {
             const status = typeof err?.status === "number" ? err.status : 0;
             if (status === 429) {
-              const retryMs = Math.max(1, Math.min(MAX_RATE_LIMIT_WAIT_MS, globalRateLimitedUntilMs - Date.now()));
+              const retryMs = Math.max(1, Math.min(MAX_RATE_LIMIT_WAIT_MS, getRelayRateLimitUntil(relayKey) - Date.now()));
               if (attempt < MAX_RATE_LIMIT_RETRIES) {
                 attempt++;
                 await sleepMs(retryMs);
@@ -777,7 +819,7 @@ export class AgentMediaUploader {
         }
         return ref;
       } catch (err) {
-        this.opts.onError?.(err instanceof Error ? err.message : String(err));
+        this.opts.onError?.(errMsg(err));
         return null;
       } finally {
         this.inFlight.delete(rawSha);

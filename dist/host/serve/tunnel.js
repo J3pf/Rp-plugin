@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
 import os from "node:os";
+import { errMsg } from "../../shared/util.js";
 import { ChildSupervisor } from "./supervisor.js";
 const DEFAULT_TIMEOUT_MS = 60_000;
-const VIRTUAL_IFACE_RE = /^(docker|br-|veth|virbr|cni|flannel|kube|podman|tailscale|utun|tun|tap|wg|lo)/i;
+const VIRTUAL_IFACE_RE = /^(docker|br-|veth|virbr|cni|flannel|kube|podman|tailscale|utun|tun|tap|wg|lo(?:\d|$)|virtualbox|vboxnet|vmware|vmnet)/i;
 function isRfc1918Ipv4(ip) {
     const parts = ip.split(".").map(Number);
     if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255))
@@ -115,9 +116,20 @@ export function funnelUrlFromDnsName(dnsName) {
  * No Cloudflare account, no domain and no DNS record are required.
  */
 async function startCloudflared(opts) {
+    if (opts.signal?.aborted) {
+        throw new Error("cloudflared startup aborted");
+    }
     const prefix = opts.command?.length ? opts.command : ["cloudflared"];
+    const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     let currentUrl = null;
     let initialReady = false;
+    let rejectStartup;
+    const startupAborted = new Promise((_, reject) => {
+        rejectStartup = reject;
+    });
+    startupAborted.catch(() => { });
+    const onAbort = () => rejectStartup(new Error("cloudflared startup aborted"));
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
     const supervisor = new ChildSupervisor({
         name: "cloudflared",
         command: prefix[0],
@@ -136,16 +148,40 @@ async function startCloudflared(opts) {
                 opts.onUrlChange?.(parsed);
             }
         },
+        onFatal: (reason) => {
+            if (!initialReady) {
+                rejectStartup(new Error(reason));
+            }
+            else {
+                opts.onFatal?.(reason);
+            }
+        },
         restart: { enabled: true, initialDelayMs: 1_000, maxDelayMs: 30_000, maxAttempts: 5, resetAfterMs: 60_000 },
     });
     await supervisor.start();
     let found = null;
-    while (!found) {
-        const line = await supervisor.waitForLine((l) => parseCloudflaredUrl(l) !== null, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS).catch(async () => {
-            await supervisor.stop();
-            throw new Error(`cloudflared did not report a public URL within ${opts.timeoutMs ?? DEFAULT_TIMEOUT_MS}ms`);
-        });
-        found = parseCloudflaredUrl(line);
+    try {
+        while (!found) {
+            const line = await Promise.race([
+                supervisor.waitForLine((l) => parseCloudflaredUrl(l) !== null, timeoutMs),
+                startupAborted,
+            ]);
+            found = parseCloudflaredUrl(line);
+        }
+        if (opts.signal?.aborted) {
+            throw new Error("cloudflared startup aborted");
+        }
+    }
+    catch (err) {
+        await supervisor.stop();
+        const raw = errMsg(err);
+        if (raw.includes("no matching output within")) {
+            throw new Error(`cloudflared did not report a public URL within ${timeoutMs}ms`);
+        }
+        throw err instanceof Error ? err : new Error(raw);
+    }
+    finally {
+        opts.signal?.removeEventListener("abort", onAbort);
     }
     currentUrl = found;
     initialReady = true;
@@ -167,15 +203,31 @@ async function teardownTailscaleFunnel(run, onLog) {
     if (reset.code !== 0)
         onLog(`tailscale: funnel reset failed (${(reset.stderr || reset.stdout).trim() || `exit ${reset.code}`})`);
 }
+async function teardownTailscaleServe(run, onLog) {
+    const off = await run("tailscale", ["serve", "--https=443", "off"]);
+    if (off.code === 0)
+        return;
+    onLog(`tailscale: scoped serve teardown failed (${(off.stderr || off.stdout).trim() || `exit ${off.code}`}), falling back to reset`);
+    const reset = await run("tailscale", ["serve", "reset"]);
+    if (reset.code !== 0)
+        onLog(`tailscale: serve reset failed (${(reset.stderr || reset.stdout).trim() || `exit ${reset.code}`})`);
+}
 /**
  * Tailscale funnel: `tailscaled` keeps serving, so the child we supervise is the CLI itself.
  * The public hostname is the node's own tailnet DNS name.
  */
 async function startTailscale(opts) {
+    if (opts.signal?.aborted) {
+        throw new Error("tailscale funnel startup aborted");
+    }
     const run = opts.run ?? defaultRunner;
     const enable = await run("tailscale", ["funnel", "--bg", String(opts.localPort)]);
     if (enable.code !== 0) {
         throw new Error(`tailscale funnel failed: ${(enable.stderr || enable.stdout).trim() || `exit ${enable.code}`}`);
+    }
+    if (opts.signal?.aborted) {
+        await teardownTailscaleFunnel(run, opts.onLog);
+        throw new Error("tailscale funnel startup aborted");
     }
     const status = await run("tailscale", ["status", "--json"]);
     const dns = parseTailscaleDnsName(status.stdout);
@@ -184,16 +236,22 @@ async function startTailscale(opts) {
         await teardownTailscaleFunnel(run, opts.onLog);
         throw new Error("tailscale funnel is up but `tailscale status --json` reported no DNS name");
     }
+    if (opts.signal?.aborted) {
+        await teardownTailscaleFunnel(run, opts.onLog);
+        throw new Error("tailscale funnel startup aborted");
+    }
     let stopped = false;
+    let stopPromise = null;
     return {
         provider: "tailscale",
         publicUrl,
         stopped: () => stopped,
-        stop: async () => {
-            if (stopped)
-                return;
+        stop: () => {
+            if (stopPromise)
+                return stopPromise;
             stopped = true;
-            await teardownTailscaleFunnel(run, opts.onLog);
+            stopPromise = teardownTailscaleFunnel(run, opts.onLog);
+            return stopPromise;
         },
     };
 }
@@ -202,30 +260,41 @@ async function startTailscale(opts) {
  * tailnet without opening a public Funnel endpoint on the internet.
  */
 async function startTailscaleServe(opts) {
+    if (opts.signal?.aborted) {
+        throw new Error("tailscale serve startup aborted");
+    }
     const run = opts.run ?? defaultRunner;
     const enable = await run("tailscale", ["serve", "--bg", String(opts.localPort)]);
     if (enable.code !== 0) {
         throw new Error(`tailscale serve failed: ${(enable.stderr || enable.stdout).trim() || `exit ${enable.code}`}`);
     }
+    if (opts.signal?.aborted) {
+        await teardownTailscaleServe(run, opts.onLog);
+        throw new Error("tailscale serve startup aborted");
+    }
     const status = await run("tailscale", ["status", "--json"]);
     const dns = parseTailscaleDnsName(status.stdout);
     const publicUrl = dns ? funnelUrlFromDnsName(dns) : null;
     if (!publicUrl) {
-        await run("tailscale", ["serve", "--https=443", "off"]);
+        await teardownTailscaleServe(run, opts.onLog);
         throw new Error("tailscale serve is up but `tailscale status --json` reported no DNS name");
     }
+    if (opts.signal?.aborted) {
+        await teardownTailscaleServe(run, opts.onLog);
+        throw new Error("tailscale serve startup aborted");
+    }
     let stopped = false;
+    let stopPromise = null;
     return {
         provider: "tailscale-serve",
         publicUrl,
         stopped: () => stopped,
-        stop: async () => {
-            if (stopped)
-                return;
+        stop: () => {
+            if (stopPromise)
+                return stopPromise;
             stopped = true;
-            const off = await run("tailscale", ["serve", "--https=443", "off"]);
-            if (off.code !== 0)
-                opts.onLog(`tailscale: serve off failed (${(off.stderr || off.stdout).trim() || `exit ${off.code}`})`);
+            stopPromise = teardownTailscaleServe(run, opts.onLog);
+            return stopPromise;
         },
     };
 }
@@ -234,6 +303,9 @@ async function startTailscaleServe(opts) {
  * custom-domain `publicUrl`. The token is passed only via `TUNNEL_TOKEN` env (never argv or logs).
  */
 async function startCloudflareNamed(opts) {
+    if (opts.signal?.aborted) {
+        throw new Error("cloudflare-named tunnel startup aborted");
+    }
     const token = validateTunnelToken(opts.tunnelToken);
     const publicUrl = validateNamedPublicUrl(opts.publicUrl);
     const prefix = opts.command?.length ? opts.command : ["cloudflared"];
@@ -244,6 +316,8 @@ async function startCloudflareNamed(opts) {
         rejectStartup = reject;
     });
     startupFailed.catch(() => { });
+    const onAbort = () => rejectStartup(new Error("cloudflare-named tunnel startup aborted"));
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
     const supervisor = new ChildSupervisor({
         name: "cloudflared",
         command: prefix[0],
@@ -258,8 +332,12 @@ async function startCloudflareNamed(opts) {
         },
         onFatal: (reason) => {
             const safe = redactSecret(reason, token);
-            if (!initialReady)
+            if (!initialReady) {
                 rejectStartup(new Error(safe));
+            }
+            else {
+                opts.onFatal?.(safe);
+            }
         },
         restart: { enabled: true, initialDelayMs: 1_000, maxDelayMs: 30_000, maxAttempts: 5, resetAfterMs: 60_000 },
     });
@@ -269,15 +347,21 @@ async function startCloudflareNamed(opts) {
             supervisor.waitForLine((l) => isCloudflareNamedReadyLine(l), timeoutMs),
             startupFailed,
         ]);
+        if (opts.signal?.aborted) {
+            throw new Error("cloudflare-named tunnel startup aborted");
+        }
     }
     catch (err) {
         await supervisor.stop();
-        const raw = err instanceof Error ? err.message : String(err);
+        const raw = errMsg(err);
         const safe = redactSecret(raw, token);
         if (safe.includes("no matching output within")) {
             throw new Error(`cloudflare-named tunnel did not register within ${timeoutMs}ms`);
         }
         throw new Error(safe);
+    }
+    finally {
+        opts.signal?.removeEventListener("abort", onAbort);
     }
     initialReady = true;
     return {
@@ -305,7 +389,7 @@ async function startLan(opts) {
         opts.onLog(`lan: exposing embedded relay over HTTPS at ${publicUrl}`);
     }
     else {
-        opts.onLog(`lan: exposing embedded relay at ${publicUrl} (local network HTTP only; cleartext http:// LAN requires a debug/local-network app build — pass --tls-cert and --tls-key for release HTTPS, or use tailscale-serve / cloudflare-named)`);
+        opts.onLog(`lan: WARNING — exposing embedded relay over CLEARTEXT local network HTTP on 0.0.0.0 (${publicUrl}); cleartext http:// LAN requires a debug/local-network app build and tokens/RPC traffic are unencrypted — pass --tls-cert and --tls-key for release HTTPS, or use tailscale-serve / cloudflare-named`);
     }
     let stopped = false;
     return {
@@ -331,7 +415,15 @@ export async function startTunnel(opts) {
             return startLan(opts);
         case "none": {
             const publicUrl = `http://127.0.0.1:${opts.localPort}`;
-            return { provider: "none", publicUrl, stopped: () => true, stop: async () => { } };
+            let stopped = false;
+            return {
+                provider: "none",
+                publicUrl,
+                stopped: () => stopped,
+                stop: async () => {
+                    stopped = true;
+                },
+            };
         }
         default:
             throw new Error(`unknown tunnel provider "${String(opts.provider)}" (expected cloudflared, cloudflare-named, tailscale, tailscale-serve, lan or none)`);

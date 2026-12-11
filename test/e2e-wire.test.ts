@@ -77,17 +77,16 @@ describe("sealed content on the wire", () => {
     expect(sealer.devices().map(({ deviceId, caps }) => ({ deviceId, caps })), `sealer directory did not settle: devices=${JSON.stringify(sealer.devices())} issues=${JSON.stringify(sealer.issues())}`).toEqual([{ deviceId: "dev-1", caps: [CAP_ENC] }]);
 
     conn.send("prompt.open", { promptId: "P1", kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
-    conn.send("prompt.settled", { promptId: "P1", preview: "Sí" });
+    conn.send("prompt.resolved", { promptId: "P1", by: "remote", answer: { confirmed: true } });
 
     const opens = await received(relay, "prompt.open");
-    const settled = await received(relay, "prompt.settled");
+    await received(relay, "prompt.resolved");
     const open = openForPhone(machine.pubkey, machine.keyId);
     const openBody = opens[0]!.d as Record<string, unknown>;
     expect(open(openBody.title, "prompt.open", "P1")).toBe("¿Permitir?");
     expect((openBody.push as Array<{ deviceId: string; body: Sealed }>)[0]!.deviceId).toBe("dev-1");
-    expect(open((settled[0]!.d as Record<string, unknown>).preview, "prompt.settled", "P1")).toBe("Sí");
-    // Order is preserved across two sealed sends.
-    expect(relay.all.findIndex((e) => e.t === "prompt.open")).toBeLessThan(relay.all.findIndex((e) => e.t === "prompt.settled"));
+    // Order is preserved across sealed prompt.open and subsequent prompt.resolved.
+    expect(relay.all.findIndex((e) => e.t === "prompt.open")).toBeLessThan(relay.all.findIndex((e) => e.t === "prompt.resolved"));
     conn.stop();
   });
 
@@ -257,15 +256,15 @@ describe("sealed content on the wire", () => {
     await received(relay, "agent.hello");
     const prompt = (id: string) => ({ promptId: id, kind: "confirm", category: "permission", title: "¿Permitir?", message: "detalle", options: [{ id: "yes", label: "Sí" }] });
     conn.send("prompt.open", prompt("A"));
-    conn.send("prompt.settled", { promptId: "A", preview: "Sí" });
+    conn.send("prompt.resolved", { promptId: "A", by: "remote", answer: { confirmed: true } });
     conn.send("prompt.open", prompt("B"));
     relay.deliver(envelope("agent.welcome", relay.welcomeBody));
 
     await waitFor(() => relay!.all.filter((e) => e.t === "prompt.open").length === 3, 5_000);
     const openedIds = relay.all.filter((e) => e.t === "prompt.open").map((e) => (e.d as { promptId?: string }).promptId);
     expect(openedIds).toEqual(["A", "B", "W"]);
-    const order = relay.all.filter((e) => e.t === "prompt.open" || e.t === "prompt.settled").map((e) => `${e.t}:${(e.d as { promptId?: string }).promptId}`);
-    expect(order).toEqual(["prompt.open:A", "prompt.settled:A", "prompt.open:B", "prompt.open:W"]);
+    const order = relay.all.filter((e) => e.t === "prompt.open" || e.t === "prompt.resolved").map((e) => `${e.t}:${(e.d as { promptId?: string }).promptId}`);
+    expect(order).toEqual(["prompt.open:A", "prompt.resolved:A", "prompt.open:B", "prompt.open:W"]);
     for (const e of relay.all.filter((x) => x.t === "prompt.open")) expect((e.d as { push?: Array<{ deviceId: string }> }).push?.[0]?.deviceId).toBe("dev-1");
     expect(JSON.stringify(relay.all)).not.toContain("detalle");
     conn.stop();

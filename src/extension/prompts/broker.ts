@@ -1,6 +1,7 @@
 // "First answer wins": terminal dialog vs. phone answer (PLAN §8.2).
 import { newId, type Answer, type Danger, type PromptCategory, type PromptKind, type PromptOpen, type PromptOption, type PromptQuestion, type ResolvedBy } from "../../shared/protocol.ts";
 import type { Classification, Classifier } from "./classify.ts";
+import { GATE_TOOL_SOURCES } from "./gate.ts";
 import type { HerdrBlocker } from "../herdr.ts";
 
 export interface DialogOpts {
@@ -87,7 +88,7 @@ export class Broker {
     const redact = !!this.d.redact?.();
     let options: PromptOption[] | undefined;
     if (req.kind === "select") {
-      const keepLabels = cls.source?.tool === "gate" || cls.source?.tool === "agy-gate";
+      const keepLabels = typeof cls.source?.tool === "string" && GATE_TOOL_SOURCES.has(cls.source.tool);
       options = req.options.map((label, i) => ({
         id: String(i),
         label: redact && !keepLabels ? `[option ${i + 1}]` : label,

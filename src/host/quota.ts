@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { MachineQuota, QuotaWindow } from "../shared/protocol.ts";
+import { errMsg } from "../shared/util.ts";
 import { run as realRun, type Runner } from "./runner.ts";
 import { splitCommand } from "./validate.ts";
 
@@ -191,7 +192,7 @@ export class QuotaCollector {
       try {
         parsed = JSON.parse(res.stdout);
       } catch (e) {
-        this.onLog?.(`quota command returned invalid JSON: ${(e as Error).message}`);
+        this.onLog?.(`quota command returned invalid JSON: ${errMsg(e)}`);
         return this.lastQuotas;
       }
 
@@ -199,7 +200,7 @@ export class QuotaCollector {
       this.lastQuotas = quotas;
       return quotas;
     } catch (e) {
-      this.onLog?.(`quota collection exception: ${(e as Error).message}`);
+      this.onLog?.(`quota collection exception: ${errMsg(e)}`);
       return this.lastQuotas;
     }
   }
