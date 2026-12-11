@@ -1,6 +1,7 @@
 // Relay connection: WebSocket (through proxy) with automatic fallback to HTTP long-poll, reconnection and a bounded queue.
 import WebSocket from "ws";
 import { CLOSE, CRITICAL_TYPES, MAX_FRAME_BYTES, envelope, newId, parseEnvelope } from "../shared/protocol.js";
+import { hasSealed, isSealed } from "../shared/e2e/seal.js";
 import { backoffDelay, errMsg } from "../shared/util.js";
 import { WsKeepalive, createRelayWebSocket, httpRequest, isFatalCloseCode, toHttpUrl, toWsUrl } from "../shared/http.js";
 const WS_KEEPALIVE_WATCHDOG_MS = 60_000;
@@ -582,7 +583,52 @@ export class Connection {
             }
             return;
         }
+        if (env.t === "user.message" || env.t === "prompt.answer") {
+            const unsealed = this.unsealInboundEnvelope(env);
+            if (!unsealed)
+                return;
+            this.o.onMessage(unsealed);
+            return;
+        }
         this.o.onMessage(env);
+    }
+    unsealInboundEnvelope(env) {
+        const unseal = this.o.sealer?.unsealInbound;
+        if (unseal) {
+            try {
+                const body = unseal(env.t, env.d, { id: env.id });
+                return body === env.d ? env : { ...env, d: body };
+            }
+            catch (err) {
+                this.handleInboundUnsealFailure(env, errMsg(err));
+                return null;
+            }
+        }
+        const d = env.d;
+        const sealedInbound = (env.t === "user.message" && isSealed(d?.text)) ||
+            (env.t === "prompt.answer" && (hasSealed(d?.answer) || isSealed(d?.text)));
+        if (sealedInbound) {
+            this.handleInboundUnsealFailure(env, "no E2E sealer configured");
+            return null;
+        }
+        return env;
+    }
+    handleInboundUnsealFailure(env, reason) {
+        this.log(`e2e: failed to unseal inbound ${env.t}: ${reason}`);
+        this.o.onSealFailure?.(`RP: no se pudo descifrar ${env.t} entrante (${reason})`);
+        if (env.t === "user.message") {
+            const clientMsgId = typeof env.d?.clientMsgId === "string"
+                ? env.d.clientMsgId
+                : "";
+            if (clientMsgId) {
+                // Send protocol-valid rejection ack directly so the mobile client fails fast instead of timing out.
+                this.sendEnvelope("user.message.ack", {
+                    clientMsgId,
+                    disposition: "rejected",
+                    error: null,
+                });
+            }
+        }
     }
     rescueUnsent(unsent) {
         for (let i = unsent.length - 1; i >= 0; i--) {

@@ -38,7 +38,7 @@ import {
 } from "../src/host/bridge/external-metadata.ts";
 import { Connection, type Transport, type TransportHandlers, type TransportName } from "../src/extension/connection.ts";
 import { generateMachineIdentity, loadOrCreateMachineIdentity } from "../src/shared/e2e/identity.ts";
-import { CAP_ENC, deriveContentKey, openJson, openText, sealedAad, type Sealed } from "../src/shared/e2e/seal.ts";
+import { CAP_ENC, deriveContentKey, openJson, openText, sealText, sealedAad, type Sealed } from "../src/shared/e2e/seal.ts";
 import type { Envelope } from "../src/shared/protocol.ts";
 
 class FakeTransport implements Transport {
@@ -4085,6 +4085,213 @@ describe("BridgedAgentSession E2E enc1 sealing", () => {
       expect(logs.some((l) => l.includes("device key changed"))).toBe(true);
 
       session.broker.close(prompt);
+    } finally {
+      session.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("unseals inbound user.message for bridged sessions and rejects undecryptable sealed messages fast (JD-01)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rp-bridge-e2e-inbound-"));
+    const keyPath = path.join(dir, "machine.key");
+    const machine = loadOrCreateMachineIdentity(keyPath).identity;
+    const phone = generateMachineIdentity();
+    const unknown = generateMachineIdentity();
+    const tc: { instance: FakeTransport | null } = { instance: null };
+    const delivered: Array<{ paneId: string; text: string }> = [];
+
+    const session = new BridgedAgentSession(
+      {
+        agent: "claude",
+        sessionId: "conv-e2e-in-1",
+        status: "idle",
+        cwd: dir,
+        paneId: "pane-in-1",
+        tabId: "tab-in-1",
+        workspaceId: "ws-1",
+        title: "claude",
+        stateChangeSeq: 1,
+      },
+      {
+        relayUrl: "ws://127.0.0.1:9999",
+        machineId: "m1",
+        token: "tok",
+        cfg: DEFAULT_CONFIG,
+        herdrSession: "default",
+        runner: async () => ({ code: 0, stdout: "", stderr: "" }),
+        adapter: {
+          name: "herdr",
+          session: "default",
+          listAgents: async () => ({ ok: true, agents: [] }),
+          deliverPrompt: async (paneId, text) => {
+            delivered.push({ paneId, text });
+            return { ok: true };
+          },
+          sendText: async () => true,
+          sendKeys: async () => true,
+          capturePane: async () => "",
+          closePane: async () => true,
+        },
+        keyPath,
+        activePollIntervalMs: 60_000,
+        idlePollIntervalMs: 60_000,
+        connectionFactory: (opts) =>
+          new Connection({
+            ...opts,
+            transportFactory: (_name, handlers) => {
+              const ft = new FakeTransport("ws", handlers);
+              tc.instance = ft;
+              return ft;
+            },
+          }),
+      },
+    );
+
+    try {
+      tc.instance!.open();
+      tc.instance!.receive({
+        v: 1,
+        id: "w-in-1",
+        t: "agent.welcome",
+        ts: Date.now(),
+        d: {
+          serverTime: Date.now(),
+          lastSeq: null,
+          pendingAnswers: [],
+          devices: [{ deviceId: "phone-1", pubkey: phone.pubkey, caps: [CAP_ENC] }],
+        },
+      });
+
+      const phoneKey = deriveContentKey(createPrivateKey(phone.privateKeyPem), machine.pubkey, phone.keyId);
+      const validBox = sealText(phoneKey, phone.keyId, "Please refactor auth.ts", sealedAad(phone.keyId, "user.message", "m-ok"));
+      tc.instance!.receive({
+        v: 1,
+        id: "env-in-1",
+        t: "user.message",
+        ts: Date.now(),
+        d: { clientMsgId: "m-ok", deviceId: "phone-1", text: validBox, delivery: "auto" },
+      });
+
+      await waitForCondition(() => delivered.length === 1);
+      expect(delivered[0]).toEqual({ paneId: "pane-in-1", text: "Please refactor auth.ts" });
+      await waitForCondition(() =>
+        tc.instance!.sent.some((e) => e.t === "user.message.ack" && (e.d as any).clientMsgId === "m-ok"),
+      );
+      const okAck = tc.instance!.sent.find((e) => e.t === "user.message.ack" && (e.d as any).clientMsgId === "m-ok")!.d as any;
+      expect(okAck.disposition).toBe("typed");
+
+      // Unknown sender key -> must NOT be delivered and must emit rejected ack immediately.
+      const unknownKey = deriveContentKey(createPrivateKey(unknown.privateKeyPem), machine.pubkey, unknown.keyId);
+      const badBox = sealText(unknownKey, unknown.keyId, "evil cmd", sealedAad(unknown.keyId, "user.message", "m-bad"));
+      tc.instance!.receive({
+        v: 1,
+        id: "env-in-2",
+        t: "user.message",
+        ts: Date.now(),
+        d: { clientMsgId: "m-bad", deviceId: "phone-2", text: badBox, delivery: "auto" },
+      });
+
+      await waitForCondition(() =>
+        tc.instance!.sent.some((e) => e.t === "user.message.ack" && (e.d as any).clientMsgId === "m-bad"),
+      );
+      const badAck = tc.instance!.sent.find((e) => e.t === "user.message.ack" && (e.d as any).clientMsgId === "m-bad")!.d as any;
+      expect(badAck).toEqual({ clientMsgId: "m-bad", disposition: "rejected", error: null });
+      expect(delivered).toHaveLength(1);
+    } finally {
+      session.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reloads updated device pins from disk on agent.devices.update after /rp device re-pair without restarting (JD-S5)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rp-bridge-e2e-reload-"));
+    const keyPath = path.join(dir, "machine.key");
+    const stored = loadOrCreateMachineIdentity(keyPath);
+    const machine = stored.identity;
+    const oldPhone = generateMachineIdentity();
+    const newPhone = generateMachineIdentity();
+    stored.saveDevicePins([{ deviceId: "phone-1", pubkey: oldPhone.pubkey }]);
+
+    const tc: { instance: FakeTransport | null } = { instance: null };
+    const logs: string[] = [];
+
+    const session = new BridgedAgentSession(
+      {
+        agent: "claude",
+        sessionId: "conv-e2e-reload",
+        status: "working",
+        cwd: dir,
+        paneId: "pane-reload",
+        tabId: "tab-reload",
+        workspaceId: "ws-1",
+        title: "claude",
+        stateChangeSeq: 1,
+      },
+      {
+        relayUrl: "ws://127.0.0.1:9999",
+        machineId: "m1",
+        token: "tok",
+        cfg: DEFAULT_CONFIG,
+        herdrSession: "default",
+        runner: async () => ({ code: 0, stdout: "", stderr: "" }),
+        keyPath,
+        onLog: (m) => logs.push(m),
+        activePollIntervalMs: 60_000,
+        idlePollIntervalMs: 60_000,
+        connectionFactory: (opts) =>
+          new Connection({
+            ...opts,
+            transportFactory: (_name, handlers) => {
+              const ft = new FakeTransport("ws", handlers);
+              tc.instance = ft;
+              return ft;
+            },
+          }),
+      },
+    );
+
+    try {
+      tc.instance!.open();
+      // First welcome brings rotated phone key -> pin mismatch -> sealing refused.
+      tc.instance!.receive({
+        v: 1,
+        id: "w-reload-1",
+        t: "agent.welcome",
+        ts: Date.now(),
+        d: {
+          serverTime: Date.now(),
+          lastSeq: null,
+          pendingAnswers: [],
+          devices: [{ deviceId: "phone-1", pubkey: newPhone.pubkey, caps: [CAP_ENC] }],
+        },
+      });
+      const refusedPrompt = session.broker.openSpec({ kind: "confirm", title: "BLOCKED_BEFORE_REPAIR" }, true);
+      await waitForCondition(() => logs.some((l) => l.includes("sealing refused")));
+      expect(tc.instance!.sent.filter((e) => e.t === "prompt.open")).toHaveLength(0);
+      session.broker.close(refusedPrompt);
+
+      // Operator runs `/rp device re-pair phone-1` in Pi, updating machine.key on disk.
+      loadOrCreateMachineIdentity(keyPath).saveDevicePins([{ deviceId: "phone-1", pubkey: newPhone.pubkey }]);
+
+      // Relay sends agent.devices.update -> running bridged session reloads pins from disk and re-arms sealing!
+      tc.instance!.receive({
+        v: 1,
+        id: "du-reload-2",
+        t: "agent.devices.update",
+        ts: Date.now(),
+        d: { devices: [{ deviceId: "phone-1", pubkey: newPhone.pubkey, caps: [CAP_ENC] }] },
+      });
+
+      const okPrompt = session.broker.openSpec({ kind: "confirm", title: "ALLOWED_AFTER_REPAIR" }, true);
+      await waitForCondition(() => tc.instance!.sent.some((e) => e.t === "prompt.open"));
+
+      const sentOpen = tc.instance!.sent.find((e) => e.t === "prompt.open")!.d as Record<string, any>;
+      expect(sentOpen.sealedFor).toBe("phone-1");
+      const newPhoneKey = deriveContentKey(createPrivateKey(newPhone.privateKeyPem), machine.pubkey, newPhone.keyId);
+      expect(openText(newPhoneKey, sentOpen.title, sealedAad(machine.keyId, "prompt.open", sentOpen.promptId))).toBe(
+        "ALLOWED_AFTER_REPAIR",
+      );
+      session.broker.close(okPrompt);
     } finally {
       session.stop();
       fs.rmSync(dir, { recursive: true, force: true });

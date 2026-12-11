@@ -1,7 +1,7 @@
 import type { DevicePin, MachineIdentity } from "../shared/e2e/identity.ts";
-import { keyFingerprint } from "../shared/e2e/identity.ts";
+import { keyFingerprint, keyIdForPubkey } from "../shared/e2e/identity.ts";
 import { type DeviceKey, announcedDeviceCount, parseDevices, sealTarget, sealedDevices } from "../shared/e2e/directory.ts";
-import { CAP_ENC, type Sealed, deriveContentKey, sealJson, sealText, sealedAad } from "../shared/e2e/seal.ts";
+import { CAP_ENC, type Sealed, deriveContentKey, isSealed, openText, sealJson, sealText, sealedAad } from "../shared/e2e/seal.ts";
 
 export interface SealingContext {
   agentId: string;
@@ -22,6 +22,8 @@ export interface Sealer {
    */
   awaitDirectory(): boolean;
   pins(): DevicePin[];
+  /** Reloads device pins from disk (when `loadPins` is provided) and re-evaluates the advertised directory. */
+  reloadPins(): void;
   issues(): string[];
   rePairCandidate(deviceId: string): DeviceKey | null;
   /** Replaces/adds one pin only if the currently advertised key still matches the confirmed key. */
@@ -31,12 +33,15 @@ export interface Sealer {
   sealPromptOpen(d: Record<string, unknown>): Record<string, unknown>;
   /** Seals the content fields of one outbound envelope body. Unknown types pass through untouched. */
   transform(t: string, d: unknown, opts?: { id?: string }): Promise<unknown>;
+  /** Unseals sealed content fields on one inbound envelope body (`user.message`, `prompt.answer`). Throws on pin/auth failure. */
+  unsealInbound(t: string, d: unknown, opts?: { id?: string }): unknown;
 }
 
 export interface SealerOptions {
   identity: MachineIdentity;
   pins: DevicePin[];
   savePins: (pins: DevicePin[]) => void;
+  loadPins?: () => DevicePin[];
   ctx: () => SealingContext;
   onLog?: (line: string) => void;
 }
@@ -187,6 +192,30 @@ export function createSealer(o: SealerOptions): Sealer {
     return out;
   };
 
+  const findInboundDevice = (senderKeyId: string, senderDeviceId?: string): DeviceKey => {
+    if (issues.length > 0) {
+      throw new Error(`unsealing refused: ${issues.join("; ")}`);
+    }
+    const device = devices.find(
+      (candidate) =>
+        keyIdForPubkey(candidate.pubkey) === senderKeyId &&
+        (!senderDeviceId || candidate.deviceId === senderDeviceId),
+    );
+    if (!device) {
+      throw new Error(`unknown or unpinned sender key ${senderKeyId}`);
+    }
+    return device;
+  };
+
+  const openSealedField = (box: Sealed, t: string, id: string, senderDeviceId?: string): string => {
+    const device = findInboundDevice(box.k, senderDeviceId);
+    const plain = openText(keyFor(device), box, sealedAad(box.k, t, id));
+    if (plain === null) {
+      throw new Error(`authentication failed for ${t}`);
+    }
+    return plain;
+  };
+
   return {
     get caps() {
       return o.identity ? [CAP_ENC] : [];
@@ -213,6 +242,15 @@ export function createSealer(o: SealerOptions): Sealer {
     },
     devices: () => devices,
     pins: () => pins.map((pin) => ({ ...pin })),
+    reloadPins() {
+      if (!o.loadPins) return;
+      pins = o.loadPins().map((pin) => ({ ...pin }));
+      if (advertised.length > 0) {
+        applyAdvertised(advertised);
+      } else {
+        cache = null;
+      }
+    },
     // Sealing is selected (a pin exists) and the directory has announced nothing at all yet, so waiting for
     // the welcome changes the outcome. A keyless v1 pairing returns false here and keeps the clear path.
     awaitDirectory: () => pins.length > 0 && issues.length === 0 && announced === 0,
@@ -253,6 +291,48 @@ export function createSealer(o: SealerOptions): Sealer {
           if (!target) return d;
           const promptId = String(body.promptId ?? opts?.id ?? "");
           return { ...body, preview: sealString(body.preview, target, "prompt.settled", promptId) };
+        }
+        default:
+          return d;
+      }
+    },
+    unsealInbound(t: string, d: unknown, opts?: { id?: string }) {
+      if (!d || typeof d !== "object") return d;
+      const body = d as Record<string, unknown>;
+      const senderDeviceId = typeof body.deviceId === "string" && body.deviceId ? body.deviceId : undefined;
+
+      switch (t) {
+        case "user.message": {
+          if (!isSealed(body.text)) return d;
+          const clientMsgId = typeof body.clientMsgId === "string" ? body.clientMsgId : (opts?.id ?? "");
+          const plain = openSealedField(body.text, "user.message", clientMsgId, senderDeviceId);
+          return { ...body, text: plain };
+        }
+        case "prompt.answer": {
+          const promptId = typeof body.promptId === "string" ? body.promptId : (opts?.id ?? "");
+          if (body.answer && typeof body.answer === "object") {
+            const ans = body.answer as Record<string, unknown>;
+            if (isSealed(ans.text)) {
+              const plain = openSealedField(ans.text, "prompt.answer", promptId, senderDeviceId);
+              return { ...body, answer: { ...ans, text: plain } };
+            }
+            if (Array.isArray(ans.answers)) {
+              let changed = false;
+              const nextAnswers = ans.answers.map((entry) => {
+                if (!entry || typeof entry !== "object") return entry;
+                const item = entry as Record<string, unknown>;
+                if (!isSealed(item.text)) return entry;
+                changed = true;
+                return { ...item, text: openSealedField(item.text, "prompt.answer", promptId, senderDeviceId) };
+              });
+              if (changed) return { ...body, answer: { ...ans, answers: nextAnswers } };
+            }
+          }
+          if (isSealed(body.text)) {
+            const plain = openSealedField(body.text, "prompt.answer", promptId, senderDeviceId);
+            return { ...body, text: plain };
+          }
+          return d;
         }
         default:
           return d;

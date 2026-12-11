@@ -1,6 +1,7 @@
 // Per-session state: created in session_start, destroyed in session_shutdown (PLAN §5).
 import os from "node:os";
 import { CLOSE, newId } from "../shared/protocol.js";
+import { hasSealed } from "../shared/e2e/seal.js";
 import { parseTodoTasks, redactTodoTasks, replayTodoBranch } from "./todos.js";
 import { errMsg, preview, safeUser, sha256 } from "../shared/util.js";
 import { AgentMediaUploader, MAX_RAW_IMAGE_BYTES } from "../shared/media-upload.js";
@@ -580,8 +581,32 @@ export class Runtime {
         if (Object.keys(items).length)
             this.conn.sendDirect("agent.statuses", { items });
         this.conn.needsSnapshot = false;
-        for (const p of pendingAnswers(w))
-            this.broker.handleAnswer(p.promptId, p.answer);
+        for (const p of pendingAnswers(w)) {
+            const unsealed = this.unsealPendingAnswer(p);
+            if (unsealed)
+                this.broker.handleAnswer(unsealed.promptId, unsealed.answer);
+        }
+    }
+    unsealPendingAnswer(p) {
+        if (this.sealer) {
+            try {
+                const res = this.sealer.unsealInbound("prompt.answer", p);
+                return res;
+            }
+            catch (err) {
+                const msg = `RP: no se pudo descifrar prompt.answer pendiente (${errMsg(err)})`;
+                this.log(`e2e: failed to unseal pending prompt.answer ${p.promptId}: ${errMsg(err)}`);
+                this.notify(msg, "error");
+                return null;
+            }
+        }
+        if (hasSealed(p.answer)) {
+            const msg = "RP: no se pudo descifrar prompt.answer pendiente (sin cifrado E2E activo)";
+            this.log(`e2e: dropping sealed pending prompt.answer ${p.promptId} without sealer`);
+            this.notify(msg, "error");
+            return null;
+        }
+        return p;
     }
     resolvePiImageBlock(block) {
         if (this.disposed || this.cfg.redactContent || !this.mediaUploader || typeof block.data !== "string" || !block.data) {
@@ -797,6 +822,27 @@ export class Runtime {
             f.push("gentle_control");
         return f;
     }
+    buildHelloOpenPrompts() {
+        const open = this.broker.openPrompts();
+        if (!this.sealer || open.length === 0)
+            return open;
+        if (this.sealer.issues().length > 0 || this.sealer.awaitDirectory()) {
+            this.log(`e2e: omitting ${open.length} openPrompt(s) from agent.hello until device directory is trusted`);
+            return [];
+        }
+        if (this.sealer.devices().length === 0)
+            return open;
+        const sealed = [];
+        for (const prompt of open) {
+            try {
+                sealed.push(this.sealer.sealPromptOpen(prompt));
+            }
+            catch (err) {
+                this.log(`e2e: refusing to emit unsealed openPrompt in agent.hello (${errMsg(err)})`);
+            }
+        }
+        return sealed;
+    }
     makeHello() {
         const { mode, cwd, sessionFile, sessionName } = this.info;
         const gentle = this.gentleInfo();
@@ -822,7 +868,7 @@ export class Runtime {
             thinking: this.thinking,
             status: this.statuses.current,
             caps: this.sealer?.caps,
-            openPrompts: this.broker.openPrompts(),
+            openPrompts: this.buildHelloOpenPrompts(),
             todos: this.currentTodos.length > 0 ? { tasks: this.cfg.redactContent ? redactTodoTasks(this.currentTodos) : this.currentTodos } : null,
             subagents: subs.length > 0 ? subs : undefined,
         };

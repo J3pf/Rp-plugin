@@ -1,7 +1,8 @@
 // Per-session state: created in session_start, destroyed in session_shutdown (PLAN §5).
 import os from "node:os";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { CLOSE, newId, type AgentControlRequestBody, type AgentEventPayload, type AgentHelloBody, type AgentStatus, type Envelope, type GentleMode, type TodoTask, type WelcomeBody } from "../shared/protocol.ts";
+import { CLOSE, newId, type AgentControlRequestBody, type AgentEventPayload, type AgentHelloBody, type AgentStatus, type Answer, type Envelope, type GentleMode, type PromptOpen, type TodoTask, type WelcomeBody } from "../shared/protocol.ts";
+import { hasSealed } from "../shared/e2e/seal.ts";
 import { parseTodoTasks, redactTodoTasks, replayTodoBranch } from "./todos.ts";
 import { LruSet, errMsg, preview, safeUser, sha256 } from "../shared/util.ts";
 import { AgentMediaUploader, MAX_RAW_IMAGE_BYTES, type ImageRef } from "../shared/media-upload.ts";
@@ -613,7 +614,31 @@ export class Runtime {
     const items = this.filterStatuses(this.statuses.snapshot());
     if (Object.keys(items).length) this.conn.sendDirect("agent.statuses", { items });
     this.conn.needsSnapshot = false;
-    for (const p of pendingAnswers(w)) this.broker.handleAnswer(p.promptId, p.answer);
+    for (const p of pendingAnswers(w)) {
+      const unsealed = this.unsealPendingAnswer(p);
+      if (unsealed) this.broker.handleAnswer(unsealed.promptId, unsealed.answer);
+    }
+  }
+
+  private unsealPendingAnswer(p: { promptId: string; answer: Answer; deviceId?: string }): { promptId: string; answer: Answer } | null {
+    if (this.sealer) {
+      try {
+        const res = this.sealer.unsealInbound("prompt.answer", p) as { promptId: string; answer: Answer };
+        return res;
+      } catch (err) {
+        const msg = `RP: no se pudo descifrar prompt.answer pendiente (${errMsg(err)})`;
+        this.log(`e2e: failed to unseal pending prompt.answer ${p.promptId}: ${errMsg(err)}`);
+        this.notify(msg, "error");
+        return null;
+      }
+    }
+    if (hasSealed(p.answer)) {
+      const msg = "RP: no se pudo descifrar prompt.answer pendiente (sin cifrado E2E activo)";
+      this.log(`e2e: dropping sealed pending prompt.answer ${p.promptId} without sealer`);
+      this.notify(msg, "error");
+      return null;
+    }
+    return p;
   }
 
   private resolvePiImageBlock(block: { type: "image"; data?: string; mimeType?: string }): ImageRef | null {
@@ -825,6 +850,25 @@ export class Runtime {
     return f;
   }
 
+  private buildHelloOpenPrompts(): PromptOpen[] {
+    const open = this.broker.openPrompts();
+    if (!this.sealer || open.length === 0) return open;
+    if (this.sealer.issues().length > 0 || this.sealer.awaitDirectory()) {
+      this.log(`e2e: omitting ${open.length} openPrompt(s) from agent.hello until device directory is trusted`);
+      return [];
+    }
+    if (this.sealer.devices().length === 0) return open;
+    const sealed: PromptOpen[] = [];
+    for (const prompt of open) {
+      try {
+        sealed.push(this.sealer.sealPromptOpen(prompt as unknown as Record<string, unknown>) as unknown as PromptOpen);
+      } catch (err) {
+        this.log(`e2e: refusing to emit unsealed openPrompt in agent.hello (${errMsg(err)})`);
+      }
+    }
+    return sealed;
+  }
+
   makeHello(): AgentHelloBody {
     const { mode, cwd, sessionFile, sessionName } = this.info;
     const gentle = this.gentleInfo();
@@ -850,7 +894,7 @@ export class Runtime {
       thinking: this.thinking,
       status: this.statuses.current as AgentStatus,
       caps: this.sealer?.caps,
-      openPrompts: this.broker.openPrompts(),
+      openPrompts: this.buildHelloOpenPrompts(),
       todos: this.currentTodos.length > 0 ? { tasks: this.cfg.redactContent ? redactTodoTasks(this.currentTodos) : this.currentTodos } : null,
       subagents: subs.length > 0 ? subs : undefined,
     };

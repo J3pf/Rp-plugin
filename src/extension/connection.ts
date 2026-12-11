@@ -1,6 +1,7 @@
 // Relay connection: WebSocket (through proxy) with automatic fallback to HTTP long-poll, reconnection and a bounded queue.
 import WebSocket from "ws";
 import { CLOSE, CRITICAL_TYPES, MAX_FRAME_BYTES, envelope, newId, parseEnvelope, type AgentDevicesUpdateBody, type Envelope, type WelcomeBody } from "../shared/protocol.ts";
+import { hasSealed, isSealed } from "../shared/e2e/seal.ts";
 import { backoffDelay, errMsg } from "../shared/util.ts";
 import { WsKeepalive, createRelayWebSocket, httpRequest, isFatalCloseCode, toHttpUrl, toWsUrl } from "../shared/http.ts";
 
@@ -37,9 +38,11 @@ export interface ConnectionOptions {
   onState?: (state: ConnState, transport: TransportName, detail?: string) => void;
   /** Called once when the connection gives up for good (4001/4002/4003). */
   onFatal?: (code: number, reason: string) => void;
-  /** Seals the content fields of each outbound body before it becomes an envelope (protocol v2). */
+  /** Seals outbound bodies and unseals inbound bodies (protocol v2). */
   sealer?: {
     transform(t: string, d: unknown, opts?: { id?: string }): Promise<unknown>;
+    /** Unseals sealed content fields on inbound envelopes (`user.message`, `prompt.answer`). */
+    unsealInbound?: (t: string, d: unknown, opts?: { id?: string }) => unknown;
     /** Updates the peer device directory from `agent.welcome` or `agent.devices.update`. */
     updateDevices?: (raw: unknown, opts?: { trustFirstUse?: boolean }) => void;
     /** Non-null only when there is a pinned, single, enc1 peer to seal for: the condition for a safe retry. */
@@ -647,7 +650,54 @@ export class Connection {
       }
       return;
     }
+    if (env.t === "user.message" || env.t === "prompt.answer") {
+      const unsealed = this.unsealInboundEnvelope(env);
+      if (!unsealed) return;
+      this.o.onMessage(unsealed);
+      return;
+    }
     this.o.onMessage(env);
+  }
+
+  private unsealInboundEnvelope(env: Envelope): Envelope | null {
+    const unseal = this.o.sealer?.unsealInbound;
+    if (unseal) {
+      try {
+        const body = unseal(env.t, env.d, { id: env.id });
+        return body === env.d ? env : { ...env, d: body };
+      } catch (err) {
+        this.handleInboundUnsealFailure(env, errMsg(err));
+        return null;
+      }
+    }
+    const d = env.d as Record<string, unknown> | null | undefined;
+    const sealedInbound =
+      (env.t === "user.message" && isSealed(d?.text)) ||
+      (env.t === "prompt.answer" && (hasSealed(d?.answer) || isSealed(d?.text)));
+    if (sealedInbound) {
+      this.handleInboundUnsealFailure(env, "no E2E sealer configured");
+      return null;
+    }
+    return env;
+  }
+
+  private handleInboundUnsealFailure(env: Envelope, reason: string): void {
+    this.log(`e2e: failed to unseal inbound ${env.t}: ${reason}`);
+    this.o.onSealFailure?.(`RP: no se pudo descifrar ${env.t} entrante (${reason})`);
+    if (env.t === "user.message") {
+      const clientMsgId =
+        typeof (env.d as { clientMsgId?: unknown } | null)?.clientMsgId === "string"
+          ? (env.d as { clientMsgId: string }).clientMsgId
+          : "";
+      if (clientMsgId) {
+        // Send protocol-valid rejection ack directly so the mobile client fails fast instead of timing out.
+        this.sendEnvelope("user.message.ack", {
+          clientMsgId,
+          disposition: "rejected",
+          error: null,
+        });
+      }
+    }
   }
 
   private rescueUnsent(unsent: Envelope[]): void {

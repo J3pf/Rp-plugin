@@ -5,10 +5,12 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Connection } from "../src/extension/connection.ts";
 import { createSealer } from "../src/extension/sealing.ts";
+import { Runtime } from "../src/extension/runtime.ts";
+import { detectStaticEnv } from "../src/extension/environment.ts";
 import { generateMachineIdentity, loadOrCreateMachineIdentity } from "../src/shared/e2e/identity.ts";
-import { CAP_ENC, deriveContentKey, openText, sealedAad, type Sealed } from "../src/shared/e2e/seal.ts";
-import { envelope } from "../src/shared/protocol.ts";
-import { FakeRelay } from "./helpers.ts";
+import { CAP_ENC, deriveContentKey, openText, sealText, sealedAad, type Sealed } from "../src/shared/e2e/seal.ts";
+import { envelope, type Envelope } from "../src/shared/protocol.ts";
+import { FakeRelay, baseConfig, makeCtx, makePi } from "./helpers.ts";
 
 const phone = generateMachineIdentity();
 let relay: FakeRelay | undefined;
@@ -639,6 +641,221 @@ describe("sealed content on the wire", () => {
     expect(openForPhone(machine.pubkey, machine.keyId)(openBody.message, "prompt.open", "WAIT1")).toBe("secreto-wait");
     expect(failures).toEqual([]);
     conn.stop();
+  });
+
+  it("unseals inbound user.message and prompt.answer before dispatching onMessage (JD-01)", async () => {
+    relay = await new FakeRelay().start();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpwire-in-"));
+    const machine = loadOrCreateMachineIdentity(path.join(dir, "machine.key")).identity;
+    relay.welcomeBody = {
+      serverTime: Date.now(),
+      lastSeq: null,
+      pendingAnswers: [],
+      devices: [{ deviceId: "dev-1", pubkey: phone.pubkey, caps: [CAP_ENC] }],
+    };
+
+    const sealer = createSealer({
+      identity: machine,
+      pins: [{ deviceId: "dev-1", pubkey: phone.pubkey }],
+      savePins: () => {},
+      ctx: () => ({ agentId: "a1", agentLabel: "pi@pc", machineId: "m1", machineName: "PC", machineContext: "personal" }),
+    });
+    const receivedInbound: Envelope[] = [];
+    const failures: string[] = [];
+    const conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices, { trustFirstUse: true }),
+      onMessage: (env) => receivedInbound.push(env),
+      onSealFailure: (m) => failures.push(m),
+    });
+    conn.start();
+    try {
+      await waitFor(() => conn.connected && sealer.target()?.deviceId === "dev-1");
+
+      const phoneKey = deriveContentKey(createPrivateKey(phone.privateKeyPem), machine.pubkey, phone.keyId);
+      const sealedMsg = sealText(phoneKey, phone.keyId, "Run tests please", sealedAad(phone.keyId, "user.message", "cmsg-1"));
+      relay.deliver(
+        envelope("user.message", { clientMsgId: "cmsg-1", deviceId: "dev-1", text: sealedMsg, delivery: "auto" }),
+      );
+
+      const sealedAns = sealText(phoneKey, phone.keyId, "Approved with note", sealedAad(phone.keyId, "prompt.answer", "p-42"));
+      relay.deliver(
+        envelope("prompt.answer", { promptId: "p-42", deviceId: "dev-1", answer: { text: sealedAns } }),
+      );
+
+      await waitFor(() => receivedInbound.length === 2);
+      expect(receivedInbound[0]!.t).toBe("user.message");
+      expect((receivedInbound[0]!.d as any).text).toBe("Run tests please");
+      expect(receivedInbound[1]!.t).toBe("prompt.answer");
+      expect((receivedInbound[1]!.d as any).answer).toEqual({ text: "Approved with note" });
+      expect(failures).toEqual([]);
+    } finally {
+      conn.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects undecryptable sealed user.message fast with user.message.ack instead of hanging (JD-01)", async () => {
+    relay = await new FakeRelay().start();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpwire-in-fail-"));
+    const machine = loadOrCreateMachineIdentity(path.join(dir, "machine.key")).identity;
+    const rogue = generateMachineIdentity();
+    relay.welcomeBody = {
+      serverTime: Date.now(),
+      lastSeq: null,
+      pendingAnswers: [],
+      devices: [{ deviceId: "dev-1", pubkey: rogue.pubkey, caps: [CAP_ENC] }],
+    };
+
+    const sealer = createSealer({
+      identity: machine,
+      pins: [{ deviceId: "dev-1", pubkey: phone.pubkey }],
+      savePins: () => {},
+      ctx: () => ({ agentId: "a1", agentLabel: "pi@pc", machineId: "m1", machineName: "PC", machineContext: "personal" }),
+    });
+    const receivedInbound: Envelope[] = [];
+    const failures: string[] = [];
+    const conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices, { trustFirstUse: true }),
+      onMessage: (env) => receivedInbound.push(env),
+      onSealFailure: (m) => failures.push(m),
+    });
+    conn.start();
+    try {
+      await waitFor(() => conn.connected && sealer.issues().length > 0);
+
+      const rogueKey = deriveContentKey(createPrivateKey(rogue.privateKeyPem), machine.pubkey, rogue.keyId);
+      const badBox = sealText(rogueKey, rogue.keyId, "tampered", sealedAad(rogue.keyId, "user.message", "cmsg-bad"));
+      relay.deliver(envelope("user.message", { clientMsgId: "cmsg-bad", deviceId: "dev-1", text: badBox }));
+
+      const acks = await received(relay, "user.message.ack");
+      expect(acks[0]!.d).toEqual({ clientMsgId: "cmsg-bad", disposition: "rejected", error: null });
+      expect(receivedInbound).toHaveLength(0);
+      expect(failures.some((m) => m.includes("user.message"))).toBe(true);
+    } finally {
+      conn.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("seals or omits Runtime.makeHello().openPrompts according to device directory trust (JD-S4)", async () => {
+    relay = await new FakeRelay().start();
+    relay.autoWelcome = false;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpwire-rt-hello-"));
+    const prevCfg = process.env.RP_CONFIG;
+    process.env.RP_CONFIG = path.join(dir, "config.json");
+    const keyPath = path.join(dir, "machine.key");
+    const stored = loadOrCreateMachineIdentity(keyPath);
+    const machine = stored.identity;
+    const rogue = generateMachineIdentity();
+    stored.saveDevicePins([{ deviceId: "dev-1", pubkey: phone.pubkey }]);
+
+    const { pi } = makePi();
+    const ctx = makeCtx({ sessionId: "sess-hello-e2e" });
+    const rt = new Runtime(
+      pi,
+      ctx,
+      baseConfig(relay.url),
+      { ...detectStaticEnv({}), launcher: "pi", herdr: null, spawnId: null },
+      "startup",
+    );
+    try {
+      const openPrompt = rt.broker.openSpec(
+        {
+          kind: "confirm",
+          title: "TOP_SECRET_NATIVE_PROMPT",
+          message: "cat /etc/secret",
+          options: [{ id: "allow", label: "Allow secret" }],
+        },
+        true,
+      );
+
+      // Before welcome: pin exists and directory has not announced anything yet -> awaitDirectory() is true -> omit openPrompts!
+      expect(rt.makeHello().openPrompts).toEqual([]);
+
+      // Start connection and deliver welcome with pinned phone -> makeHello().openPrompts is sealed!
+      rt.start();
+      await received(relay, "agent.hello");
+      relay.deliver(
+        envelope("agent.welcome", {
+          serverTime: Date.now(),
+          lastSeq: null,
+          pendingAnswers: [],
+          devices: [{ deviceId: "dev-1", pubkey: phone.pubkey, caps: [CAP_ENC] }],
+        }),
+      );
+      await waitFor(() => rt.conn.connected);
+
+      const sealedHello = rt.makeHello();
+      expect(sealedHello.openPrompts).toHaveLength(1);
+      const hp = sealedHello.openPrompts[0] as unknown as Record<string, any>;
+      expect(hp.sealedFor).toBe("dev-1");
+      expect(JSON.stringify(hp)).not.toContain("TOP_SECRET_NATIVE_PROMPT");
+      expect(JSON.stringify(hp)).not.toContain("cat /etc/secret");
+      const open = openForPhone(machine.pubkey, machine.keyId);
+      expect(open(hp.title, "prompt.open", openPrompt.id)).toBe("TOP_SECRET_NATIVE_PROMPT");
+      expect(open(hp.message, "prompt.open", openPrompt.id)).toBe("cat /etc/secret");
+      expect(open(hp.options[0].label, "prompt.open", openPrompt.id)).toBe("Allow secret");
+
+      // Hostile key mismatch on devices update -> issues().length > 0 -> fail closed, omit openPrompts!
+      relay.deliver(
+        envelope("agent.devices.update", {
+          devices: [{ deviceId: "dev-1", pubkey: rogue.pubkey, caps: [CAP_ENC] }],
+        }),
+      );
+      await waitFor(() => rt.makeHello().openPrompts.length === 0);
+      expect(rt.makeHello().openPrompts).toEqual([]);
+
+      rt.broker.close(openPrompt);
+    } finally {
+      await rt.dispose();
+      if (prevCfg === undefined) delete process.env.RP_CONFIG;
+      else process.env.RP_CONFIG = prevCfg;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("passes Runtime.makeHello().openPrompts through in clear when no enc1 peer or pin exists (JD-S4)", async () => {
+    relay = await new FakeRelay().start();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpwire-rt-clear-"));
+    const prevCfg = process.env.RP_CONFIG;
+    process.env.RP_CONFIG = path.join(dir, "config.json");
+    const { pi } = makePi();
+    const ctx = makeCtx({ sessionId: "sess-hello-clear" });
+    const rt = new Runtime(
+      pi,
+      ctx,
+      baseConfig(relay.url),
+      { ...detectStaticEnv({}), launcher: "pi", herdr: null, spawnId: null },
+      "startup",
+    );
+    try {
+      const openPrompt = rt.broker.openSpec(
+        { kind: "confirm", title: "Clear prompt title", message: "Clear body" },
+        true,
+      );
+      const hello = rt.makeHello();
+      expect(hello.openPrompts).toHaveLength(1);
+      expect(hello.openPrompts[0]!.title).toBe("Clear prompt title");
+      expect(hello.openPrompts[0]!.message).toBe("Clear body");
+      rt.broker.close(openPrompt);
+    } finally {
+      await rt.dispose();
+      if (prevCfg === undefined) delete process.env.RP_CONFIG;
+      else process.env.RP_CONFIG = prevCfg;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 }
 );

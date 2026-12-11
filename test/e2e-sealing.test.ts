@@ -1,7 +1,7 @@
 import { createPrivateKey } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { generateMachineIdentity } from "../src/shared/e2e/identity.ts";
-import { deriveContentKey, openJson, openText, sealedAad, type Sealed } from "../src/shared/e2e/seal.ts";
+import { deriveContentKey, openJson, openText, sealText, sealedAad, type Sealed } from "../src/shared/e2e/seal.ts";
 import { parseDevices, sealTarget } from "../src/shared/e2e/directory.ts";
 import { createSealer } from "../src/extension/sealing.ts";
 
@@ -261,5 +261,103 @@ describe("seal target selection", () => {
   it("stays in clear with several enc1 devices", () => {
     const enc2 = { deviceId: "d3", pubkey: "c".repeat(80), caps: ["enc1"] };
     expect(sealTarget([enc, enc2])).toBeNull();
+  });
+});
+
+describe("unsealing inbound content (JD-01)", () => {
+  const sealAs = (
+    sender: ReturnType<typeof generateMachineIdentity>,
+    plain: string,
+    t: string,
+    id: string,
+  ): Sealed => {
+    const key = deriveContentKey(createPrivateKey(sender.privateKeyPem), machine.pubkey, sender.keyId);
+    return sealText(key, sender.keyId, plain, sealedAad(sender.keyId, t, id));
+  };
+
+  it("unseals user.message.text sealed with Rp-app AAD (deviceKeyId\\0user.message\\0clientMsgId)", () => {
+    const { sealer } = makeSealer({ devices: [device(phone, "dev-1")] });
+    const box = sealAs(phone, "Deploy to staging now", "user.message", "msg-100");
+    const out = sealer.unsealInbound("user.message", {
+      clientMsgId: "msg-100",
+      deviceId: "dev-1",
+      text: box,
+      delivery: "auto",
+    }) as Record<string, unknown>;
+
+    expect(out.text).toBe("Deploy to staging now");
+    expect(out.clientMsgId).toBe("msg-100");
+    expect(out.delivery).toBe("auto");
+  });
+
+  it("unseals prompt.answer text and questionnaire answers[].text with promptId AAD", () => {
+    const { sealer } = makeSealer({ devices: [device(phone, "dev-1")] });
+    const textBox = sealAs(phone, "Because staging is frozen", "prompt.answer", "prompt-1");
+    const singleOut = sealer.unsealInbound("prompt.answer", {
+      promptId: "prompt-1",
+      deviceId: "dev-1",
+      answer: { text: textBox },
+    }) as Record<string, any>;
+    expect(singleOut.answer.text).toBe("Because staging is frozen");
+
+    const qBox0 = sealAs(phone, "Custom answer A", "prompt.answer", "prompt-q");
+    const qBox1 = sealAs(phone, "Custom answer B", "prompt.answer", "prompt-q");
+    const multiOut = sealer.unsealInbound("prompt.answer", {
+      promptId: "prompt-q",
+      deviceId: "dev-1",
+      answer: {
+        answers: [
+          { questionIndex: 0, text: qBox0 },
+          { questionIndex: 1, optionIds: ["opt-1"] },
+          { questionIndex: 2, text: qBox1 },
+        ],
+      },
+    }) as Record<string, any>;
+    expect(multiOut.answer.answers).toEqual([
+      { questionIndex: 0, text: "Custom answer A" },
+      { questionIndex: 1, optionIds: ["opt-1"] },
+      { questionIndex: 2, text: "Custom answer B" },
+    ]);
+  });
+
+  it("passes clear v1 user.message and prompt.answer bodies through untouched", () => {
+    const { sealer } = makeSealer({ devices: [device(phone, "dev-1")] });
+    const clearMsg = { clientMsgId: "m-clear", text: "plain hello" };
+    expect(sealer.unsealInbound("user.message", clearMsg)).toBe(clearMsg);
+
+    const clearAns = { promptId: "p-clear", answer: { text: "plain reply" } };
+    expect(sealer.unsealInbound("prompt.answer", clearAns)).toBe(clearAns);
+  });
+
+  it("fails closed on unknown/unpinned key, pin mismatch, wrong deviceId, or tampered AAD", () => {
+    const { sealer } = makeSealer({ devices: [device(phone, "dev-1")] });
+
+    // Unknown sender key (tablet is not paired/pinned)
+    const unknownBox = sealAs(tablet, "spoofed", "user.message", "msg-u1");
+    expect(() =>
+      sealer.unsealInbound("user.message", { clientMsgId: "msg-u1", deviceId: "dev-2", text: unknownBox }),
+    ).toThrow(/unknown or unpinned sender key/);
+
+    // Wrong clientMsgId (AAD replay attempt)
+    const phoneBox = sealAs(phone, "secret", "user.message", "msg-a");
+    expect(() =>
+      sealer.unsealInbound("user.message", { clientMsgId: "msg-b", deviceId: "dev-1", text: phoneBox }),
+    ).toThrow(/authentication failed/);
+
+    // Claimed deviceId does not match the pinned device owning box.k
+    expect(() =>
+      sealer.unsealInbound("user.message", { clientMsgId: "msg-a", deviceId: "dev-other", text: phoneBox }),
+    ).toThrow(/unknown or unpinned sender key/);
+
+    // Pin mismatch (directory has issues -> fail closed)
+    const { sealer: mismatched } = makeSealer(
+      { devices: [device(tablet, "dev-1")] },
+      [{ deviceId: "dev-1", pubkey: phone.pubkey }],
+      false,
+    );
+    const mismatchBox = sealAs(tablet, "attacker payload", "user.message", "msg-m1");
+    expect(() =>
+      mismatched.unsealInbound("user.message", { clientMsgId: "msg-m1", deviceId: "dev-1", text: mismatchBox }),
+    ).toThrow(/unsealing refused/);
   });
 });

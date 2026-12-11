@@ -26,6 +26,7 @@ import { HerdrAdapter } from "./bridge/multiplexer.js";
 import { extractRecentCommandOutput, herdrPriorityStatusRank, mapHerdrAgentStatus, normalizeProgress, parseHerdrAgentList, readHerdrPanelSortMode, serializeDevPortsSpec, sortHerdrAgentsForDisplay, } from "./bridge/herdr-discovery.js";
 import { configDir, machineKeyPath } from "../shared/platform.js";
 import { loadOrCreateMachineIdentity } from "../shared/e2e/identity.js";
+import { hasSealed } from "../shared/e2e/seal.js";
 import { AgentMediaUploader } from "../shared/media-upload.js";
 import { encodeHerdrTabId, newId, } from "../shared/protocol.js";
 import { LruSet, atomicWriteFileSync, errMsg, safeUser, stripAnsi, truncateBytes } from "../shared/util.js";
@@ -185,6 +186,16 @@ export class BridgedAgentSession {
                 identity: stored.identity,
                 pins: stored.devicePins,
                 savePins: stored.saveDevicePins,
+                loadPins: () => {
+                    if (!fs.existsSync(keyPath)) {
+                        throw new Error(`machine key at ${keyPath} is missing; refusing to reload device pins`);
+                    }
+                    const reloaded = loadOrCreateMachineIdentity(keyPath);
+                    if (reloaded.identity.keyId !== stored.identity.keyId) {
+                        throw new Error(`machine key at ${keyPath} changed; refusing to reload device pins`);
+                    }
+                    return reloaded.devicePins;
+                },
                 ctx: () => ({
                     agentId: this.agentId,
                     agentLabel: this.sessionDisplayName(),
@@ -203,6 +214,12 @@ export class BridgedAgentSession {
     applyDeviceDirectory(devices) {
         if (!this.sealer)
             return;
+        try {
+            this.sealer.reloadPins?.();
+        }
+        catch (err) {
+            this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] e2e: failed to reload device pins from disk (${errMsg(err)})`);
+        }
         try {
             this.sealer.updateDevices(devices, { trustFirstUse: true });
             for (const issue of this.sealer.issues()) {
@@ -687,8 +704,27 @@ export class BridgedAgentSession {
         this.syncStatusesIfChanged(true, true);
         this.syncModelIfChanged();
         this.conn.needsSnapshot = false;
-        for (const p of pendingAnswers(w))
-            this.broker.handleAnswer(p.promptId, p.answer);
+        for (const p of pendingAnswers(w)) {
+            const unsealed = this.unsealPendingAnswer(p);
+            if (unsealed)
+                this.broker.handleAnswer(unsealed.promptId, unsealed.answer);
+        }
+    }
+    unsealPendingAnswer(p) {
+        if (this.sealer) {
+            try {
+                return this.sealer.unsealInbound("prompt.answer", p);
+            }
+            catch (err) {
+                this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] e2e: failed to unseal pending prompt.answer ${p.promptId}: ${errMsg(err)}`);
+                return null;
+            }
+        }
+        if (hasSealed(p.answer)) {
+            this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] e2e: dropping sealed pending prompt.answer ${p.promptId} without sealer`);
+            return null;
+        }
+        return p;
     }
     sendSnapshotBody(direct, body) {
         if (direct) {

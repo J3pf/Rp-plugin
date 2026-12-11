@@ -1,6 +1,6 @@
-import { keyFingerprint } from "../shared/e2e/identity.js";
+import { keyFingerprint, keyIdForPubkey } from "../shared/e2e/identity.js";
 import { announcedDeviceCount, parseDevices, sealTarget, sealedDevices } from "../shared/e2e/directory.js";
-import { CAP_ENC, deriveContentKey, sealJson, sealText, sealedAad } from "../shared/e2e/seal.js";
+import { CAP_ENC, deriveContentKey, isSealed, openText, sealJson, sealText, sealedAad } from "../shared/e2e/seal.js";
 const encoder = (v) => (typeof v === "string" ? v : null);
 /**
  * Content sealing for protocol v2 (PROTOCOLO-V2.md §4, §10).
@@ -132,6 +132,25 @@ export function createSealer(o) {
             out.questions = sealQuestions(d.questions, target, "prompt.open", promptId);
         return out;
     };
+    const findInboundDevice = (senderKeyId, senderDeviceId) => {
+        if (issues.length > 0) {
+            throw new Error(`unsealing refused: ${issues.join("; ")}`);
+        }
+        const device = devices.find((candidate) => keyIdForPubkey(candidate.pubkey) === senderKeyId &&
+            (!senderDeviceId || candidate.deviceId === senderDeviceId));
+        if (!device) {
+            throw new Error(`unknown or unpinned sender key ${senderKeyId}`);
+        }
+        return device;
+    };
+    const openSealedField = (box, t, id, senderDeviceId) => {
+        const device = findInboundDevice(box.k, senderDeviceId);
+        const plain = openText(keyFor(device), box, sealedAad(box.k, t, id));
+        if (plain === null) {
+            throw new Error(`authentication failed for ${t}`);
+        }
+        return plain;
+    };
     return {
         get caps() {
             return o.identity ? [CAP_ENC] : [];
@@ -159,6 +178,17 @@ export function createSealer(o) {
         },
         devices: () => devices,
         pins: () => pins.map((pin) => ({ ...pin })),
+        reloadPins() {
+            if (!o.loadPins)
+                return;
+            pins = o.loadPins().map((pin) => ({ ...pin }));
+            if (advertised.length > 0) {
+                applyAdvertised(advertised);
+            }
+            else {
+                cache = null;
+            }
+        },
         // Sealing is selected (a pin exists) and the directory has announced nothing at all yet, so waiting for
         // the welcome changes the outcome. A keyless v1 pairing returns false here and keeps the clear path.
         awaitDirectory: () => pins.length > 0 && issues.length === 0 && announced === 0,
@@ -201,6 +231,52 @@ export function createSealer(o) {
                         return d;
                     const promptId = String(body.promptId ?? opts?.id ?? "");
                     return { ...body, preview: sealString(body.preview, target, "prompt.settled", promptId) };
+                }
+                default:
+                    return d;
+            }
+        },
+        unsealInbound(t, d, opts) {
+            if (!d || typeof d !== "object")
+                return d;
+            const body = d;
+            const senderDeviceId = typeof body.deviceId === "string" && body.deviceId ? body.deviceId : undefined;
+            switch (t) {
+                case "user.message": {
+                    if (!isSealed(body.text))
+                        return d;
+                    const clientMsgId = typeof body.clientMsgId === "string" ? body.clientMsgId : (opts?.id ?? "");
+                    const plain = openSealedField(body.text, "user.message", clientMsgId, senderDeviceId);
+                    return { ...body, text: plain };
+                }
+                case "prompt.answer": {
+                    const promptId = typeof body.promptId === "string" ? body.promptId : (opts?.id ?? "");
+                    if (body.answer && typeof body.answer === "object") {
+                        const ans = body.answer;
+                        if (isSealed(ans.text)) {
+                            const plain = openSealedField(ans.text, "prompt.answer", promptId, senderDeviceId);
+                            return { ...body, answer: { ...ans, text: plain } };
+                        }
+                        if (Array.isArray(ans.answers)) {
+                            let changed = false;
+                            const nextAnswers = ans.answers.map((entry) => {
+                                if (!entry || typeof entry !== "object")
+                                    return entry;
+                                const item = entry;
+                                if (!isSealed(item.text))
+                                    return entry;
+                                changed = true;
+                                return { ...item, text: openSealedField(item.text, "prompt.answer", promptId, senderDeviceId) };
+                            });
+                            if (changed)
+                                return { ...body, answer: { ...ans, answers: nextAnswers } };
+                        }
+                    }
+                    if (isSealed(body.text)) {
+                        const plain = openSealedField(body.text, "prompt.answer", promptId, senderDeviceId);
+                        return { ...body, text: plain };
+                    }
+                    return d;
                 }
                 default:
                     return d;
