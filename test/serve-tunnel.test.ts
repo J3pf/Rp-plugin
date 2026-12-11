@@ -303,4 +303,31 @@ describe("startTunnel", () => {
       }),
     ).rejects.toThrow(/requires a valid https:\/\/ public URL/);
   });
+
+  it("advertises https:// in lan mode when tls is enabled, and notes debug/local-network requirement on http:// (JD-02)", async () => {
+    const httpsLogs: string[] = [];
+    const httpsHandle = await startTunnel({
+      provider: "lan",
+      localPort: 8787,
+      lanHost: "192.168.1.50",
+      tls: true,
+      onLog: (l) => httpsLogs.push(l),
+    });
+    expect(httpsHandle.publicUrl).toBe("https://192.168.1.50:8787");
+    expect(httpsLogs.join("\n")).toContain("HTTPS");
+    await httpsHandle.stop();
+
+    const httpLogs: string[] = [];
+    const httpHandle = await startTunnel({
+      provider: "lan",
+      localPort: 8787,
+      lanHost: "192.168.1.50",
+      onLog: (l) => httpLogs.push(l),
+    });
+    expect(httpHandle.publicUrl).toBe("http://192.168.1.50:8787");
+    expect(httpLogs.join("\n")).toMatch(/debug\/local-network/i);
+    expect(httpLogs.join("\n")).toContain("--tls-cert");
+    expect(httpLogs.join("\n")).toContain("--tls-key");
+    await httpHandle.stop();
+  });
 });

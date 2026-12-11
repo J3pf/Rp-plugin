@@ -1,4 +1,6 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -21,16 +23,21 @@ afterEach(() => {
   for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
 
-/** Fake relay: answers /healthz on the port taken from the config file passed with --config. */
+/** Fake relay: answers /healthz on the port taken from the config file passed with --config (HTTP or HTTPS when cfg.tls is set). */
 const FAKE_RELAY = `
 const fs = require("node:fs");
 const http = require("node:http");
+const https = require("node:https");
 const i = process.argv.indexOf("--config");
 const cfg = JSON.parse(fs.readFileSync(process.argv[i + 1], "utf8"));
-http.createServer((req, res) => {
+const handler = (req, res) => {
   if (req.url === "/healthz") { res.writeHead(200); res.end("{}"); return; }
   res.writeHead(404); res.end();
-}).listen(cfg.listen.port, cfg.listen.host, () => console.log("ready"));
+};
+const server = cfg.tls
+  ? https.createServer({ cert: fs.readFileSync(cfg.tls.cert), key: fs.readFileSync(cfg.tls.key) }, handler)
+  : http.createServer(handler);
+server.listen(cfg.listen.port, cfg.listen.host, () => console.log("ready"));
 setInterval(() => {}, 1000);
 `;
 /** Writes a fake relay module and returns its path, used through serve.relayPath. */
@@ -103,6 +110,23 @@ describe("resolveServeSettings", () => {
       /unknown serve.tunnel "ngrok"/,
     );
   });
+
+  it("validates TLS cert/key as a pair and resolves env/config overrides (JD-02)", () => {
+    expect(() =>
+      resolveServeSettings({ serve: { tunnel: "lan", tlsCert: "/tmp/a.crt" } }, {} as NodeJS.ProcessEnv, "linux"),
+    ).toThrow(/requires both --tls-cert and --tls-key/);
+    expect(() =>
+      resolveServeSettings({ serve: { tunnel: "lan" } }, { RP_SERVE_TLS_KEY: "/tmp/a.key" } as NodeJS.ProcessEnv, "linux"),
+    ).toThrow(/requires both --tls-cert and --tls-key/);
+
+    const resolved = resolveServeSettings(
+      { serve: { tunnel: "lan", tlsCert: "/cfg/a.crt", tlsKey: "/cfg/a.key" } },
+      { RP_SERVE_TLS_CERT: "/env/b.crt", RP_SERVE_TLS_KEY: "/env/b.key" } as NodeJS.ProcessEnv,
+      "linux",
+    );
+    expect(resolved.tlsCert).toBe(path.resolve("/env/b.crt"));
+    expect(resolved.tlsKey).toBe(path.resolve("/env/b.key"));
+  });
 });
 
 describe("startServe", () => {
@@ -158,8 +182,75 @@ describe("startServe", () => {
       const cfg = JSON.parse(fs.readFileSync(path.join(dataDir, "relay.json"), "utf8"));
       expect(cfg.listen).toEqual({ host: "0.0.0.0", port: serve.port });
       expect(cfg.publicUrl).toBe(`http://192.168.1.77:${serve.port}`);
+      expect(cfg.tls).toBeUndefined();
     } finally {
       await serve.stop();
+    }
+  });
+
+  it("writes tls { cert, key } to relay.json and advertises https://<lan-ip>:<port> in lan TLS mode (JD-02)", async () => {
+    const dataDir = tmp();
+    const certPath = path.join(dataDir, "lan.crt");
+    const keyPath = path.join(dataDir, "lan.key");
+    execFileSync("openssl", [
+      "req",
+      "-x509",
+      "-newkey",
+      "ec",
+      "-pkeyopt",
+      "ec_paramgen_curve:prime256v1",
+      "-keyout",
+      keyPath,
+      "-out",
+      certPath,
+      "-days",
+      "1",
+      "-nodes",
+      "-subj",
+      "/CN=192.168.1.77",
+    ], { stdio: "ignore" });
+
+    const serve = await startServe({
+      tunnel: "lan",
+      lanHost: "192.168.1.77",
+      tlsCert: certPath,
+      tlsKey: keyPath,
+      relayPath: fakeRelay(dataDir),
+      dataDir,
+      onLog: () => {},
+      healthTimeoutMs: 10_000,
+    });
+    try {
+      expect(serve.publicUrl).toBe(`https://192.168.1.77:${serve.port}`);
+      expect(serve.tls).toBe(true);
+      const cfg = JSON.parse(fs.readFileSync(path.join(dataDir, "relay.json"), "utf8"));
+      expect(cfg.publicUrl).toBe(`https://192.168.1.77:${serve.port}`);
+      expect(cfg.tls).toEqual({ cert: certPath, key: keyPath });
+    } finally {
+      await serve.stop();
+    }
+  });
+
+  it("fails fast instead of falling back to an ephemeral port when cloudflare-named preferredPort is busy (JD-S6)", async () => {
+    const dataDir = tmp();
+    const blocker = net.createServer();
+    await new Promise<void>((r) => blocker.listen(0, "127.0.0.1", r));
+    const busyPort = (blocker.address() as net.AddressInfo).port;
+    try {
+      await expect(
+        startServe({
+          tunnel: "cloudflare-named",
+          tunnelToken: "secret-tok",
+          publicUrl: "https://rp.custom.example",
+          preferredPort: busyPort,
+          relayPath: fakeRelay(dataDir),
+          dataDir,
+          onLog: () => {},
+          healthTimeoutMs: 5_000,
+        }),
+      ).rejects.toThrow(new RegExp(`port ${busyPort}.*already in use`, "i"));
+    } finally {
+      await new Promise<void>((r) => blocker.close(() => r()));
     }
   });
 
@@ -310,6 +401,68 @@ describe("rp-host serve CLI", () => {
       startServe: startMock as never,
       waitForStop: async () => {},
     });
-    expect(startMock).toHaveBeenCalledWith(expect.objectContaining({ preferredPort: 4567 }));
+    expect(startMock).toHaveBeenCalledWith(expect.objectContaining({ preferredPort: 4567, strictPort: true }));
+  });
+
+  it("allows CLI --tunnel to override an invalid RP_SERVE_TUNNEL env value (JD-S8)", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    process.env.RP_SERVE_TUNNEL = "bogus-invalid-provider";
+    const dataDir = tmp();
+    const startMock = vi.fn(async () => ({
+      publicUrl: "http://127.0.0.1:4567",
+      port: 4567,
+      dataDir,
+      relayConfigPath: "",
+      provider: "none" as const,
+      stopped: () => true,
+      stop: async () => {},
+    }));
+    await main(["serve", "--data-dir", dataDir, "--tunnel", "none"], {
+      startServe: startMock as never,
+      waitForStop: async () => {},
+    });
+    expect(startMock).toHaveBeenCalledWith(expect.objectContaining({ tunnel: "none" }));
+  });
+
+  it("forwards --tls-cert and --tls-key on rp-host serve --tunnel lan (JD-02)", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const dataDir = tmp();
+    const startMock = vi.fn(async () => ({
+      publicUrl: "https://192.168.1.50:8787",
+      port: 8787,
+      tls: true,
+      dataDir,
+      relayConfigPath: "",
+      provider: "lan" as const,
+      stopped: () => true,
+      stop: async () => {},
+    }));
+    await main(
+      [
+        "serve",
+        "--data-dir",
+        dataDir,
+        "--tunnel",
+        "lan",
+        "--host",
+        "192.168.1.50",
+        "--tls-cert",
+        "/tmp/lan.crt",
+        "--tls-key",
+        "/tmp/lan.key",
+      ],
+      {
+        startServe: startMock as never,
+        waitForStop: async () => {},
+      },
+    );
+    expect(startMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tunnel: "lan",
+        lanHost: "192.168.1.50",
+        tlsCert: path.resolve("/tmp/lan.crt"),
+        tlsKey: path.resolve("/tmp/lan.key"),
+      }),
+    );
   });
 });

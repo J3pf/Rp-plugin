@@ -24,12 +24,21 @@ function harness(overrides: { cli?: (args: string[], configPath: string) => Prom
   const paired: Array<{ url: string; code: string; body: Record<string, unknown> }> = [];
   const lines: string[] = [];
   const stopServe = vi.fn(async () => {});
-  const startServe = vi.fn(async () => ({
+  const startServe = vi.fn(async (): Promise<{
+    publicUrl: string;
+    port: number;
+    tls?: boolean;
+    dataDir: string;
+    relayConfigPath: string;
+    provider: "cloudflared" | "cloudflare-named" | "tailscale" | "tailscale-serve" | "lan" | "none";
+    stopped: () => boolean;
+    stop: () => Promise<void>;
+  }> => ({
     publicUrl: "https://direct.example",
     port: 4321,
     dataDir: "/tmp/x",
     relayConfigPath: "/tmp/x/relay.json",
-    provider: "cloudflared" as const,
+    provider: "cloudflared",
     stopped: () => false,
     stop: stopServe,
   }));
@@ -144,6 +153,39 @@ describe("startDirectMode", () => {
     const onUrlChange = vi.fn();
     const r = await run(h, dir, { preferredPort: 4512, onUrlChange });
     expect(h.startServe).toHaveBeenCalledWith(expect.objectContaining({ preferredPort: 4512, onUrlChange }));
+    await r.stop();
+  });
+
+  it("forwards tlsCert/tlsKey and pairs over https:// when serve.tls is enabled for LAN mode (JD-02)", async () => {
+    const dir = dataDir();
+    const h = harness();
+    h.startServe.mockResolvedValueOnce({
+      publicUrl: "https://192.168.1.50:8787",
+      port: 8787,
+      tls: true,
+      dataDir: dir,
+      relayConfigPath: path.join(dir, "relay.json"),
+      provider: "lan",
+      stopped: () => false,
+      stop: h.stopServe,
+    });
+    const r = await run(h, dir, {
+      tunnel: "lan",
+      lanHost: "192.168.1.50",
+      tlsCert: "/tmp/lan.crt",
+      tlsKey: "/tmp/lan.key",
+    });
+    expect(h.startServe).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tunnel: "lan",
+        lanHost: "192.168.1.50",
+        tlsCert: "/tmp/lan.crt",
+        tlsKey: "/tmp/lan.key",
+      }),
+    );
+    expect(r.publicUrl).toBe("https://192.168.1.50:8787");
+    expect(r.localUrl).toBe("https://192.168.1.50:8787");
+    expect(h.paired[0]!.url).toBe("https://192.168.1.50:8787");
     await r.stop();
   });
 });

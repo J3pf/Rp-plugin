@@ -49,6 +49,16 @@ describe("relay config for the embedded single-host profile", () => {
     const lanCfg = buildRelayConfig({ publicUrl: "http://192.168.1.42:4321", port: 4321, host: "0.0.0.0", dataDir: "/tmp/rp" });
     expect(lanCfg.listen).toEqual({ host: "0.0.0.0", port: 4321 });
     expect(lanCfg.publicUrl).toBe("http://192.168.1.42:4321");
+    expect(lanCfg.tls).toBeUndefined();
+
+    const lanTlsCfg = buildRelayConfig({
+      publicUrl: "https://192.168.1.42:4321",
+      port: 4321,
+      host: "0.0.0.0",
+      tls: { cert: "/etc/rp/lan.crt", key: "/etc/rp/lan.key" },
+      dataDir: "/tmp/rp",
+    });
+    expect(lanTlsCfg.tls).toEqual({ cert: "/etc/rp/lan.crt", key: "/etc/rp/lan.key" });
   });
 
   it("picks a free port on 0.0.0.0 for LAN mode", async () => {
@@ -62,13 +72,17 @@ describe("relay config for the embedded single-host profile", () => {
     const reused = await pickFreePort("127.0.0.1", port);
     expect(reused).toBe(port);
 
-    // If preferredPort is occupied, pickFreePort falls back to another free port.
+    // If preferredPort is occupied, pickFreePort falls back unless strictPort is set (JD-S6).
     const blocker = net.createServer();
     await new Promise<void>((r) => blocker.listen(port, "127.0.0.1", r));
     try {
       const fallback = await pickFreePort("127.0.0.1", port);
       expect(fallback).toBeGreaterThan(0);
       expect(fallback).not.toBe(port);
+
+      await expect(pickFreePort("127.0.0.1", port, { strictPort: true })).rejects.toThrow(
+        new RegExp(`port ${port}.*already in use`, "i"),
+      );
     } finally {
       await new Promise<void>((r) => blocker.close(() => r()));
     }

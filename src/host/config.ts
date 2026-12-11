@@ -38,6 +38,8 @@ export const DEFAULT_HOST_CONFIG: HostConfig = {
     lanHost: null,
     tunnelToken: null,
     publicUrl: null,
+    tlsCert: null,
+    tlsKey: null,
   },
 };
 
@@ -75,6 +77,8 @@ export function normalizeHostConfig(raw: any, home?: string): HostConfig {
     lanHost: typeof serveIn.lanHost === "string" && serveIn.lanHost.trim() ? serveIn.lanHost.trim() : null,
     tunnelToken: typeof serveIn.tunnelToken === "string" && serveIn.tunnelToken.trim() ? serveIn.tunnelToken.trim() : null,
     publicUrl: typeof serveIn.publicUrl === "string" && serveIn.publicUrl.trim() ? serveIn.publicUrl.trim() : null,
+    tlsCert: typeof serveIn.tlsCert === "string" && serveIn.tlsCert.trim() ? path.resolve(expandHome(serveIn.tlsCert.trim(), home)) : null,
+    tlsKey: typeof serveIn.tlsKey === "string" && serveIn.tlsKey.trim() ? path.resolve(expandHome(serveIn.tlsKey.trim(), home)) : null,
   };
   return {
     roots: rootsIn.map((p) => path.resolve(expandHome(p, home))),

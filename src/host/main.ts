@@ -17,7 +17,9 @@ Usage: rp-host <command>
   serve       Direct mode: run an embedded relay behind a tunnel and print its public URL
               --tunnel <cloudflared|cloudflare-named|tailscale|tailscale-serve|lan|none>   tunnel provider (default from host.json)
               --port <port>                           preferred port for the embedded relay
-              --host <lan-ip>                         explicit LAN IP/hostname for --tunnel lan (binds 0.0.0.0, local HTTP)
+              --host <lan-ip>                         explicit LAN IP/hostname for --tunnel lan (binds 0.0.0.0; HTTP by default, HTTPS with --tls-cert/--tls-key)
+              --tls-cert <pem>                        TLS certificate PEM path for --tunnel lan HTTPS (or RP_SERVE_TLS_CERT)
+              --tls-key <pem>                         TLS private key PEM path for --tunnel lan HTTPS (or RP_SERVE_TLS_KEY)
               --tunnel-token <token>                  Cloudflare named tunnel token (or RP_SERVE_TUNNEL_TOKEN)
               --public-url <https://...>              permanent HTTPS public URL for --tunnel cloudflare-named (or RP_SERVE_PUBLIC_URL)
               --data-dir <path>                       where the embedded relay keeps its data
@@ -154,6 +156,8 @@ export function parseServeArgs(argv: string[]): {
   host?: string;
   tunnelToken?: string;
   publicUrl?: string;
+  tlsCert?: string;
+  tlsKey?: string;
 } {
   const out: {
     tunnel?: string;
@@ -164,6 +168,8 @@ export function parseServeArgs(argv: string[]): {
     host?: string;
     tunnelToken?: string;
     publicUrl?: string;
+    tlsCert?: string;
+    tlsKey?: string;
   } = {};
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
@@ -188,6 +194,8 @@ export function parseServeArgs(argv: string[]): {
       }
       out.port = parsed;
     } else if (flag === "--host") out.host = value();
+    else if (flag === "--tls-cert") out.tlsCert = value();
+    else if (flag === "--tls-key") out.tlsKey = value();
     else if (flag === "--tunnel-token") out.tunnelToken = value();
     else if (flag === "--public-url") out.publicUrl = value();
     else if (flag === "--data-dir") out.dataDir = value();
@@ -224,6 +232,12 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
       // Lazy, like every other host-config reader in this file: `origin/main` made those imports runtime-only.
       const { loadHostConfig } = await import("./config.ts");
       const { cfg } = loadHostConfig();
+      const effectiveEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        ...(flags.tunnel ? { RP_SERVE_TUNNEL: flags.tunnel } : {}),
+        ...(flags.tlsCert ? { RP_SERVE_TLS_CERT: flags.tlsCert } : {}),
+        ...(flags.tlsKey ? { RP_SERVE_TLS_KEY: flags.tlsKey } : {}),
+      };
       let settings = resolveServeSettings(
         {
           serve: {
@@ -234,9 +248,11 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
             lanHost: flags.host ?? cfg.serve.lanHost,
             tunnelToken: flags.tunnelToken ?? cfg.serve.tunnelToken,
             publicUrl: flags.publicUrl ?? cfg.serve.publicUrl,
+            tlsCert: flags.tlsCert ?? cfg.serve.tlsCert,
+            tlsKey: flags.tlsKey ?? cfg.serve.tlsKey,
           },
         },
-        process.env,
+        effectiveEnv,
         process.platform,
       );
       if (flags.tunnel) settings = { ...settings, tunnel: flags.tunnel as typeof settings.tunnel };
@@ -246,7 +262,7 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
       const runServe = deps.startServe ?? startServe;
       const serve: ServeHandle = await runServe({
         ...settings,
-        ...(flags.port !== undefined ? { preferredPort: flags.port } : {}),
+        ...(flags.port !== undefined ? { preferredPort: flags.port, strictPort: true } : {}),
         onLog: (m) => console.error(`[rp-host] ${m}`),
       });
       // Machine-readable readiness line: the extension parses it to paint the pairing QR (T6).

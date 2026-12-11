@@ -1,6 +1,6 @@
 import os from "node:os";
 import path from "node:path";
-import { configDir } from "../../shared/platform.js";
+import { configDir, expandHome } from "../../shared/platform.js";
 import { buildRelayConfig, pickFreePort, resolveRelayCommand, startRelayProcess, waitForHealth, writeRelayConfig, } from "./relay.js";
 import { startTunnel } from "./tunnel.js";
 export const TUNNEL_PROVIDERS = [
@@ -18,6 +18,19 @@ function cleanOptional(value) {
     const trimmed = value.trim();
     return trimmed ? trimmed : null;
 }
+function validateTlsPair(certRaw, keyRaw) {
+    const cert = cleanOptional(certRaw);
+    const key = cleanOptional(keyRaw);
+    if ((cert && !key) || (!cert && key)) {
+        throw new Error("serve TLS requires both --tls-cert and --tls-key (or RP_SERVE_TLS_CERT + RP_SERVE_TLS_KEY / serve.tlsCert + serve.tlsKey)");
+    }
+    if (!cert || !key)
+        return null;
+    return {
+        cert: path.resolve(expandHome(cert, os.homedir())),
+        key: path.resolve(expandHome(key, os.homedir())),
+    };
+}
 /**
  * Resolves the embedded stack settings: explicit environment overrides win over `host.json`,
  * and the relay data lives under the RP config directory so it survives upgrades.
@@ -29,6 +42,7 @@ export function resolveServeSettings(host, env = process.env, platform = process
     if (!TUNNEL_PROVIDERS.includes(tunnel)) {
         throw new Error(`unknown serve.tunnel "${String(tunnelRaw)}" (expected ${PROVIDER_HINT})`);
     }
+    const tls = validateTlsPair(cleanOptional(env.RP_SERVE_TLS_CERT) ?? cleanOptional(cfg.tlsCert), cleanOptional(env.RP_SERVE_TLS_KEY) ?? cleanOptional(cfg.tlsKey));
     const dataDir = env.RP_SERVE_DATA_DIR ?? cfg.dataDir ?? path.join(configDir(env, platform, os.homedir()), "direct");
     return {
         tunnel,
@@ -38,6 +52,8 @@ export function resolveServeSettings(host, env = process.env, platform = process
         lanHost: cleanOptional(env.RP_SERVE_LAN_HOST) ?? cleanOptional(cfg.lanHost),
         tunnelToken: cleanOptional(env.RP_SERVE_TUNNEL_TOKEN) ?? cleanOptional(cfg.tunnelToken),
         publicUrl: cleanOptional(env.RP_SERVE_PUBLIC_URL) ?? cleanOptional(cfg.publicUrl),
+        tlsCert: tls?.cert ?? null,
+        tlsKey: tls?.key ?? null,
     };
 }
 /**
@@ -45,8 +61,11 @@ export function resolveServeSettings(host, env = process.env, platform = process
  * then the relay as a supervised child. A failure anywhere tears the whole stack down.
  */
 export async function startServe(o) {
+    const tlsPair = validateTlsPair(o.tlsCert, o.tlsKey);
+    const lanTls = o.tunnel === "lan" ? tlsPair : null;
     const listenHost = o.host ?? (o.tunnel === "lan" ? "0.0.0.0" : "127.0.0.1");
-    const port = await pickFreePort(listenHost, o.preferredPort);
+    const strictPort = o.strictPort ?? (o.tunnel === "cloudflare-named" && o.preferredPort !== undefined);
+    const port = await pickFreePort(listenHost, o.preferredPort, { strictPort });
     const relayConfigPath = path.join(o.dataDir, "relay.json");
     const tunnel = await startTunnel({
         provider: o.tunnel,
@@ -59,6 +78,7 @@ export async function startServe(o) {
                     port,
                     dataDir: path.join(o.dataDir, "relay-data"),
                     host: listenHost,
+                    tls: lanTls,
                     logLevel: o.logLevel,
                 }));
             }
@@ -74,6 +94,7 @@ export async function startServe(o) {
         networkInterfaces: o.networkInterfaces,
         tunnelToken: o.tunnelToken,
         publicUrl: o.publicUrl,
+        tls: lanTls !== null,
     });
     let relay;
     try {
@@ -82,12 +103,14 @@ export async function startServe(o) {
             port,
             dataDir: path.join(o.dataDir, "relay-data"),
             host: listenHost,
+            tls: lanTls,
             logLevel: o.logLevel,
         }));
         relay = await startRelayProcess({
             command: resolveRelayCommand({ relayCommand: o.relayCommand, relayPath: o.relayPath }),
             configPath: relayConfigPath,
-            healthUrl: `http://127.0.0.1:${port}/healthz`,
+            healthUrl: `${lanTls ? "https" : "http"}://127.0.0.1:${port}/healthz`,
+            ...(lanTls ? { tlsCertPath: lanTls.cert } : {}),
             onLog: o.onLog,
             timeoutMs: o.healthTimeoutMs,
             env: { ...process.env, RP_SERVE_CHILD: "1" },
@@ -104,6 +127,7 @@ export async function startServe(o) {
         },
         port,
         listenHost,
+        ...(lanTls ? { tls: true } : {}),
         dataDir: o.dataDir,
         relayConfigPath,
         provider: o.tunnel,

@@ -1,4 +1,6 @@
+import { X509Certificate } from "node:crypto";
 import fs from "node:fs";
+import https from "node:https";
 import net from "node:net";
 import path from "node:path";
 import { ChildSupervisor } from "./supervisor.js";
@@ -9,6 +11,7 @@ export function buildRelayConfig(o) {
         listen: { host: o.host ?? "127.0.0.1", port: o.port },
         publicUrl: o.publicUrl,
         dataDir: o.dataDir,
+        ...(o.tls ? { tls: { cert: o.tls.cert, key: o.tls.key } } : {}),
         backup: { enabled: false, intervalMinutes: 1440, keepDays: 1 },
         ...(o.logLevel ? { logLevel: o.logLevel } : {}),
     };
@@ -66,29 +69,70 @@ function tryBindPort(host, port) {
         });
     });
 }
-/** Asks the OS for an unused loopback port, trying `preferredPort` first when provided and valid. */
-export async function pickFreePort(host = "127.0.0.1", preferredPort) {
+/**
+ * Asks the OS for an unused port, trying `preferredPort` first when provided and valid.
+ * When `strictPort` is true and `preferredPort` is busy, fails fast instead of falling back to an ephemeral port.
+ */
+export async function pickFreePort(host = "127.0.0.1", preferredPort, opts) {
     if (typeof preferredPort === "number" && Number.isInteger(preferredPort) && preferredPort >= 1 && preferredPort <= 65535) {
         try {
             return await tryBindPort(host, preferredPort);
         }
-        catch {
+        catch (err) {
+            if (opts?.strictPort) {
+                const detail = err instanceof Error ? err.message : String(err);
+                throw new Error(`port ${preferredPort} on ${host} is already in use or unavailable (${detail}); refusing to fall back to an ephemeral port`);
+            }
             // Preferred port is busy or unavailable; fall back to an ephemeral port.
         }
     }
     return tryBindPort(host, 0);
 }
+function probePinnedHttpsHealth(url, expectedFingerprint256, timeoutMs) {
+    return new Promise((resolve, reject) => {
+        const req = https.get(url, {
+            // Loopback health probe against the child relay we just spawned; we pin the exact configured cert below.
+            rejectUnauthorized: false,
+            timeout: timeoutMs,
+        }, (res) => {
+            const peer = res.socket?.getPeerCertificate?.();
+            res.resume();
+            if (!peer?.fingerprint256 || peer.fingerprint256 !== expectedFingerprint256) {
+                reject(new Error("TLS health probe certificate fingerprint mismatch"));
+                return;
+            }
+            const status = res.statusCode ?? 0;
+            resolve({ ok: status >= 200 && status < 300, status });
+        });
+        req.on("timeout", () => {
+            req.destroy(new Error("health probe timeout"));
+        });
+        req.on("error", reject);
+    });
+}
 export async function waitForHealth(o) {
     const timeoutMs = o.timeoutMs ?? 30_000;
     const intervalMs = o.intervalMs ?? 250;
     const deadline = Date.now() + timeoutMs;
+    const expectedFingerprint = o.tlsCertPath && o.url.startsWith("https://")
+        ? new X509Certificate(fs.readFileSync(o.tlsCertPath)).fingerprint256
+        : null;
     let lastError = "";
     while (Date.now() < deadline) {
         try {
-            const res = await fetch(o.url, { signal: AbortSignal.timeout(Math.min(2_000, intervalMs * 8)) });
-            if (res.ok)
-                return;
-            lastError = `HTTP ${res.status}`;
+            const probeTimeout = Math.min(2_000, intervalMs * 8);
+            if (expectedFingerprint) {
+                const res = await probePinnedHttpsHealth(o.url, expectedFingerprint, probeTimeout);
+                if (res.ok)
+                    return;
+                lastError = `HTTP ${res.status}`;
+            }
+            else {
+                const res = await fetch(o.url, { signal: AbortSignal.timeout(probeTimeout) });
+                if (res.ok)
+                    return;
+                lastError = `HTTP ${res.status}`;
+            }
         }
         catch (err) {
             lastError = err instanceof Error ? err.message : String(err);
@@ -131,7 +175,10 @@ export async function startRelayProcess(o) {
     });
     await supervisor.start();
     try {
-        await Promise.race([waitForHealth({ url: o.healthUrl, timeoutMs: o.timeoutMs ?? 30_000 }), fatal]);
+        await Promise.race([
+            waitForHealth({ url: o.healthUrl, timeoutMs: o.timeoutMs ?? 30_000, tlsCertPath: o.tlsCertPath }),
+            fatal,
+        ]);
     }
     catch (err) {
         await supervisor.stop();

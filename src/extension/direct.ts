@@ -58,12 +58,18 @@ export interface DirectRequest {
   relayPath?: string | null;
   /** Loopback port to try first before falling back to an ephemeral OS port. */
   preferredPort?: number;
+  /** When true, fail fast if `preferredPort` is busy instead of falling back to an ephemeral port. */
+  strictPort?: boolean;
   /** Optional explicit LAN IP/hostname for `--tunnel lan`. */
   lanHost?: string | null;
   /** Cloudflare named-tunnel token (`TUNNEL_TOKEN`) for `--tunnel cloudflare-named`. */
   tunnelToken?: string | null;
   /** Permanent HTTPS public URL for `--tunnel cloudflare-named`. */
   publicUrl?: string | null;
+  /** Optional TLS certificate path (PEM) for `--tunnel lan` HTTPS mode. */
+  tlsCert?: string | null;
+  /** Optional TLS private key path (PEM) for `--tunnel lan` HTTPS mode. */
+  tlsKey?: string | null;
   name?: string;
   context?: string;
   onLog: (line: string) => void;
@@ -158,14 +164,17 @@ export async function startDirectMode(req: DirectRequest): Promise<DirectRun> {
     relayCommand: req.relayCommand ?? null,
     relayPath: req.relayPath ?? null,
     ...(req.preferredPort !== undefined ? { preferredPort: req.preferredPort } : {}),
+    ...(req.strictPort !== undefined ? { strictPort: req.strictPort } : {}),
     ...(req.lanHost ? { lanHost: req.lanHost } : {}),
     ...(req.tunnelToken ? { tunnelToken: req.tunnelToken } : {}),
     ...(req.publicUrl ? { publicUrl: req.publicUrl } : {}),
+    ...(req.tlsCert ? { tlsCert: req.tlsCert } : {}),
+    ...(req.tlsKey ? { tlsKey: req.tlsKey } : {}),
     dataDir: req.dataDir,
     onLog: req.onLog,
     ...(req.onUrlChange ? { onUrlChange: req.onUrlChange } : {}),
   });
-  const localUrl = `http://127.0.0.1:${serve.port}`;
+  const localUrl = serve.tls ? serve.publicUrl : `http://127.0.0.1:${serve.port}`;
 
   try {
     let stored = readStoredMachine(path.join(req.dataDir, MACHINE_FILE));

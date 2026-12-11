@@ -289,7 +289,7 @@ async function startCloudflareNamed(opts) {
 }
 /**
  * Local Wi-Fi / LAN transport: no external tunnel process; the embedded relay binds on `0.0.0.0`
- * and advertises `http://<lan-ip>:<port>` for phones on the same local network.
+ * and advertises `https://<lan-ip>:<port>` when TLS cert/key are configured, or `http://<lan-ip>:<port>` otherwise.
  */
 async function startLan(opts) {
     const explicit = typeof opts.lanHost === "string" ? opts.lanHost.trim() : "";
@@ -299,8 +299,14 @@ async function startLan(opts) {
     if (!host) {
         throw new Error("lan tunnel could not detect a local IPv4 address (pass --host <lan-ip> or set RP_SERVE_LAN_HOST / serve.lanHost)");
     }
-    const publicUrl = `http://${host}:${opts.localPort}`;
-    opts.onLog(`lan: exposing embedded relay at ${publicUrl} (local network HTTP only; use tailscale-serve or cloudflare-named for HTTPS)`);
+    const scheme = opts.tls ? "https" : "http";
+    const publicUrl = `${scheme}://${host}:${opts.localPort}`;
+    if (opts.tls) {
+        opts.onLog(`lan: exposing embedded relay over HTTPS at ${publicUrl}`);
+    }
+    else {
+        opts.onLog(`lan: exposing embedded relay at ${publicUrl} (local network HTTP only; cleartext http:// LAN requires a debug/local-network app build — pass --tls-cert and --tls-key for release HTTPS, or use tailscale-serve / cloudflare-named)`);
+    }
     let stopped = false;
     return {
         provider: "lan",

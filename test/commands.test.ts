@@ -627,4 +627,175 @@ describe("serve usage and relay overrides", () => {
       else process.env.RP_CONFIG = prevCfg;
     }
   });
+
+  it("registers active direct stack before pi.sendMessage and cleans up + restores previousRelay if sendMessage throws (JD-03)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpserve-jd03-err-"));
+    deviceTestDirs.push(dir);
+    const cfgPath = path.join(dir, "config.json");
+    const cfg = baseConfig("https://old.relay.example", {
+      machineId: "m-old",
+      machineToken: "tok-old",
+    });
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+
+    const stopRun = vi.fn(async () => {});
+    const startDirect = vi.fn(async () => ({
+      ...okRun,
+      publicUrl: "https://direct.example",
+      localUrl: "http://127.0.0.1:4344",
+      port: 4344,
+      tunnel: "cloudflared" as const,
+      dataDir: dir,
+      stop: stopRun,
+    }));
+    const ui = makeUi();
+    const { pi, commands } = makePi();
+    pi.sendMessage = vi.fn(async () => {
+      throw new Error("TUI sendMessage failed");
+    }) as any;
+    const startRuntime = vi.fn();
+    const stopRuntime = vi.fn(async () => {});
+
+    registerCommands(pi as never, {
+      cfg: cfg as never,
+      cfgPath,
+      getRuntime: () => undefined,
+      startRuntime,
+      stopRuntime,
+      startDirect: startDirect as never,
+    });
+
+    await commands.get("rp")!.handler("serve", makeCtx({ ui }) as never);
+
+    expect(stopRun).toHaveBeenCalledOnce();
+    expect(getActiveDirect()).toBeNull();
+    expect(startRuntime).not.toHaveBeenCalled();
+    const restored = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    expect(restored.relayUrl).toBe("https://old.relay.example");
+    expect(restored.machineId).toBe("m-old");
+    expect(restored.machineToken).toBe("tok-old");
+    expect(cfg.relayUrl).toBe("https://old.relay.example");
+    expect(ui.mocks.notify.mock.calls.some((c: any[]) => String(c[0]).includes("TUI sendMessage failed") && c[1] === "error")).toBe(true);
+  });
+
+  it("tears down direct stack and restores previousRelay if session_shutdown fires mid-flight during pi.sendMessage (JD-03)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpserve-jd03-shut-"));
+    deviceTestDirs.push(dir);
+    const cfgPath = path.join(dir, "config.json");
+    const cfg = baseConfig("https://old.relay.example", {
+      machineId: "m-old",
+      machineToken: "tok-old",
+    });
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+
+    const stopRun = vi.fn(async () => {});
+    const startDirect = vi.fn(async () => ({
+      ...okRun,
+      publicUrl: "https://direct.example",
+      localUrl: "http://127.0.0.1:4345",
+      port: 4345,
+      tunnel: "cloudflared" as const,
+      dataDir: dir,
+      stop: stopRun,
+    }));
+    const ui = makeUi();
+    const { pi, commands } = makePi();
+    let resolveSend!: () => void;
+    const sendStarted = new Promise<void>((r) => {
+      pi.sendMessage = vi.fn(async () => {
+        r();
+        await new Promise<void>((res) => {
+          resolveSend = res;
+        });
+      }) as any;
+    });
+    const startRuntime = vi.fn();
+    const stopRuntime = vi.fn(async () => {});
+
+    registerCommands(pi as never, {
+      cfg: cfg as never,
+      cfgPath,
+      getRuntime: () => undefined,
+      startRuntime,
+      stopRuntime,
+      startDirect: startDirect as never,
+    });
+
+    const servePromise = commands.get("rp")!.handler("serve", makeCtx({ ui }) as never);
+    await sendStarted;
+
+    // Active direct handle is already registered while pi.sendMessage is in flight.
+    expect(getActiveDirect()?.publicUrl).toBe("https://direct.example");
+    // Simulate session_shutdown stopping the active direct stack before pi.sendMessage resolves.
+    await stopActiveDirect();
+    expect(stopRun).toHaveBeenCalledOnce();
+
+    resolveSend();
+    await servePromise;
+
+    expect(startRuntime).not.toHaveBeenCalled();
+    const restored = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    expect(restored.relayUrl).toBe("https://old.relay.example");
+    expect(restored.machineId).toBe("m-old");
+    expect(restored.machineToken).toBe("tok-old");
+  });
+
+  it("supports --tls-cert / --tls-key on /rp serve --tunnel lan, validates pair, and notes HTTP debug requirement without TLS (JD-02)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpserve-jd02-"));
+    deviceTestDirs.push(dir);
+    const cfgPath = path.join(dir, "config.json");
+    const cfg = baseConfig("https://vps.example");
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+
+    const startDirect = vi.fn(async (req: any) => ({
+      ...okRun,
+      publicUrl: req.tlsCert ? "https://192.168.1.50:8787" : "http://192.168.1.50:8787",
+      localUrl: req.tlsCert ? "https://192.168.1.50:8787" : "http://127.0.0.1:8787",
+      port: 8787,
+      tunnel: "lan" as const,
+      dataDir: dir,
+      stop: vi.fn(async () => {}),
+    }));
+    const ui = makeUi();
+    const { pi, commands } = makePi();
+    registerCommands(pi as never, {
+      cfg: cfg as never,
+      cfgPath,
+      getRuntime: () => undefined,
+      startRuntime: vi.fn(),
+      stopRuntime: vi.fn(async () => {}),
+      startDirect: startDirect as never,
+    });
+
+    // Unpaired --tls-cert without --tls-key is rejected.
+    await commands.get("rp")!.handler("serve --tunnel lan --tls-cert /tmp/lan.crt", makeCtx({ ui }) as never);
+    expect(startDirect).not.toHaveBeenCalled();
+    expect(ui.mocks.notify.mock.calls.some((c: any[]) => String(c[0]).includes("--tls-cert") && c[1] === "error")).toBe(true);
+
+    // Paired --tls-cert + --tls-key + explicit --port forwards strictPort and TLS paths.
+    await commands.get("rp")!.handler(
+      "serve --tunnel lan --host 192.168.1.50 --port 8787 --tls-cert /tmp/lan.crt --tls-key /tmp/lan.key",
+      makeCtx({ ui }) as never,
+    );
+    expect(startDirect).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tunnel: "lan",
+        lanHost: "192.168.1.50",
+        preferredPort: 8787,
+        strictPort: true,
+        tlsCert: path.resolve("/tmp/lan.crt"),
+        tlsKey: path.resolve("/tmp/lan.key"),
+      }),
+    );
+
+    // Plain --tunnel lan without TLS prints the clear debug/local-network + --tls-cert/--tls-key note.
+    ui.mocks.notify.mockClear();
+    await commands.get("rp")!.handler("serve --tunnel lan --host 192.168.1.50", makeCtx({ ui }) as never);
+    expect(
+      ui.mocks.notify.mock.calls.some(
+        (c: any[]) => String(c[0]).includes("http://") && String(c[0]).includes("--tls-cert") && c[1] === "warning",
+      ),
+    ).toBe(true);
+    await stopActiveDirect();
+  });
 });

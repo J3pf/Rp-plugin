@@ -72,14 +72,17 @@ export async function startDirectMode(req) {
         relayCommand: req.relayCommand ?? null,
         relayPath: req.relayPath ?? null,
         ...(req.preferredPort !== undefined ? { preferredPort: req.preferredPort } : {}),
+        ...(req.strictPort !== undefined ? { strictPort: req.strictPort } : {}),
         ...(req.lanHost ? { lanHost: req.lanHost } : {}),
         ...(req.tunnelToken ? { tunnelToken: req.tunnelToken } : {}),
         ...(req.publicUrl ? { publicUrl: req.publicUrl } : {}),
+        ...(req.tlsCert ? { tlsCert: req.tlsCert } : {}),
+        ...(req.tlsKey ? { tlsKey: req.tlsKey } : {}),
         dataDir: req.dataDir,
         onLog: req.onLog,
         ...(req.onUrlChange ? { onUrlChange: req.onUrlChange } : {}),
     });
-    const localUrl = `http://127.0.0.1:${serve.port}`;
+    const localUrl = serve.tls ? serve.publicUrl : `http://127.0.0.1:${serve.port}`;
     try {
         let stored = readStoredMachine(path.join(req.dataDir, MACHINE_FILE));
         const machinePaired = stored === null;

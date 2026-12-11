@@ -32,7 +32,7 @@ export const PLUGIN_PACKAGE = "@j3pf/pi-rp";
 export const PLUGIN_GIT_SOURCE = "git:github.com/J3pf/Rp-plugin";
 
 /** Flags that take a value; everything else is a boolean switch. */
-const VALUE_FLAGS = ["name", "context", "tunnel", "data-dir", "relay-path", "relay-command", "port", "host", "tunnel-token", "public-url"];
+const VALUE_FLAGS = ["name", "context", "tunnel", "data-dir", "relay-path", "relay-command", "port", "host", "tunnel-token", "public-url", "tls-cert", "tls-key"];
 const SUBCOMMANDS = ["pair", "serve", "status", "doctor", "on", "off", "gate", "test", "unpair", "device"];
 const DEVICE_USAGE = [
   "RP device — confianza de dispositivos cifrados.",
@@ -221,6 +221,7 @@ const SERVE_USAGE = [
   "  /rp serve --tunnel <cloudflared|cloudflare-named|tailscale|tailscale-serve|lan|none>",
   "  /rp serve --port <puerto>              puerto preferido para el relay embebido",
   "  /rp serve --host <ip-lan>              IP/host LAN explícito para --tunnel lan",
+  "  /rp serve --tls-cert <pem> --tls-key <pem>  TLS HTTPS opcional para --tunnel lan (o RP_SERVE_TLS_CERT / RP_SERVE_TLS_KEY)",
   "  /rp serve --tunnel-token <token>       token de Cloudflare Named Tunnel (o RP_SERVE_TUNNEL_TOKEN)",
   "  /rp serve --public-url <https://...>   URL HTTPS permanente para --tunnel cloudflare-named (o RP_SERVE_PUBLIC_URL)",
   "  /rp serve --data-dir <ruta>            dónde viven las claves y los datos del relay",
@@ -228,13 +229,17 @@ const SERVE_USAGE = [
   "  /rp serve --relay-path <ruta>          relay desde un clon concreto (dist/cli/index.js)",
   "  /rp serve --relay-command <cmd>        cómo lanzar el relay (por defecto: rp-relay)",
   "  --tunnel tailscale-serve expone HTTPS privado solo dentro de tu tailnet.",
-  "  --tunnel lan expone HTTP en tu red local Wi-Fi (0.0.0.0) sin túnel externo ni TLS local.",
+  "  --tunnel lan expone HTTP en Wi-Fi local (requiere build debug/red local en la app) o HTTPS si pasas --tls-cert y --tls-key.",
   "  --tunnel none deja el relay sólo en loopback: sirve para probar en local, no para el móvil fuera de casa.",
 ].join("\n");
 
 function capturePreviousRelay(cfg: RpConfig): PreviousRelayConfig | null {
   const existingDirectLoopback = cfg.direct && cfg.direct.port > 0 ? `http://127.0.0.1:${cfg.direct.port}` : null;
-  if (existingDirectLoopback && cfg.relayUrl === existingDirectLoopback) {
+  const existingDirectPublic = cfg.direct?.publicUrl || null;
+  if (
+    (existingDirectLoopback && cfg.relayUrl === existingDirectLoopback) ||
+    (existingDirectPublic && cfg.relayUrl === existingDirectPublic)
+  ) {
     return cfg.direct?.previousRelay ? { ...cfg.direct.previousRelay } : null;
   }
   if (cfg.relayUrl || cfg.machineId || cfg.machineToken) {
@@ -255,7 +260,8 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
   const { flags } = parseFlags(tokens);
   const flagTunnel = typeof flags.tunnel === "string" ? flags.tunnel : flags.funnel ? "tailscale" : undefined;
   let preferredPort: number | undefined;
-  if (flags.port !== undefined) {
+  const explicitPort = flags.port !== undefined;
+  if (explicitPort) {
     const rawPort = typeof flags.port === "string" ? flags.port.trim() : "";
     const parsedPort = Number(rawPort);
     if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
@@ -270,7 +276,14 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
   const flagHost = typeof flags.host === "string" ? flags.host : undefined;
   const flagTunnelToken = typeof flags["tunnel-token"] === "string" ? flags["tunnel-token"] : undefined;
   const flagPublicUrl = typeof flags["public-url"] === "string" ? flags["public-url"] : undefined;
-  const effectiveEnv = flagTunnel ? { ...process.env, RP_SERVE_TUNNEL: flagTunnel } : process.env;
+  const flagTlsCert = typeof flags["tls-cert"] === "string" ? flags["tls-cert"] : undefined;
+  const flagTlsKey = typeof flags["tls-key"] === "string" ? flags["tls-key"] : undefined;
+  const effectiveEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    ...(flagTunnel ? { RP_SERVE_TUNNEL: flagTunnel } : {}),
+    ...(flagTlsCert ? { RP_SERVE_TLS_CERT: flagTlsCert } : {}),
+    ...(flagTlsKey ? { RP_SERVE_TLS_KEY: flagTlsKey } : {}),
+  };
   let settings: ReturnType<typeof resolveServeSettings>;
   try {
     settings = resolveServeSettings(
@@ -283,6 +296,8 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
           lanHost: flagHost ?? hostServe.lanHost,
           tunnelToken: flagTunnelToken ?? hostServe.tunnelToken,
           publicUrl: flagPublicUrl ?? hostServe.publicUrl,
+          tlsCert: flagTlsCert ?? hostServe.tlsCert,
+          tlsKey: flagTlsKey ?? hostServe.tlsKey,
         },
       },
       effectiveEnv,
@@ -345,9 +360,12 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
       relayCommand: settings.relayCommand,
       relayPath: settings.relayPath,
       ...(preferredPort !== undefined ? { preferredPort } : {}),
+      ...(explicitPort ? { strictPort: true } : {}),
       ...(settings.lanHost ? { lanHost: settings.lanHost } : {}),
       ...(settings.tunnelToken ? { tunnelToken: settings.tunnelToken } : {}),
       ...(settings.publicUrl ? { publicUrl: settings.publicUrl } : {}),
+      ...(settings.tlsCert ? { tlsCert: settings.tlsCert } : {}),
+      ...(settings.tlsKey ? { tlsKey: settings.tlsKey } : {}),
       name,
       context,
       onLog: (line) => process.stderr.write(`[rp serve] ${line}\n`),
@@ -360,47 +378,6 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
   }
 
   activeLocalUrl = run.localUrl;
-  const saved = updateConfigFile(h.cfgPath, (c) => {
-    // Esta PC habla con su propio relay por loopback: no hace falta salir al túnel.
-    c.relayUrl = run.localUrl;
-    c.machineId = run.machineId;
-    c.machineToken = run.machineToken;
-    c.machine = { name, context };
-    c.direct = {
-      publicUrl: run.publicUrl,
-      tunnel: run.tunnel,
-      dataDir: run.dataDir,
-      port: run.port,
-      keyId: run.keyId,
-      updatedAt: new Date().toISOString(),
-      ...(previousRelay ? { previousRelay } : {}),
-    };
-    c.enabled = true;
-  });
-  Object.assign(h.cfg, {
-    relayUrl: saved.relayUrl,
-    machineId: saved.machineId,
-    machineToken: saved.machineToken,
-    machine: saved.machine,
-    direct: saved.direct,
-    enabled: true,
-  });
-
-  ctx.ui.setStatus("rp", `RP: modo directo ${run.publicUrl}`);
-  ctx.ui.notify(
-    previous && previous !== run.publicUrl
-      ? `RP: modo directo listo en ${run.publicUrl}. La URL cambió (antes ${previous}): vuelve a escanear el QR con la app.`
-      : `RP: modo directo listo en ${run.publicUrl} (${run.tunnel}). Escanea el QR con la app.`,
-    "info",
-  );
-  if (run.machinePaired) ctx.ui.notify(`RP: esta PC quedó emparejada con su relay embebido (huella ${run.keyId}).`, "info");
-
-  await pi.sendMessage({
-    customType: "rp-direct-qr",
-    content: `Modo directo — ${run.publicUrl}\n\n${run.qr}\n\nRP: la app se empareja escaneando este QR; caduca en 10 minutos y es de un solo uso.`,
-    display: true,
-  });
-
   const stopDirect = async (): Promise<void> => {
     if (directStopped) return;
     directStopped = true;
@@ -436,8 +413,68 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
   };
   activeEntry = { publicUrl: run.publicUrl, stop: stopDirect };
   setActiveDirect(activeEntry);
-  await h.stopRuntime();
-  h.startRuntime(ctx);
+
+  try {
+    const saved = updateConfigFile(h.cfgPath, (c) => {
+      // Esta PC habla con su propio relay por loopback: no hace falta salir al túnel.
+      c.relayUrl = run.localUrl;
+      c.machineId = run.machineId;
+      c.machineToken = run.machineToken;
+      c.machine = { name, context };
+      c.direct = {
+        publicUrl: run.publicUrl,
+        tunnel: run.tunnel,
+        dataDir: run.dataDir,
+        port: run.port,
+        keyId: run.keyId,
+        updatedAt: new Date().toISOString(),
+        ...(previousRelay ? { previousRelay } : {}),
+      };
+      c.enabled = true;
+    });
+    Object.assign(h.cfg, {
+      relayUrl: saved.relayUrl,
+      machineId: saved.machineId,
+      machineToken: saved.machineToken,
+      machine: saved.machine,
+      direct: saved.direct,
+      enabled: true,
+    });
+
+    ctx.ui.setStatus("rp", `RP: modo directo ${run.publicUrl}`);
+    ctx.ui.notify(
+      previous && previous !== run.publicUrl
+        ? `RP: modo directo listo en ${run.publicUrl}. La URL cambió (antes ${previous}): vuelve a escanear el QR con la app.`
+        : `RP: modo directo listo en ${run.publicUrl} (${run.tunnel}). Escanea el QR con la app.`,
+      "info",
+    );
+    if (run.tunnel === "lan" && !settings.tlsCert) {
+      ctx.ui.notify(
+        "RP: --tunnel lan sin TLS usa http:// (requiere una compilación debug o red local en la app); pasa --tls-cert y --tls-key para HTTPS en builds release.",
+        "warning",
+      );
+    }
+    if (run.machinePaired) ctx.ui.notify(`RP: esta PC quedó emparejada con su relay embebido (huella ${run.keyId}).`, "info");
+
+    await pi.sendMessage({
+      customType: "rp-direct-qr",
+      content: `Modo directo — ${run.publicUrl}\n\n${run.qr}\n\nRP: la app se empareja escaneando este QR; caduca en 10 minutos y es de un solo uso.`,
+      display: true,
+    });
+
+    if (directStopped) return;
+    await h.stopRuntime();
+    if (directStopped) return;
+    h.startRuntime(ctx);
+  } catch (err) {
+    await stopActiveDirect();
+    try {
+      ctx.ui.setStatus("rp", undefined);
+    } catch {
+      /* ctx may be stale */
+    }
+    throw err;
+  }
 }
 
 // ---------- status ----------
