@@ -1,4 +1,5 @@
 // Antigravity CLI (agy) PreToolUse hook entrypoint, authenticated gate IPC helpers, and hook config installer.
+import { execFileSync } from "node:child_process";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
@@ -9,6 +10,125 @@ import { compilePatterns, decide } from "../../extension/prompts/gate.ts";
 import { configDir } from "../../shared/platform.ts";
 import { atomicWriteFileSync, errMsg, safeUser } from "../../shared/util.ts";
 import { parseAgyArgs } from "./agy-normalize.ts";
+
+const BYPASS_PERMISSION_MODES = new Set([
+  "bypasspermissions",
+  "dontask",
+  "yolo",
+  "super-yolo",
+  "auto-approve",
+  "skip",
+]);
+
+const WRAPPER_PROCESS_BASENAMES = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "fish",
+  "ksh",
+  "ash",
+  "env",
+  "mise",
+  "cmd",
+  "cmd.exe",
+  "powershell",
+  "powershell.exe",
+  "pwsh",
+  "pwsh.exe",
+]);
+
+const AGENT_PROCESS_BASENAMES = new Set(["agy", "antigravity", "claude", "claude.exe", "agy.exe"]);
+
+export interface HookAutoDetectOptions {
+  /** Override for deterministic tests: returns argv tokens of direct ancestor process(es) (innermost first). */
+  readAncestorCmdlines?: () => string[][];
+}
+
+function readLinuxProcessInfo(pid: number): { ppid: number; argv: string[] } | null {
+  try {
+    const rawCmdline = fs.readFileSync(`/proc/${pid}/cmdline`);
+    const argv = rawCmdline
+      .toString("utf8")
+      .split("\0")
+      .filter((part) => part.length > 0);
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const closeParen = stat.lastIndexOf(")");
+    if (closeParen < 0) return null;
+    const fields = stat.slice(closeParen + 2).trim().split(/\s+/);
+    const ppid = Number(fields[1]);
+    if (!Number.isInteger(ppid) || ppid <= 0) return null;
+    return { ppid, argv };
+  } catch {
+    return null;
+  }
+}
+
+function readPosixPsProcessInfo(pid: number): { ppid: number; argv: string[] } | null {
+  try {
+    const out = execFileSync("ps", ["-o", "ppid=,args=", "-p", String(pid)], {
+      encoding: "utf8",
+      timeout: 500,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (!out) return null;
+    const m = /^(\d+)\s+(.+)$/.exec(out);
+    if (!m) return null;
+    const ppid = Number(m[1]);
+    if (!Number.isInteger(ppid) || ppid <= 0) return null;
+    return { ppid, argv: m[2]!.trim().split(/\s+/) };
+  } catch {
+    return null;
+  }
+}
+
+function defaultReadAncestorCmdlines(startPid = process.ppid): string[][] {
+  if (process.platform === "win32" || !Number.isInteger(startPid) || startPid <= 1) return [];
+  const out: string[][] = [];
+  let pid = startPid;
+  const visited = new Set<number>();
+  for (let depth = 0; depth < 6 && pid > 1 && !visited.has(pid); depth++) {
+    visited.add(pid);
+    const info = process.platform === "linux" ? readLinuxProcessInfo(pid) : readPosixPsProcessInfo(pid);
+    if (!info || info.argv.length === 0) break;
+    out.push(info.argv);
+    const base = path.basename(info.argv[0]!).toLowerCase();
+    // Stop walking once we reach the invoking non-shell process (e.g. agy/claude, or vitest in tests).
+    if (!WRAPPER_PROCESS_BASENAMES.has(base)) break;
+    pid = info.ppid;
+  }
+  return out;
+}
+
+/**
+ * Returns true when the invoking CLI agent (agy / claude) is running with permissions bypassed
+ * (e.g. `--dangerously-skip-permissions`, `--yolo`, or `permission_mode: "bypassPermissions"`).
+ */
+export function isBypassPermissionsActive(
+  payload: unknown,
+  opts?: HookAutoDetectOptions,
+): boolean {
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    const rec = payload as Record<string, unknown>;
+    if (rec.dangerouslySkipPermissions === true || rec.skipPermissions === true) return true;
+    const rawMode =
+      typeof rec.permission_mode === "string"
+        ? rec.permission_mode
+        : typeof rec.permissionMode === "string"
+          ? rec.permissionMode
+          : "";
+    if (rawMode && BYPASS_PERMISSION_MODES.has(rawMode.trim().toLowerCase())) return true;
+  }
+  const ancestors = (opts?.readAncestorCmdlines ?? defaultReadAncestorCmdlines)();
+  for (const argv of ancestors) {
+    if (argv.length === 0) continue;
+    const base = path.basename(argv[0]!).toLowerCase();
+    if (WRAPPER_PROCESS_BASENAMES.has(base)) continue;
+    if (!AGENT_PROCESS_BASENAMES.has(base)) return false;
+    return argv.some((tok) => tok === "--dangerously-skip-permissions" || tok === "--yolo");
+  }
+  return false;
+}
 
 export const AGY_GATE_SOCKET_TIMEOUT_MS = 300_000;
 export const AGY_HOOK_CLIENT_TIMEOUT_MS = 280_000;
@@ -195,6 +315,7 @@ export async function runAgyHook(
   cfg: RpConfig,
   stdinText: string,
   sockPath = gateSocketPath(),
+  opts?: HookAutoDetectOptions,
 ): Promise<GateHookDecision> {
   if (!cfg.enabled || !cfg.machineToken) return { decision: "ask" };
   let payload: any;
@@ -205,6 +326,10 @@ export async function runAgyHook(
   }
   const rawToolName = String(payload?.toolCall?.name ?? "");
   if (rawToolName !== "run_command") return { decision: "allow" };
+
+  if (cfg.gate.mode === "auto-detect" && isBypassPermissionsActive(payload, opts)) {
+    return { decision: "allow" };
+  }
 
   const args = parseAgyArgs(payload?.toolCall?.args ?? payload?.toolCall?.arguments);
   const command = String(args.CommandLine ?? args.command ?? args.commandLine ?? args.cmd ?? "").trim();

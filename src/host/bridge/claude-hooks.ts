@@ -9,8 +9,10 @@ import {
   AGY_HOOK_CONFIG_TIMEOUT_SEC,
   formatHookCommand,
   gateSocketPath,
+  isBypassPermissionsActive,
   requestGateSocketDecision,
   type GateHookDecision,
+  type HookAutoDetectOptions,
 } from "./agy-hooks.ts";
 
 export interface ClaudePreToolUseOutput {
@@ -41,6 +43,7 @@ export async function runClaudeHook(
   cfg: RpConfig,
   stdinText: string,
   sockPath = gateSocketPath(),
+  opts?: HookAutoDetectOptions,
 ): Promise<ClaudePreToolUseOutput> {
   if (!cfg.enabled || !cfg.machineToken) {
     return toClaudeHookOutput({ decision: "ask" });
@@ -57,6 +60,10 @@ export async function runClaudeHook(
   const rec = payload as Record<string, unknown>;
   if (typeof rec.tool_name !== "string" || !rec.tool_name.trim()) {
     return toClaudeHookOutput({ decision: "ask", reason: "RP: tool name not identified; confirm in terminal" });
+  }
+
+  if (cfg.gate.mode === "auto-detect" && isBypassPermissionsActive(payload, opts)) {
+    return toClaudeHookOutput({ decision: "allow" });
   }
 
   const mode = cfg.gate.mode === "auto-detect" ? "dangerous" : cfg.gate.mode;

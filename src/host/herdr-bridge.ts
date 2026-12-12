@@ -18,6 +18,7 @@ import { pluginVersion } from "../extension/version.ts";
 import { parseJson } from "./backends/herdr.ts";
 import { run as realRun, type Runner } from "./runner.ts";
 import { AgyTranscriptReader, resolveAgyTranscriptPath, type ContextUsageInfo } from "./agy-transcript.ts";
+import { resolveAgyRootConversationId } from "./bridge/agy-paths.ts";
 import { ClaudeTranscriptReader } from "./claude-transcript.ts";
 import { CodexTranscriptReader } from "./codex-transcript.ts";
 import type { AgentTranscriptReader, TranscriptMediaOptions } from "./bridge/transcript-reader.ts";
@@ -376,7 +377,8 @@ export class BridgedAgentSession {
     const home = this.d.homeDir ?? os.homedir();
     if (info.agent === "agy" && info.sessionId) {
       try {
-        return resolveAgyTranscriptPath(info.sessionId, home);
+        const rootId = resolveAgyRootConversationId(info.sessionId, home);
+        return resolveAgyTranscriptPath(rootId, home);
       } catch {
         return null;
       }
@@ -1758,6 +1760,8 @@ export interface HerdrBridgeOptions {
   sealer?: Sealer | null;
   /** Optional machine key file path override (or `null` to disable E2E sealing). */
   keyPath?: string | null;
+  /** Optional home directory override for transcript discovery in tests. */
+  homeDir?: string;
 }
 
 interface PersistedBridgedSession extends HerdrDiscoveredAgent {
@@ -2064,7 +2068,11 @@ export class HerdrAgentBridge {
           return !until || now >= until;
         });
         const sorted = adapter.sortAgents ? adapter.sortAgents(filtered) : filtered;
-        for (const item of sorted) {
+        for (const rawItem of sorted) {
+          const item =
+            rawItem.agent === "agy" && rawItem.sessionId
+              ? { ...rawItem, sessionId: resolveAgyRootConversationId(rawItem.sessionId, this.o.homeDir) }
+              : rawItem;
           discoveredEntries.push({ adapter, item });
         }
       }
@@ -2128,6 +2136,7 @@ export class HerdrAgentBridge {
             connectionFactory: this.o.connectionFactory,
             sealer: this.o.sealer,
             keyPath: this.o.keyPath,
+            homeDir: this.o.homeDir,
             startDelayMs,
             onSessionClosedByCommand: (_closedKey, closedPaneId) => {
               this.notifyPaneClosed(closedPaneId);
@@ -2209,7 +2218,9 @@ export class HerdrAgentBridge {
     req: GateSocketRequest,
     signal: AbortSignal,
   ): Promise<GateHookDecision> {
-    const { conversationId, paneId, command } = req;
+    const { paneId, command } = req;
+    const conversationId =
+      req.agent === "claude" ? req.conversationId : resolveAgyRootConversationId(req.conversationId, this.o.homeDir);
     const rawKey = sanitizeIdPart(conversationId);
     let session = this.sessionsByKey.get(rawKey);
     let matchedKey: string | null = session ? rawKey : null;
@@ -2295,6 +2306,7 @@ export class HerdrAgentBridge {
           connectionFactory: this.o.connectionFactory,
           sealer: this.o.sealer,
           keyPath: this.o.keyPath,
+          homeDir: this.o.homeDir,
           onSessionClosedByCommand: (closedKey, closedPaneId) => {
             if (closedPaneId) {
               this.notifyPaneClosed(closedPaneId);

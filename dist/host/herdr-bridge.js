@@ -16,6 +16,7 @@ import { collectSnapshotToolCallIds } from "../extension/snapshot.js";
 import { pluginVersion } from "../extension/version.js";
 import { run as realRun } from "./runner.js";
 import { AgyTranscriptReader, resolveAgyTranscriptPath } from "./agy-transcript.js";
+import { resolveAgyRootConversationId } from "./bridge/agy-paths.js";
 import { ClaudeTranscriptReader } from "./claude-transcript.js";
 import { CodexTranscriptReader } from "./codex-transcript.js";
 import { readGitHeadAndDirty } from "./git.js";
@@ -272,7 +273,8 @@ export class BridgedAgentSession {
         const home = this.d.homeDir ?? os.homedir();
         if (info.agent === "agy" && info.sessionId) {
             try {
-                return resolveAgyTranscriptPath(info.sessionId, home);
+                const rootId = resolveAgyRootConversationId(info.sessionId, home);
+                return resolveAgyTranscriptPath(rootId, home);
             }
             catch {
                 return null;
@@ -1885,7 +1887,10 @@ export class HerdrAgentBridge {
                     return !until || now >= until;
                 });
                 const sorted = adapter.sortAgents ? adapter.sortAgents(filtered) : filtered;
-                for (const item of sorted) {
+                for (const rawItem of sorted) {
+                    const item = rawItem.agent === "agy" && rawItem.sessionId
+                        ? { ...rawItem, sessionId: resolveAgyRootConversationId(rawItem.sessionId, this.o.homeDir) }
+                        : rawItem;
                     discoveredEntries.push({ adapter, item });
                 }
             }
@@ -1943,6 +1948,7 @@ export class HerdrAgentBridge {
                         connectionFactory: this.o.connectionFactory,
                         sealer: this.o.sealer,
                         keyPath: this.o.keyPath,
+                        homeDir: this.o.homeDir,
                         startDelayMs,
                         onSessionClosedByCommand: (_closedKey, closedPaneId) => {
                             this.notifyPaneClosed(closedPaneId);
@@ -2022,7 +2028,8 @@ export class HerdrAgentBridge {
         }
     }
     async handleGateApprovalRequest(req, signal) {
-        const { conversationId, paneId, command } = req;
+        const { paneId, command } = req;
+        const conversationId = req.agent === "claude" ? req.conversationId : resolveAgyRootConversationId(req.conversationId, this.o.homeDir);
         const rawKey = sanitizeIdPart(conversationId);
         let session = this.sessionsByKey.get(rawKey);
         let matchedKey = session ? rawKey : null;
@@ -2105,6 +2112,7 @@ export class HerdrAgentBridge {
                 connectionFactory: this.o.connectionFactory,
                 sealer: this.o.sealer,
                 keyPath: this.o.keyPath,
+                homeDir: this.o.homeDir,
                 onSessionClosedByCommand: (closedKey, closedPaneId) => {
                     if (closedPaneId) {
                         this.notifyPaneClosed(closedPaneId);

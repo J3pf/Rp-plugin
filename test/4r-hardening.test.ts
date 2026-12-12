@@ -18,7 +18,9 @@ import { CodexTranscriptReader } from "../src/host/codex-transcript.ts";
 import { MAX_PENDING_TOOLS } from "../src/host/bridge/transcript-reader.ts";
 import { RexBackend } from "../src/host/backends/rex.ts";
 import { TmuxBackend } from "../src/host/backends/tmux.ts";
-import { installAgyHooks } from "../src/host/bridge/agy-hooks.ts";
+import { installAgyHooks, isBypassPermissionsActive, runAgyHook } from "../src/host/bridge/agy-hooks.ts";
+import { resolveAgyParentConversationId, resolveAgyRootConversationId } from "../src/host/bridge/agy-paths.ts";
+import { runClaudeHook } from "../src/host/bridge/claude-hooks.ts";
 import { addRoot, loadHostConfig, writeDefaultHostConfig } from "../src/host/config.ts";
 import { gitDiff } from "../src/host/git.ts";
 import { resolveServeSettings } from "../src/host/serve/index.ts";
@@ -877,5 +879,94 @@ describe("4R hardening — Direct Mode, Config, Security & Host Resilience", () 
     const agyReader = new AgyTranscriptReader(agyFile);
     agyReader.pollNewEvents();
     expect((agyReader as unknown as { pendingTools: unknown[] }).pendingTools.length).toBe(MAX_PENDING_TOOLS);
+  });
+
+  it("AGY/Claude hooks respect --dangerously-skip-permissions and permission_mode in auto-detect mode without stalling", async () => {
+    const base = baseConfig("http://127.0.0.1:8787");
+    const cfg = baseConfig("http://127.0.0.1:8787", { gate: { ...base.gate, mode: "auto-detect" } });
+    const missingSock = path.join(mkTmp("rp-hook-bypass-"), "missing.sock");
+    const agyPayload = JSON.stringify({
+      conversationId: "conv-bypass-1",
+      toolCall: { name: "run_command", args: { CommandLine: "rm -rf ./tmp-build" } },
+    });
+
+    // Ancestor shell wrapper -> agy --dangerously-skip-permissions bypasses immediately in auto-detect
+    const agyBypass = await runAgyHook(cfg, agyPayload, missingSock, {
+      readAncestorCmdlines: () => [
+        ["/bin/sh", "-c", "node rp-host.mjs agy-hook PreToolUse"],
+        ["agy", "--dangerously-skip-permissions", "--conversation", "conv-bypass-1"],
+      ],
+    });
+    expect(agyBypass).toEqual({ decision: "allow" });
+
+    // Payload permission_mode: "bypassPermissions" also bypasses for both AGY and Claude hooks
+    const claudePayload = JSON.stringify({
+      session_id: "claude-bypass-1",
+      permission_mode: "bypassPermissions",
+      tool_name: "Bash",
+      tool_input: { command: "rm -rf ./tmp-build" },
+    });
+    const claudeBypass = await runClaudeHook(cfg, claudePayload, missingSock, {
+      readAncestorCmdlines: () => [["claude"]],
+    });
+    expect(claudeBypass.hookSpecificOutput.permissionDecision).toBe("allow");
+
+    // Without bypass flag on agy, auto-detect still gates (missing socket -> fallback ask)
+    const agyNormal = await runAgyHook(cfg, agyPayload, missingSock, {
+      readAncestorCmdlines: () => [["agy", "--conversation", "conv-bypass-1"]],
+    });
+    expect(agyNormal.decision).toBe("ask");
+
+    // Non-agent ancestor (e.g. vitest) never triggers bypass even if args contain the flag
+    expect(
+      isBypassPermissionsActive({}, { readAncestorCmdlines: () => [["vitest", "--dangerously-skip-permissions"]] }),
+    ).toBe(false);
+
+    // Explicit gate.mode="dangerous" still gates even when --dangerously-skip-permissions is active
+    const explicitCfg = baseConfig("http://127.0.0.1:8787", { gate: { ...base.gate, mode: "dangerous" } });
+    const agyExplicit = await runAgyHook(explicitCfg, agyPayload, missingSock, {
+      readAncestorCmdlines: () => [["agy", "--dangerously-skip-permissions"]],
+    });
+    expect(agyExplicit.decision).toBe("ask");
+  });
+
+  it("resolveAgyRootConversationId resolves spawned subagent and nested subagent UUIDs back to the root parent conversation", () => {
+    const home = mkTmp("rp-agy-root-");
+    const writeTranscript = (convId: string, lines: Record<string, unknown>[]) => {
+      const p = path.join(home, ".gemini", "antigravity-cli", "brain", convId, ".system_generated", "logs", "transcript.jsonl");
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+    };
+
+    const rootId = "0a6123aa-3905-4770-949c-ce40e454207d";
+    const childId = "7af58464-9dbf-4d90-a164-c3f39becfb50";
+    const grandChildId = "2ccb53d2-81a5-4407-b90b-08beff6b6695";
+
+    writeTranscript(rootId, [
+      { step_index: 0, source: "USER", type: "USER_INPUT", content: "Fix the bug" },
+    ]);
+    writeTranscript(childId, [
+      { step_index: 0, source: "SYSTEM_SDK", type: "SYSTEM_MESSAGE", content: "SessionStart hook" },
+      {
+        step_index: 1,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-11T22:20:19Z sender=${rootId} priority=HIGH content=Do work\n</SYSTEM_MESSAGE>`,
+      },
+    ]);
+    writeTranscript(grandChildId, [
+      {
+        step_index: 0,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        content: `[Message] timestamp=2026-12-11T22:21:00Z sender=${childId} content=Subtask`,
+      },
+    ]);
+
+    expect(resolveAgyParentConversationId(rootId, home)).toBeNull();
+    expect(resolveAgyParentConversationId(childId, home)).toBe(rootId);
+    expect(resolveAgyRootConversationId(rootId, home)).toBe(rootId);
+    expect(resolveAgyRootConversationId(childId, home)).toBe(rootId);
+    expect(resolveAgyRootConversationId(grandChildId, home)).toBe(rootId);
   });
 });

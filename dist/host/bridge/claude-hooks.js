@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { compilePatterns, decide } from "../../extension/prompts/gate.js";
 import { SAFE_CONV_ID_RE, atomicWriteFileSync } from "../../shared/util.js";
-import { AGY_HOOK_CONFIG_TIMEOUT_SEC, formatHookCommand, gateSocketPath, requestGateSocketDecision, } from "./agy-hooks.js";
+import { AGY_HOOK_CONFIG_TIMEOUT_SEC, formatHookCommand, gateSocketPath, isBypassPermissionsActive, requestGateSocketDecision, } from "./agy-hooks.js";
 const CLAUDE_HOOK_MARKER = "claude-hook PreToolUse";
 export function toClaudeHookOutput(decision) {
     return {
@@ -19,7 +19,7 @@ export function toClaudeHookOutput(decision) {
  * Executed by Claude Code on `PreToolUse` (`rp-host claude-hook PreToolUse`).
  * MUST write exactly one Claude Code `hookSpecificOutput` JSON object to stdout and exit 0.
  */
-export async function runClaudeHook(cfg, stdinText, sockPath = gateSocketPath()) {
+export async function runClaudeHook(cfg, stdinText, sockPath = gateSocketPath(), opts) {
     if (!cfg.enabled || !cfg.machineToken) {
         return toClaudeHookOutput({ decision: "ask" });
     }
@@ -36,6 +36,9 @@ export async function runClaudeHook(cfg, stdinText, sockPath = gateSocketPath())
     const rec = payload;
     if (typeof rec.tool_name !== "string" || !rec.tool_name.trim()) {
         return toClaudeHookOutput({ decision: "ask", reason: "RP: tool name not identified; confirm in terminal" });
+    }
+    if (cfg.gate.mode === "auto-detect" && isBypassPermissionsActive(payload, opts)) {
+        return toClaudeHookOutput({ decision: "allow" });
     }
     const mode = cfg.gate.mode === "auto-detect" ? "dangerous" : cfg.gate.mode;
     if (mode === "off") {
