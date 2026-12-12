@@ -46,11 +46,22 @@ function fakeRelay(dir: string, source = FAKE_RELAY): string {
   fs.writeFileSync(file, source);
   return file;
 }
-/** Fake tunnel binary: prints a banner, and records a clean SIGTERM shutdown. */
-const fakeTunnel = (marker: string): string[] => [
+/** Check whether a child PID is still alive (works on POSIX and Windows). */
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+/** Fake tunnel binary: records its PID, prints a banner, and records a clean SIGTERM shutdown on POSIX. */
+const fakeTunnel = (marker: string, pidFile?: string): string[] => [
   process.execPath,
   "-e",
-  `process.on('SIGTERM', () => { require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'bye'); process.exit(0); });
+  `${pidFile ? `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));` : ""}
+   process.on('SIGTERM', () => { require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'bye'); process.exit(0); });
    console.error('|  https://fake-direct.trycloudflare.com  |');
    setInterval(() => {}, 1000);`,
 ];
@@ -133,12 +144,14 @@ describe("startServe", () => {
   it("starts tunnel first, wires its URL into the relay config, and waits for health", async () => {
     const dataDir = tmp();
     const lines: string[] = [];
+    const tunnelMarker = path.join(dataDir, "tunnel.stopped");
+    const tunnelPidFile = path.join(dataDir, "tunnel.pid");
     const serve = await startServe({
       tunnel: "cloudflared",
       relayPath: fakeRelay(dataDir),
       dataDir,
       onLog: (l) => lines.push(l),
-      tunnelCommand: fakeTunnel(path.join(dataDir, "tunnel.stopped")),
+      tunnelCommand: fakeTunnel(tunnelMarker, tunnelPidFile),
       healthTimeoutMs: 10_000,
     });
 
@@ -146,11 +159,17 @@ describe("startServe", () => {
     const cfg = JSON.parse(fs.readFileSync(path.join(dataDir, "relay.json"), "utf8"));
     expect(cfg.publicUrl).toBe("https://fake-direct.trycloudflare.com");
     expect(cfg.listen.port).toBe(serve.port);
-    expect(fs.statSync(path.join(dataDir, "relay.json")).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect(fs.statSync(path.join(dataDir, "relay.json")).mode & 0o777).toBe(0o600);
+    }
 
+    const tunnelPid = Number(fs.readFileSync(tunnelPidFile, "utf8").trim());
     await serve.stop();
     expect(serve.stopped()).toBe(true);
-    expect(fs.readFileSync(path.join(dataDir, "tunnel.stopped"), "utf8")).toBe("bye");
+    await vi.waitFor(() => expect(isPidAlive(tunnelPid)).toBe(false), { timeout: 5_000 });
+    if (process.platform !== "win32") {
+      expect(fs.readFileSync(tunnelMarker, "utf8")).toBe("bye");
+    }
   });
 
   it("uses the loopback URL when the tunnel is disabled", async () => {
@@ -293,35 +312,39 @@ describe("startServe", () => {
   it("stops the tunnel when the relay never becomes healthy, leaving no orphan process", async () => {
     const dataDir = tmp();
     const marker = path.join(dataDir, "tunnel.stopped");
+    const tunnelPidFile = path.join(dataDir, "tunnel.pid");
     await expect(
       startServe({
         tunnel: "cloudflared",
         relayPath: fakeRelay(dataDir, "console.error('boom: cannot open database'); setInterval(() => {}, 1000);"),
         dataDir,
         onLog: () => {},
-        tunnelCommand: fakeTunnel(marker),
+        tunnelCommand: fakeTunnel(marker, tunnelPidFile),
         healthTimeoutMs: 600,
       }),
     ).rejects.toThrow(/boom: cannot open database/);
-    expect(fs.readFileSync(marker, "utf8")).toBe("bye");
+    const tunnelPid = Number(fs.readFileSync(tunnelPidFile, "utf8").trim());
+    await vi.waitFor(() => expect(isPidAlive(tunnelPid)).toBe(false), { timeout: 5_000 });
+    if (process.platform !== "win32") {
+      expect(fs.readFileSync(marker, "utf8")).toBe("bye");
+    }
   });
 
   it("JD-04: queues concurrent onUrlChange mid-reload and never transiently reports stopped() === true", async () => {
     const dataDir = tmp();
     const step1 = path.join(dataDir, "emit-url-2");
     const step2 = path.join(dataDir, "emit-url-3");
-    const firstStopped = path.join(dataDir, "relay-1.stopped");
+    const secondStarting = path.join(dataDir, "relay-2.starting");
     const tunnelStopped = path.join(dataDir, "tunnel.stopped");
+    const tunnelPidFile = path.join(dataDir, "tunnel.pid");
 
     const reloadRelay = `
 const fs = require("node:fs");
 const http = require("node:http");
 const i = process.argv.indexOf("--config");
 const cfg = JSON.parse(fs.readFileSync(process.argv[i + 1], "utf8"));
-const isFirst = cfg.publicUrl === "https://first-url.trycloudflare.com";
 const isSecond = cfg.publicUrl === "https://second-url.trycloudflare.com";
 process.on("SIGTERM", () => {
-  if (isFirst) fs.writeFileSync(${JSON.stringify(firstStopped)}, "stopped");
   process.exit(0);
 });
 const boot = () => {
@@ -332,8 +355,12 @@ const boot = () => {
   });
   server.listen(cfg.listen.port, cfg.listen.host, () => console.log("ready:" + cfg.publicUrl));
 };
-if (isSecond) setTimeout(boot, 350);
-else boot();
+if (isSecond) {
+  fs.writeFileSync(${JSON.stringify(secondStarting)}, String(process.pid));
+  setTimeout(boot, 350);
+} else {
+  boot();
+}
 setInterval(() => {}, 1000);
 `;
 
@@ -341,6 +368,7 @@ setInterval(() => {}, 1000);
       process.execPath,
       "-e",
       `const fs = require("node:fs");
+       fs.writeFileSync(${JSON.stringify(tunnelPidFile)}, String(process.pid));
        let emitted2 = false, emitted3 = false;
        process.on("SIGTERM", () => { fs.writeFileSync(${JSON.stringify(tunnelStopped)}, "bye"); process.exit(0); });
        console.error("|  https://first-url.trycloudflare.com  |");
@@ -379,7 +407,7 @@ setInterval(() => {}, 1000);
 
       // Trigger first URL rotation -> stops relay #1, starts slow relay #2.
       fs.writeFileSync(step1, "go");
-      await vi.waitFor(() => expect(fs.existsSync(firstStopped)).toBe(true), { timeout: 5_000 });
+      await vi.waitFor(() => expect(fs.existsSync(secondStarting)).toBe(true), { timeout: 5_000 });
 
       // Right now relay #1 is stopped and relay #2 is still starting (currentRelay === null).
       // stopped() MUST remain false, and emitting a second URL change mid-reload MUST NOT be dropped.
@@ -407,8 +435,12 @@ setInterval(() => {}, 1000);
       clearInterval(poller);
       await serve.stop();
     }
+    const tunnelPid = Number(fs.readFileSync(tunnelPidFile, "utf8").trim());
     expect(serve.stopped()).toBe(true);
-    expect(fs.readFileSync(tunnelStopped, "utf8")).toBe("bye");
+    await vi.waitFor(() => expect(isPidAlive(tunnelPid)).toBe(false), { timeout: 5_000 });
+    if (process.platform !== "win32") {
+      expect(fs.readFileSync(tunnelStopped, "utf8")).toBe("bye");
+    }
   });
 
   it("JD-04: stop() aborts a stalled live relay reload immediately instead of waiting for healthTimeoutMs", async () => {
@@ -417,6 +449,7 @@ setInterval(() => {}, 1000);
     const reloadStarted = path.join(dataDir, "reload.started");
     const reloadStopped = path.join(dataDir, "reload.stopped");
     const tunnelStopped = path.join(dataDir, "tunnel.stopped");
+    const tunnelPidFile = path.join(dataDir, "tunnel.pid");
 
     const stallingRelay = `
 const fs = require("node:fs");
@@ -435,7 +468,7 @@ if (isFirst) {
   });
   server.listen(cfg.listen.port, cfg.listen.host, () => console.log("ready"));
 } else {
-  fs.writeFileSync(${JSON.stringify(reloadStarted)}, "stalled");
+  fs.writeFileSync(${JSON.stringify(reloadStarted)}, String(process.pid));
 }
 setInterval(() => {}, 1000);
 `;
@@ -444,6 +477,7 @@ setInterval(() => {}, 1000);
       process.execPath,
       "-e",
       `const fs = require("node:fs");
+       fs.writeFileSync(${JSON.stringify(tunnelPidFile)}, String(process.pid));
        let emitted = false;
        process.on("SIGTERM", () => { fs.writeFileSync(${JSON.stringify(tunnelStopped)}, "bye"); process.exit(0); });
        console.error("|  https://first-stall.trycloudflare.com  |");
@@ -468,6 +502,8 @@ setInterval(() => {}, 1000);
 
     fs.writeFileSync(trigger, "go");
     await vi.waitFor(() => expect(fs.existsSync(reloadStarted)).toBe(true), { timeout: 5_000 });
+    const reloadPid = Number(fs.readFileSync(reloadStarted, "utf8").trim());
+    const tunnelPid = Number(fs.readFileSync(tunnelPidFile, "utf8").trim());
     expect(serve.stopped()).toBe(false);
 
     const t0 = Date.now();
@@ -476,8 +512,12 @@ setInterval(() => {}, 1000);
 
     expect(elapsedMs).toBeLessThan(5_000);
     expect(serve.stopped()).toBe(true);
-    expect(fs.readFileSync(reloadStopped, "utf8")).toBe("aborted");
-    expect(fs.readFileSync(tunnelStopped, "utf8")).toBe("bye");
+    await vi.waitFor(() => expect(isPidAlive(reloadPid)).toBe(false), { timeout: 5_000 });
+    await vi.waitFor(() => expect(isPidAlive(tunnelPid)).toBe(false), { timeout: 5_000 });
+    if (process.platform !== "win32") {
+      expect(fs.readFileSync(reloadStopped, "utf8")).toBe("aborted");
+      expect(fs.readFileSync(tunnelStopped, "utf8")).toBe("bye");
+    }
     expect(fatalSpy).not.toHaveBeenCalled();
   });
 });
