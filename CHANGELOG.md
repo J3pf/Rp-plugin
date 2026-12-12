@@ -5,6 +5,21 @@ All notable changes to `@j3pf/pi-rp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-11
+
+Endurecimiento de seguridad, E2E (`enc1`), bridges externos (AGY/Claude) y portabilidad completa en Windows (CI 7/7 en verde).
+
+### Fixed
+- **Endurecimiento 4R y Judgment Day (E2E, Modo Directo y host)**:
+  - Emisión de `prompt.ack` (`accepted: false`) cuando falla el descifrado entrante de `prompt.answer`, corrección del ciclo de vida de recarga y recuperación de sellado en escenarios multi-dispositivo.
+  - Confinamiento centralizado de rutas (`src/shared/path-guard.ts`), extracción y validación de emparejamiento (`src/extension/pair.ts`), y resiliencia de ciclo de vida en `rp-host` y Modo Directo (suite de regresión en `test/4r-hardening.test.ts`).
+- **Hooks auto-detect y subagentes de Antigravity (AGY)**:
+  - `agy-hooks.ts` y `claude-hooks.ts` detectan `--dangerously-skip-permissions`, `--yolo` y `permission_mode: "bypassPermissions"` cuando `gate.mode === "auto-detect"`, evitando bloquear agentes que corren sin aprobaciones interactivas.
+  - `agy-paths.ts` (`resolveAgyParentConversationId` / `resolveAgyRootConversationId`) y `herdr-bridge.ts` resuelven UUIDs de subagentes de AGY de vuelta a la conversación raíz para no reemplazar el chat padre ni marcarlo falsamente como detenido.
+- **Portabilidad Windows y rutas cortas 8.3 (`RUNNER~1`)**:
+  - `realpathNative()` (`fs.realpathSync.native`) en `src/shared/path-guard.ts` y consumidores del host (`git.ts`, `validate.ts`, `media-upload.ts`, `agy-normalize.ts`, `external-metadata.ts`, `attachments.ts`, `service.ts`) para expandir nombres cortos 8.3 y evitar falsos rechazos de confinamiento frente a `git rev-parse --show-toplevel`.
+  - `resolveServeSettings` usa `path.posix` / `path.win32` según plataforma y la suite unitaria completa (16 archivos de test) es portable en Windows (`windows (unit)` CI en verde).
+
 ## [0.8.0] - 2026-12-10
 
 Modo directo estable con múltiples transportes, cifrado E2E (`enc1`) bidireccional en Pi nativo y agentes externos puenteados (`herdr-bridge.ts`), integración completa con Gentle Shell Desktop / Engram y progreso OSC 7501.
