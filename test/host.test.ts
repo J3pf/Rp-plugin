@@ -13,6 +13,7 @@ import { HostManager } from "../src/host/manager.ts";
 import { HostConnection, parseTarget } from "../src/host/connection.ts";
 import { checkLinger, enableLinger, ensureHostService, inspectService, isStaleNodePath, launchdPlist, resolveStableNodePath, schtasksCreateArgs, schtasksCreateXmlArgs, schtasksXml, systemdUnit, installService, uninstallService } from "../src/host/service.ts";
 import type { Runner } from "../src/host/runner.ts";
+import { realpathNative } from "../src/shared/path-guard.ts";
 import { FakeRelay, waitUntil } from "./helpers.ts";
 import { envelope } from "../src/shared/protocol.ts";
 import { validateEnvelope } from "./contract.ts";
@@ -65,8 +66,8 @@ describe("validation (the phone can only pick a directory under roots and a laun
     fs.mkdirSync(path.join(root, "proj"));
     fs.writeFileSync(path.join(root, "file.txt"), "x");
     const cfg = normalizeHostConfig({ roots: [root] });
-    expect(resolveWithinRoots(cfg, path.join(root, "proj"))).toBe(fs.realpathSync(path.join(root, "proj")));
-    expect(resolveWithinRoots(cfg, root)).toBe(fs.realpathSync(root));
+    expect(resolveWithinRoots(cfg, path.join(root, "proj"))).toBe(realpathNative(path.join(root, "proj")));
+    expect(resolveWithinRoots(cfg, root)).toBe(realpathNative(root));
     expect(() => resolveWithinRoots(cfg, os.tmpdir())).toThrow(/outside/);
     expect(() => resolveWithinRoots(cfg, path.join(root, "..", "etc"))).toThrow();
     expect(() => resolveWithinRoots(cfg, path.join(root, "file.txt"))).toThrow(/not a directory/);
@@ -464,7 +465,7 @@ describe("HostConnection protocol", () => {
       relay.conns[0]!.ws.send(JSON.stringify(envelope(t, d, { id })));
       return waitUntil(() => relay.all.slice(before).find((e) => e.re === id), 3000, `reply to ${t}`);
     };
-    expect((await ask("host.list_dirs", { machineId: "MACH1", path: root })).d).toEqual({ path: fs.realpathSync(root), dirs: ["alpha"] });
+    expect((await ask("host.list_dirs", { machineId: "MACH1", path: root })).d).toEqual({ path: realpathNative(root), dirs: ["alpha"] });
     const outside = tmp();
     const bad = await ask("host.list_dirs", { machineId: "MACH1", path: outside });
     expect(bad.t).toBe("error");
@@ -1103,7 +1104,7 @@ Statut: Inconnu
 
       // Discard untracked
       const disc1 = await gitDiscard(cfg, dir, "new.txt");
-      expect(disc1).toEqual({ cwd: fs.realpathSync(dir), ok: true, path: "new.txt" });
+      expect(disc1).toEqual({ cwd: realpathNative(dir), ok: true, path: "new.txt" });
       expect(fs.existsSync(path.join(dir, "new.txt"))).toBe(false);
 
       // Discard modified
@@ -1114,7 +1115,7 @@ Statut: Inconnu
       fs.mkdirSync(path.join(dir, "sub dir"), { recursive: true });
       fs.writeFileSync(path.join(dir, "sub dir", " spaced.txt"), "space content\n");
       const diffSpace = await gitDiff(cfg, dir);
-      expect(diffSpace.cwd).toBe(fs.realpathSync(dir));
+      expect(diffSpace.cwd).toBe(realpathNative(dir));
       const spaceFile = diffSpace.files.find((f) => f.path === "sub dir/ spaced.txt");
       expect(spaceFile).toBeDefined();
       expect(spaceFile?.binary).toBe(false);

@@ -13,6 +13,7 @@ import { HostError, resolveWithinRoots, sanitizeLabel, validateSessionId } from 
 import { HerdrBackend, type HerdrServerProcess } from "../src/host/backends/herdr.ts";
 import { ConsoleBackend, consoleArgs, type ConsoleSpawnOptions } from "../src/host/backends/windows.ts";
 import type { Runner } from "../src/host/runner.ts";
+import { realpathNative } from "../src/shared/path-guard.ts";
 import { CLOSE, MAX_FRAME_BYTES, envelope } from "../src/shared/protocol.ts";
 import { FakeRelay, waitUntil } from "./helpers.ts";
 
@@ -260,12 +261,12 @@ describe("C-08, W-04 & W-13: git confinement, monorepo subdirs, budgeting & SIGK
 
     // Discard untracked via ./ prefix in subdirectory
     const discUntracked = await gitDiscard(cfg, appDir, "./untracked.txt");
-    expect(discUntracked).toEqual({ cwd: fs.realpathSync(appDir), ok: true, path: "untracked.txt" });
+    expect(discUntracked).toEqual({ cwd: realpathNative(appDir), ok: true, path: "untracked.txt" });
     expect(fs.existsSync(path.join(appDir, "untracked.txt"))).toBe(false);
 
     // Discard tracked via backslash path in subdirectory
     const discTracked = await gitDiscard(cfg, appDir, "src\\index.ts");
-    expect(discTracked).toEqual({ cwd: fs.realpathSync(appDir), ok: true, path: "src/index.ts" });
+    expect(discTracked).toEqual({ cwd: realpathNative(appDir), ok: true, path: "src/index.ts" });
     expect(fs.readFileSync(path.join(appDir, "src", "index.ts"), "utf8")).toBe("export const v = 1;\n");
 
     // Other package remains untouched
@@ -637,6 +638,7 @@ describe("W-12 & S-04: atomic config/store writes, periodic inbox cleanup & sing
     const projects = path.join(dir, "projects");
     fs.mkdirSync(projects);
     const prevXdg = process.env.XDG_CONFIG_HOME;
+    const prevAppData = process.env.APPDATA;
     const prevRpConfig = process.env.RP_CONFIG;
     const prevExit = process.exitCode;
     const hostJsonPath = path.join(dir, "rp", "host.json");
@@ -644,6 +646,7 @@ describe("W-12 & S-04: atomic config/store writes, periodic inbox cleanup & sing
     fs.writeFileSync(hostJsonPath, JSON.stringify({ roots: [projects] }));
 
     process.env.XDG_CONFIG_HOME = dir;
+    process.env.APPDATA = dir;
     process.env.RP_CONFIG = path.join(dir, "rp", "config.json");
     vi.spyOn(console, "log").mockImplementation(() => {});
     const readSpy = vi.spyOn(fs, "readFileSync");
@@ -654,9 +657,28 @@ describe("W-12 & S-04: atomic config/store writes, periodic inbox cleanup & sing
     } finally {
       if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
       else process.env.XDG_CONFIG_HOME = prevXdg;
+      if (prevAppData === undefined) delete process.env.APPDATA;
+      else process.env.APPDATA = prevAppData;
       if (prevRpConfig === undefined) delete process.env.RP_CONFIG;
       else process.env.RP_CONFIG = prevRpConfig;
       process.exitCode = prevExit;
+    }
+  });
+
+  it("uses fs.realpathSync.native in realpathNative and canonicalRootsFor so Windows 8.3 short paths expand consistently", () => {
+    const dir = mkTmp("rp-native-rp-");
+    const nativeSpy = vi.spyOn(fs.realpathSync, "native");
+    try {
+      const resolved = realpathNative(dir);
+      expect(nativeSpy).toHaveBeenCalledWith(dir);
+      expect(resolved).toBe(fs.realpathSync.native(dir));
+
+      nativeSpy.mockClear();
+      const cfg = normalizeHostConfig({ roots: [dir] });
+      expect(resolveWithinRoots(cfg, dir)).toBe(resolved);
+      expect(nativeSpy).toHaveBeenCalled();
+    } finally {
+      nativeSpy.mockRestore();
     }
   });
 });

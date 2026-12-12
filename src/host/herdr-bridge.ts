@@ -993,7 +993,7 @@ export class BridgedAgentSession {
   }
 
   private setupFileWatcher(): void {
-    if (this.watcher || !this.transcriptReader) return;
+    if (this.disposed || this.watcher || !this.transcriptReader) return;
     const dir = path.dirname(this.transcriptReader.transcriptPath);
     const targetName = path.basename(this.transcriptReader.transcriptPath);
     if (!fs.existsSync(dir)) return;

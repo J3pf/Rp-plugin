@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LIMITS } from "../../extension/forwarder.js";
+import { realpathNative } from "../../shared/path-guard.js";
 import { SAFE_CONV_ID_RE, truncateBytes } from "../../shared/util.js";
 import { AGY_TAIL_WINDOW_BYTES, readTailBuffer } from "./agy-paths.js";
 export const MAX_BG_TASK_LOG_BYTES = 8192;
@@ -669,7 +670,7 @@ export function subagentChanged(a, b) {
 }
 export function realpathOrNull(targetPath) {
     try {
-        return fs.realpathSync(targetPath);
+        return realpathNative(targetPath);
     }
     catch {
         return null;
@@ -687,7 +688,7 @@ export function resolveSafeFileCandidate(candidate, requireExists = false) {
         const st = fs.lstatSync(abs);
         if (st.isSymbolicLink() || !st.isFile())
             return null;
-        const realPath = fs.realpathSync(abs);
+        const realPath = realpathNative(abs);
         return { realPath, exists: true };
     }
     catch (e) {
@@ -698,7 +699,7 @@ export function resolveSafeFileCandidate(candidate, requireExists = false) {
     let cur = abs;
     while (true) {
         try {
-            const realAncestor = fs.realpathSync(cur);
+            const realAncestor = realpathNative(cur);
             return {
                 realPath: tail.length > 0 ? path.join(realAncestor, ...tail.reverse()) : realAncestor,
                 exists: false,

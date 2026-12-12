@@ -1,10 +1,37 @@
+import fs from "node:fs";
 import http from "node:http";
 import { AddressInfo } from "node:net";
+import path from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import { EventEmitter } from "node:events";
 import { vi } from "vitest";
 import type { Envelope } from "../src/shared/protocol.ts";
 import { envelope, parseEnvelope } from "../src/shared/protocol.ts";
+
+let testSocketSeq = 0;
+
+/**
+ * Return a platform-portable IPC socket path for gate tests (Windows named pipe on win32,
+ * Unix domain socket under `dir` elsewhere).
+ */
+export function makeTestSocketPath(dir: string, name = "gate.sock"): string {
+  if (process.platform === "win32") {
+    return `\\\\.\\pipe\\rp-test-${process.pid}-${Date.now()}-${++testSocketSeq}`;
+  }
+  return path.join(dir, name);
+}
+
+/**
+ * Remove a temporary test directory, tolerating Windows EBUSY from asynchronously closing
+ * `fs.watch` / git handles.
+ */
+export function rmTmpDir(dir: string): void {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  } catch (err) {
+    if (process.platform !== "win32") throw err;
+  }
+}
 
 export async function waitUntil<T>(fn: () => T | undefined | null | false, ms = 10_000, label = "condition"): Promise<T> {
   const t0 = Date.now();

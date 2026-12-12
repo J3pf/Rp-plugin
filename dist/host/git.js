@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { MAX_FRAME_BYTES } from "../shared/protocol.js";
 import { truncateBytes } from "../shared/util.js";
+import { realpathNative } from "../shared/path-guard.js";
 import { HostError, isBlockedSecretPath, isInside, resolveWithinRoots, validateGitRefName } from "./validate.js";
 const MAX_DIFF_FILES = 100;
 const DIFF_BATCH_SIZE = 50;
@@ -82,7 +83,7 @@ export function canonicalRootsFor(cfg) {
     return cfg.roots.map((r) => {
         const abs = path.resolve(r);
         try {
-            return fs.realpathSync(abs);
+            return realpathNative(abs);
         }
         catch {
             return abs;
@@ -101,10 +102,19 @@ export function ceilingDirsFor(cfg, canonicalRoots) {
         const parent = path.dirname(root);
         if (!parent || parent === root)
             continue;
+        let realParent = null;
+        try {
+            realParent = realpathNative(parent);
+        }
+        catch {
+            realParent = null;
+        }
         // Do not set a ceiling on a directory that is itself inside another configured root.
-        if (rootList.some((other) => isInside(other, parent)))
+        if (rootList.some((other) => isInside(other, parent) || (realParent !== null && isInside(other, realParent))))
             continue;
         ceilings.add(parent);
+        if (realParent && realParent !== parent)
+            ceilings.add(realParent);
     }
     return [...ceilings];
 }
@@ -125,15 +135,22 @@ export async function resolveGitRepoRoot(cwd, canonicalRoots, ceilingDirs, timeo
     }
     let realRepoRoot;
     try {
-        realRepoRoot = fs.realpathSync(rawTop);
+        realRepoRoot = realpathNative(rawTop);
     }
     catch {
         return { ok: false, outsideRoots: true, notRepo: false, stderr: "git repository is outside allowed roots" };
     }
-    if (!canonicalRoots.some((r) => isInside(r, realRepoRoot)) || !isInside(realRepoRoot, cwd)) {
+    let realCwd = path.resolve(cwd);
+    try {
+        realCwd = realpathNative(realCwd);
+    }
+    catch {
+        /* keep resolved lexical path */
+    }
+    if (!canonicalRoots.some((r) => isInside(r, realRepoRoot)) || !isInside(realRepoRoot, realCwd)) {
         return { ok: false, outsideRoots: true, notRepo: false, stderr: "git repository is outside allowed roots" };
     }
-    const rel = path.relative(realRepoRoot, cwd);
+    const rel = path.relative(realRepoRoot, realCwd);
     const cwdPrefix = rel ? rel.split(path.sep).join("/") : "";
     return { ok: true, repoRoot: realRepoRoot, cwdPrefix };
 }
@@ -142,7 +159,10 @@ function toCwdRelativePath(repoRelPath, cwdPrefix) {
     if (!cwdPrefix)
         return normalized;
     const prefix = `${cwdPrefix}/`;
-    if (!normalized.startsWith(prefix))
+    const matches = process.platform === "win32"
+        ? normalized.toLowerCase().startsWith(prefix.toLowerCase())
+        : normalized.startsWith(prefix);
+    if (!matches)
         return null;
     return normalized.slice(prefix.length);
 }
@@ -217,7 +237,7 @@ function validateRepoRelativePath(cwd, relPath) {
         if (fs.existsSync(cur)) {
             let realCur;
             try {
-                realCur = fs.realpathSync(cur);
+                realCur = realpathNative(cur);
             }
             catch {
                 throw new HostError("bad_request", "invalid relative path");
@@ -243,7 +263,7 @@ function validateRepoRelativePath(cwd, relPath) {
             isDirectory = true;
         }
         else {
-            const realTarget = fs.realpathSync(absPath);
+            const realTarget = realpathNative(absPath);
             if (!isInside(cwd, realTarget)) {
                 throw new HostError("bad_request", "path escapes repository via symlink");
             }
@@ -690,7 +710,7 @@ export async function createGitWorktree(cfg, requestedCwd, spec) {
         : path.join(repoRoot, ".rp-worktrees");
     const baseName = parentAllowed ? `${repoName}-${branchSlug}` : branchSlug;
     fs.mkdirSync(worktreesBase, { recursive: true, mode: 0o700 });
-    const realBase = fs.realpathSync(worktreesBase);
+    const realBase = realpathNative(worktreesBase);
     if (!canonicalRoots.some((r) => isInside(r, realBase))) {
         throw new HostError("bad_request", "worktree directory is outside allowed roots");
     }
@@ -716,7 +736,7 @@ export async function createGitWorktree(cfg, requestedCwd, spec) {
         }
         throw new HostError("bad_request", msg);
     }
-    const realTarget = fs.realpathSync(targetPath);
+    const realTarget = realpathNative(targetPath);
     if (!canonicalRoots.some((r) => isInside(r, realTarget))) {
         throw new HostError("bad_request", "created worktree escaped allowed roots");
     }
@@ -730,12 +750,19 @@ export async function removeGitWorktree(cfg, repoCwd, worktreePath, branch) {
     const safeBranch = validateGitRefName(branch, "branch");
     const canonicalRoots = canonicalRootsFor(cfg);
     const ceilingDirs = ceilingDirsFor(cfg, canonicalRoots);
-    if (!canonicalRoots.some((r) => isInside(r, worktreePath)))
+    let realWorktreePath = path.resolve(worktreePath);
+    try {
+        realWorktreePath = realpathNative(realWorktreePath);
+    }
+    catch {
+        /* keep resolved lexical path */
+    }
+    if (!canonicalRoots.some((r) => isInside(r, realWorktreePath)))
         return;
     const repo = await resolveGitRepoRoot(repoCwd, canonicalRoots, ceilingDirs, 5000);
     if (!repo.ok)
         return;
-    await execGit(repo.repoRoot, ["worktree", "remove", "--force", worktreePath], 10_000, ceilingDirs);
+    await execGit(repo.repoRoot, ["worktree", "remove", "--force", realWorktreePath], 10_000, ceilingDirs);
     await execGit(repo.repoRoot, ["branch", "-D", safeBranch], 5_000, ceilingDirs);
 }
 const PROTECTED_BRANCHES = new Set(["main", "master", "HEAD"]);
@@ -767,7 +794,7 @@ export async function cleanupHostWorktree(cfg, requestedPath, opts = {}) {
     }
     let mainRepoRoot;
     try {
-        const resolvedCommon = fs.realpathSync(path.resolve(realPath, commonRes.stdout.trim()));
+        const resolvedCommon = realpathNative(path.resolve(realPath, commonRes.stdout.trim()));
         mainRepoRoot = path.dirname(resolvedCommon);
     }
     catch {

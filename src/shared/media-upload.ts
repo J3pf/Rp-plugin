@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { isBlockedSecretPath } from "./path-guard.ts";
+import { isBlockedSecretPath, realpathNative } from "./path-guard.ts";
 import { getProxyAgent, toHttpUrl } from "./http.ts";
 import { errMsg, sanitizeFileName } from "./util.ts";
 
@@ -211,7 +211,7 @@ function readConfinedImageFile(
   if (!filePath || filePath.includes("\0") || allowedRoots.length === 0) return null;
   let realPath: string;
   try {
-    realPath = fs.realpathSync(filePath);
+    realPath = realpathNative(filePath);
   } catch {
     return null;
   }
@@ -221,7 +221,7 @@ function readConfinedImageFile(
     if (!root) continue;
     let realRoot: string;
     try {
-      realRoot = fs.realpathSync(root);
+      realRoot = realpathNative(root);
     } catch {
       continue;
     }

@@ -616,7 +616,7 @@ describe("PLG-PERF-09: Lazy agy-hook fast path", () => {
 describe("PLG-PERF-11 & PLG-PERF-12: Startup, autostart stamp, service inspection, Runtime & QuotaCollector", () => {
   it("shares host-autostart 10-min cooldown across processes via host-check.stamp", () => {
     const cfgDir = mkTmp("rp-autostart-stamp-");
-    const env = { ...process.env, XDG_CONFIG_HOME: cfgDir, RP_NO_AUTO_HOST: "", RP_DISABLED: "" };
+    const env = { ...process.env, XDG_CONFIG_HOME: cfgDir, APPDATA: cfgDir, RP_NO_AUTO_HOST: "", RP_DISABLED: "" };
     const cfg = { ...DEFAULT_CONFIG, relayUrl: "https://relay.example", machineToken: "tok" };
     const flags = { getFlag: () => undefined };
     const t0 = 1_750_000_000_000;

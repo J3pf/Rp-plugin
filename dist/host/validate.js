@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { NO_ROOTS_HINT, missingRoots } from "./config.js";
 import { SAFE_CONV_ID_RE, splitCommand } from "../shared/util.js";
-import { isBlockedSecretPath, isInside } from "../shared/path-guard.js";
+import { isBlockedSecretPath, isInside, realpathNative } from "../shared/path-guard.js";
 export { isBlockedSecretPath, isInside, splitCommand };
 export class HostError extends Error {
     code;
@@ -24,7 +24,7 @@ export function resolveWithinRoots(cfg, requested, platform = process.platform) 
         const absRoot = resolvePath(r);
         lexicalRoots.push(absRoot);
         try {
-            const realRoot = fs.realpathSync(absRoot);
+            const realRoot = realpathNative(absRoot);
             canonicalRoots.push(realRoot);
             if (realRoot !== absRoot)
                 lexicalRoots.push(realRoot);
@@ -37,7 +37,7 @@ export function resolveWithinRoots(cfg, requested, platform = process.platform) 
     const lexicallyInside = lexicalRoots.some((r) => isInside(r, resolvedRequested, platform));
     let real;
     try {
-        real = fs.realpathSync(resolvedRequested);
+        real = realpathNative(resolvedRequested);
     }
     catch {
         // Existence must not leak from outside the workspace: only a lexically-inside path earns the
@@ -179,7 +179,7 @@ export function resolveFileWithinRoots(cfg, cwd, requestedPath, maxBytes = MAX_E
         // roots, and re-run the secret denylist on the resolved file.
         let earlyReal;
         try {
-            earlyReal = fs.realpathSync(candidate);
+            earlyReal = realpathNative(candidate);
         }
         catch {
             throw new HostError("bad_request", "file path is outside the agent workspace");
@@ -194,7 +194,7 @@ export function resolveFileWithinRoots(cfg, cwd, requestedPath, maxBytes = MAX_E
     }
     let real;
     try {
-        real = fs.realpathSync(candidate);
+        real = realpathNative(candidate);
     }
     catch {
         throw new HostError("not_found", "file does not exist");
@@ -205,7 +205,7 @@ export function resolveFileWithinRoots(cfg, cwd, requestedPath, maxBytes = MAX_E
     const canonicalRoots = cfg.roots.map((r) => {
         const absRoot = resolvePath(r);
         try {
-            return fs.realpathSync(absRoot);
+            return realpathNative(absRoot);
         }
         catch {
             return absRoot;

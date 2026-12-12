@@ -578,7 +578,7 @@ describe("4R hardening — Direct Mode, Config, Security & Host Resilience", () 
     const hostPath = path.join(rpDir, "host.json");
     fs.writeFileSync(hostPath, "{ broken json");
 
-    const loaded = loadHostConfig({ XDG_CONFIG_HOME: dir } as NodeJS.ProcessEnv);
+    const loaded = loadHostConfig({ XDG_CONFIG_HOME: dir, APPDATA: dir } as NodeJS.ProcessEnv);
     expect(loaded.exists).toBe(true);
     expect(loaded.error).toMatch(/malformed host\.json/i);
     expect(() => addRoot(hostPath, dir)).toThrow(/refusing to overwrite/i);
@@ -669,7 +669,7 @@ describe("4R hardening — Direct Mode, Config, Security & Host Resilience", () 
     expect(fromCli.tunnel).toBe("none");
     expect(fromCli.relayPath).toBe("/cli/relay.js");
     expect(fromCli.relayCommand).toBe("cli-relay");
-    expect(fromCli.dataDir).toBe(path.resolve("/cli/data"));
+    expect(fromCli.dataDir).toBe("/cli/data");
   });
 
   it("W-01: gitDiff blocks secret files (.env, *.key) in both requestedPath and git status entries", async () => {

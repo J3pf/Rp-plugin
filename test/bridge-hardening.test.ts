@@ -16,6 +16,7 @@ import {
 } from "../src/host/bridge/external-metadata.ts";
 import { BridgedAgentSession, HerdrAgentBridge } from "../src/host/herdr-bridge.ts";
 import type { Envelope } from "../src/shared/protocol.ts";
+import { rmTmpDir } from "./helpers.ts";
 
 class FakeTransport implements Transport {
   readonly sent: Envelope[] = [];
@@ -60,7 +61,7 @@ function makeTestSocketPath(dir: string, name = "gate.sock"): string {
     vi.useRealTimers();
     while (tmpDirs.length) {
       const dir = tmpDirs.pop()!;
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTmpDir(dir);
     }
   });
 

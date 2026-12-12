@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { DEFAULT_CONFIG, type RpConfig } from "../src/extension/config.ts";
 import { AgyGateServer } from "../src/host/bridge/gate-server.ts";
 import { installClaudeHooks, runClaudeHook } from "../src/host/bridge/claude-hooks.ts";
+import { makeTestSocketPath, rmTmpDir } from "./helpers.ts";
 
 const tmpDirs: string[] = [];
 function makeTmp(prefix: string): string {
@@ -15,7 +16,7 @@ function makeTmp(prefix: string): string {
 
 afterEach(() => {
   while (tmpDirs.length > 0) {
-    fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+    rmTmpDir(tmpDirs.pop()!);
   }
 });
 
@@ -112,7 +113,7 @@ describe("Claude Code PreToolUse hook", () => {
 
   it("authenticates dangerous Bash commands against AgyGateServer with agent='claude' and relays allow/deny decisions", async () => {
     const dir = makeTmp("rp-claude-gate-");
-    const sockPath = path.join(dir, "gate.sock");
+    const sockPath = makeTestSocketPath(dir, "gate.sock");
     const cfg = makeCfg();
 
     const seen: Array<{ agent?: string; conversationId: string; command: string }> = [];

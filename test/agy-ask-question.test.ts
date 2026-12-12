@@ -14,6 +14,7 @@ import {
 } from "../src/host/bridge/agy-ask-question.ts";
 import { BridgedAgentSession } from "../src/host/herdr-bridge.ts";
 import type { Envelope } from "../src/shared/protocol.ts";
+import { rmTmpDir } from "./helpers.ts";
 
 class FakeTransport implements Transport {
   readonly sent: Envelope[] = [];
@@ -258,7 +259,7 @@ describe("AgyTranscriptReader ask_question tracking", () => {
   const tmpDirs: string[] = [];
   afterEach(() => {
     while (tmpDirs.length) {
-      fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+      rmTmpDir(tmpDirs.pop()!);
     }
   });
 
@@ -393,6 +394,7 @@ describe("BridgedAgentSession bidirectional ask_question mirroring", () => {
   const tmpDirs: string[] = [];
   const sessions: BridgedAgentSession[] = [];
   const origHome = process.env.HOME;
+  const origUserProfile = process.env.USERPROFILE;
 
   afterEach(() => {
     while (sessions.length) {
@@ -400,8 +402,10 @@ describe("BridgedAgentSession bidirectional ask_question mirroring", () => {
     }
     if (origHome === undefined) delete process.env.HOME;
     else process.env.HOME = origHome;
+    if (origUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = origUserProfile;
     while (tmpDirs.length) {
-      fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+      rmTmpDir(tmpDirs.pop()!);
     }
   });
 
@@ -413,6 +417,7 @@ describe("BridgedAgentSession bidirectional ask_question mirroring", () => {
     const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "rp-agy-bridge-"));
     tmpDirs.push(fakeHome);
     process.env.HOME = fakeHome;
+    process.env.USERPROFILE = fakeHome;
 
     const convId = "11111111-2222-3333-4444-555555555555";
     const logsDir = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", convId, ".system_generated", "logs");
@@ -459,6 +464,7 @@ describe("BridgedAgentSession bidirectional ask_question mirroring", () => {
         token: "tok",
         cfg,
         herdrSession: "default",
+        homeDir: fakeHome,
         runner,
         activePollIntervalMs: 60_000,
         idlePollIntervalMs: 60_000,

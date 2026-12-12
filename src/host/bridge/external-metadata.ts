@@ -4,6 +4,7 @@ import path from "node:path";
 import os from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { MODEL_CHANGE_RE, readTailBuffer, resolveAgyTranscriptPath, type ContextUsageInfo } from "./agy-paths.ts";
+import { realpathNative } from "../../shared/path-guard.ts";
 import { LruMap, SAFE_CONV_ID_RE } from "../../shared/util.ts";
 
 export { MODEL_CHANGE_RE };
@@ -321,7 +322,7 @@ function canonicalizePathForCompare(p: string): string {
   const resolved = path.resolve(p);
   let real = resolved;
   try {
-    real = fs.realpathSync(resolved);
+    real = realpathNative(resolved);
   } catch {
     /* keep resolved lexical path */
   }

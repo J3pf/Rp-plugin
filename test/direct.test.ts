@@ -101,7 +101,9 @@ describe("startDirectMode", () => {
     const run1 = await run(h, dir);
 
     expect(run1.publicUrl).toBe("https://direct.example");
-    expect(fs.statSync(path.join(dir, "machine.key")).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect(fs.statSync(path.join(dir, "machine.key")).mode & 0o777).toBe(0o600);
+    }
     expect(run1.keyId).toHaveLength(22);
 
     // The PC pairs over loopback, never through the tunnel, and publishes its public key.
@@ -111,7 +113,9 @@ describe("startDirectMode", () => {
     expect(h.paired[0]!.body).toMatchObject({ name: "PC de Jorge", context: "personal", pubkey: run1.pubkey });
     const machine = JSON.parse(fs.readFileSync(path.join(dir, "machine.json"), "utf8"));
     expect(machine).toMatchObject({ machineId: "mach-1", machineToken: "tok-1", keyId: run1.keyId });
-    expect(fs.statSync(path.join(dir, "machine.json")).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect(fs.statSync(path.join(dir, "machine.json")).mode & 0o777).toBe(0o600);
+    }
 
     // The CLI always works on this instance's config file, never on the user's own relay config.
     expect(h.calls.every((c) => c.configPath === path.join(dir, "relay.json"))).toBe(true);

@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { isBlockedSecretPath } from "./path-guard.js";
+import { isBlockedSecretPath, realpathNative } from "./path-guard.js";
 import { getProxyAgent, toHttpUrl } from "./http.js";
 import { errMsg, sanitizeFileName } from "./util.js";
 const execFileAsync = promisify(execFile);
@@ -189,7 +189,7 @@ function readConfinedImageFile(filePath, allowedRoots, maxRawBytes = MAX_RAW_IMA
         return null;
     let realPath;
     try {
-        realPath = fs.realpathSync(filePath);
+        realPath = realpathNative(filePath);
     }
     catch {
         return null;
@@ -200,7 +200,7 @@ function readConfinedImageFile(filePath, allowedRoots, maxRawBytes = MAX_RAW_IMA
             continue;
         let realRoot;
         try {
-            realRoot = fs.realpathSync(root);
+            realRoot = realpathNative(root);
         }
         catch {
             continue;

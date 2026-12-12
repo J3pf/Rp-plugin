@@ -28,7 +28,9 @@ describe("machine identity", () => {
     const p = keyPath();
     const first = loadOrCreateMachineIdentity(p);
     expect(first.created).toBe(true);
-    expect(fs.statSync(p).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect(fs.statSync(p).mode & 0o777).toBe(0o600);
+    }
     expect(first.identity.pubkey.length).toBeGreaterThanOrEqual(65);
 
     const second = loadOrCreateMachineIdentity(p);
@@ -49,7 +51,9 @@ describe("machine identity", () => {
     const second = loadOrCreateMachineIdentity(p);
     expect(second.devicePins).toEqual(pins);
     expect(second.identity.privateKeyPem).toBe(first.identity.privateKeyPem);
-    expect(fs.statSync(p).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect(fs.statSync(p).mode & 0o777).toBe(0o600);
+    }
   });
 
   it("derives the fingerprint as the first 22 base64url chars of SHA-256(SPKI DER)", () => {

@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { realpathNative } from "../shared/path-guard.ts";
 import { safeUser } from "../shared/util.ts";
 import { run as realRun, type Runner } from "./runner.ts";
 
@@ -44,7 +45,7 @@ export function resolveStableNodePath(env?: NodeJS.ProcessEnv, platform: NodeJS.
   // Fast path: execPath is already a valid, non-versioned node binary — skip scanning PATH.
   if (targetIsNode && !isVersionedNodePath(targetExecPath) && fs.existsSync(targetExecPath)) {
     try {
-      fs.realpathSync(targetExecPath);
+      realpathNative(targetExecPath);
       return targetExecPath;
     } catch {
       // Broken symlink: fall through to scan PATH.
@@ -62,7 +63,7 @@ export function resolveStableNodePath(env?: NodeJS.ProcessEnv, platform: NodeJS.
   let realExecPath: string | undefined;
   if (targetIsNode) {
     try {
-      realExecPath = fs.realpathSync(targetExecPath);
+      realExecPath = realpathNative(targetExecPath);
     } catch {
       // A missing exec path cannot match a PATH candidate; still try available nodes.
     }
@@ -76,7 +77,7 @@ export function resolveStableNodePath(env?: NodeJS.ProcessEnv, platform: NodeJS.
     candidates.push(candidate);
     if (realExecPath) {
       try {
-        if (fs.realpathSync(candidate) === realExecPath && !isVersionedNodePath(candidate)) return candidate;
+        if (realpathNative(candidate) === realExecPath && !isVersionedNodePath(candidate)) return candidate;
       } catch {
         // Ignore broken symlinks and continue searching PATH.
       }
@@ -93,7 +94,7 @@ export function resolveStableNodePath(env?: NodeJS.ProcessEnv, platform: NodeJS.
 export function isStaleNodePath(installedNodePath: string): boolean {
   if (!isNodeBinaryName(installedNodePath) || isVersionedNodePath(installedNodePath) || !fs.existsSync(installedNodePath)) return true;
   try {
-    fs.realpathSync(installedNodePath);
+    realpathNative(installedNodePath);
     return false;
   } catch {
     return true;

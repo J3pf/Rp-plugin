@@ -48,10 +48,11 @@ export function resolveServeSettings(host, env = process.env, platform = process
         throw new Error(`unknown serve.tunnel "${String(tunnelRaw)}" (expected ${PROVIDER_HINT})`);
     }
     const tls = validateTlsPair(cleanOptional(cli?.tlsCert) ?? cleanOptional(env.RP_SERVE_TLS_CERT) ?? cleanOptional(cfg.tlsCert), cleanOptional(cli?.tlsKey) ?? cleanOptional(env.RP_SERVE_TLS_KEY) ?? cleanOptional(cfg.tlsKey));
+    const p = platform === "win32" ? path.win32 : path.posix;
     const dataDir = cleanOptional(cli?.dataDir) ??
         cleanOptional(env.RP_SERVE_DATA_DIR) ??
         cleanOptional(cfg.dataDir) ??
-        path.join(configDir(env, platform, os.homedir()), "direct");
+        p.join(configDir(env, platform, os.homedir()), "direct");
     return {
         tunnel,
         relayCommand: cleanOptional(cli?.relayCommand) ??
@@ -61,7 +62,7 @@ export function resolveServeSettings(host, env = process.env, platform = process
             cleanOptional(env.RP_SERVE_RELAY_PATH) ??
             cleanOptional(env.RP_RELAY_PATH) ??
             cleanOptional(cfg.relayPath),
-        dataDir: path.resolve(dataDir),
+        dataDir: p.resolve(dataDir),
         lanHost: cleanOptional(cli?.lanHost) ?? cleanOptional(env.RP_SERVE_LAN_HOST) ?? cleanOptional(cfg.lanHost),
         tunnelToken: cleanOptional(cli?.tunnelToken) ?? cleanOptional(env.RP_SERVE_TUNNEL_TOKEN) ?? cleanOptional(cfg.tunnelToken),
         publicUrl: cleanOptional(cli?.publicUrl) ?? cleanOptional(env.RP_SERVE_PUBLIC_URL) ?? cleanOptional(cfg.publicUrl),

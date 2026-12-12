@@ -3,6 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   lookupInboxBlobMeta,
@@ -260,19 +261,24 @@ describe("media-upload", () => {
   });
 
   it("extracts only local image paths from Markdown and ignores http/https/data URLs", () => {
+    const shotPath = path.resolve("/tmp/a/shot.png");
+    const chartPath = path.resolve("/tmp/b/chart.webp");
+    const workProj = path.resolve("/work/proj");
+    const relGraphPath = path.resolve(workProj, "out", "graph.jpg");
+    const docPath = path.resolve("/tmp/readme.md");
     const md = [
       "Here is the screenshot:",
-      "![shot](/tmp/a/shot.png)",
-      "![uri](file:///tmp/b/chart.webp)",
+      `![shot](${shotPath})`,
+      `![uri](${pathToFileURL(chartPath).href})`,
       "![rel](./out/graph.jpg)",
       "![web](https://example.com/pic.png)",
       "![inline](data:image/png;base64,AAAA)",
-      "![doc](/tmp/readme.md)",
+      `![doc](${docPath})`,
     ].join("\n");
-    expect(extractLocalImagePathsFromMarkdown(md, "/work/proj")).toEqual([
-      "/tmp/a/shot.png",
-      "/tmp/b/chart.webp",
-      "/work/proj/out/graph.jpg",
+    expect(extractLocalImagePathsFromMarkdown(md, workProj)).toEqual([
+      shotPath,
+      chartPath,
+      relGraphPath,
     ]);
   });
 

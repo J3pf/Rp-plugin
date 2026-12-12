@@ -72,6 +72,13 @@ describe("resolveServeSettings", () => {
     expect(settings.tunnel).toBe("cloudflared");
     expect(settings.relayCommand).toBeNull();
     expect(settings.dataDir).toBe("/tmp/xdg/rp/direct");
+
+    const winSettings = resolveServeSettings(
+      { serve: {} },
+      { APPDATA: "C:\\Users\\runneradmin\\AppData\\Roaming" } as NodeJS.ProcessEnv,
+      "win32",
+    );
+    expect(winSettings.dataDir).toBe("C:\\Users\\runneradmin\\AppData\\Roaming\\rp\\direct");
   });
 
   it("lets the environment override tunnel, relay command and data dir", () => {

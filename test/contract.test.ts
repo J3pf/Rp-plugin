@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import rpExtension from "../src/extension/index.ts";
-import { FakeRelay, baseConfig, makeCtx, makePi, waitUntil } from "./helpers.ts";
+import { FakeRelay, baseConfig, makeCtx, makePi, rmTmpDir, waitUntil } from "./helpers.ts";
 import { validateEnvelope, validators, check, promptOpenShape } from "./contract.ts";
 import os from "node:os";
 
@@ -308,7 +308,7 @@ describe("wire contract (PROTOCOLO v1)", () => {
       expect(exported.d).toMatchObject({ blobId: "01JCONTRACTBLOB0001", name: "file.txt", size: 12 });
     } finally {
       hc.stop();
-      fs.rmSync(root, { recursive: true, force: true });
+      rmTmpDir(root);
     }
   });
 });

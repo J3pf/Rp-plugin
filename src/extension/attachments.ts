@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { httpRequest, toHttpUrl } from "../shared/http.ts";
 import { sniffRasterImage } from "../shared/media-upload.ts";
+import { realpathNative } from "../shared/path-guard.ts";
 import { sanitizeFileName, sha256, timestampName } from "../shared/util.ts";
 
 export interface AttachmentRef {
@@ -60,8 +61,8 @@ export function parseMobileAttachmentPaths(text: string): string[] {
 const inboxMetaLocks = new Map<string, Promise<void>>();
 
 async function recordInboxBlobMeta(inboxDir: string, targetPath: string, meta: InboxBlobMeta): Promise<void> {
-  const realInbox = fs.realpathSync(inboxDir);
-  const relKey = path.relative(realInbox, fs.realpathSync(targetPath)).split(path.sep).join("/");
+  const realInbox = realpathNative(inboxDir);
+  const relKey = path.relative(realInbox, realpathNative(targetPath)).split(path.sep).join("/");
   if (!relKey || relKey.startsWith("..") || path.isAbsolute(relKey)) return;
   const prev = inboxMetaLocks.get(realInbox) ?? Promise.resolve();
   const next = prev
@@ -109,13 +110,13 @@ export function lookupInboxBlobMeta(filePath: string, inboxDir: string): InboxBl
   if (!filePath || !inboxDir || filePath.includes("\0")) return null;
   let realInbox: string;
   try {
-    realInbox = fs.realpathSync(inboxDir);
+    realInbox = realpathNative(inboxDir);
   } catch {
     return null;
   }
   let realDir: string;
   try {
-    realDir = fs.realpathSync(path.dirname(filePath));
+    realDir = realpathNative(path.dirname(filePath));
   } catch {
     return null;
   }

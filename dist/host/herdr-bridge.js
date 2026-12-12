@@ -852,7 +852,7 @@ export class BridgedAgentSession {
         this.conn.send("agent.event", { epoch: this.epoch, seq: this.seq, e });
     }
     setupFileWatcher() {
-        if (this.watcher || !this.transcriptReader)
+        if (this.disposed || this.watcher || !this.transcriptReader)
             return;
         const dir = path.dirname(this.transcriptReader.transcriptPath);
         const targetName = path.basename(this.transcriptReader.transcriptPath);

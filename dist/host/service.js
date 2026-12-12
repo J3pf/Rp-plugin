@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { realpathNative } from "../shared/path-guard.js";
 import { safeUser } from "../shared/util.js";
 import { run as realRun } from "./runner.js";
 function isVersionedNodePath(nodePath) {
@@ -19,7 +20,7 @@ export function resolveStableNodePath(env, platform = process.platform, execPath
     // Fast path: execPath is already a valid, non-versioned node binary — skip scanning PATH.
     if (targetIsNode && !isVersionedNodePath(targetExecPath) && fs.existsSync(targetExecPath)) {
         try {
-            fs.realpathSync(targetExecPath);
+            realpathNative(targetExecPath);
             return targetExecPath;
         }
         catch {
@@ -37,7 +38,7 @@ export function resolveStableNodePath(env, platform = process.platform, execPath
     let realExecPath;
     if (targetIsNode) {
         try {
-            realExecPath = fs.realpathSync(targetExecPath);
+            realExecPath = realpathNative(targetExecPath);
         }
         catch {
             // A missing exec path cannot match a PATH candidate; still try available nodes.
@@ -53,7 +54,7 @@ export function resolveStableNodePath(env, platform = process.platform, execPath
         candidates.push(candidate);
         if (realExecPath) {
             try {
-                if (fs.realpathSync(candidate) === realExecPath && !isVersionedNodePath(candidate))
+                if (realpathNative(candidate) === realExecPath && !isVersionedNodePath(candidate))
                     return candidate;
             }
             catch {
@@ -70,7 +71,7 @@ export function isStaleNodePath(installedNodePath) {
     if (!isNodeBinaryName(installedNodePath) || isVersionedNodePath(installedNodePath) || !fs.existsSync(installedNodePath))
         return true;
     try {
-        fs.realpathSync(installedNodePath);
+        realpathNative(installedNodePath);
         return false;
     }
     catch {

@@ -1,4 +1,12 @@
+import fs from "node:fs";
 import path from "node:path";
+/**
+ * Canonicalize a filesystem path using `fs.realpathSync.native` when available so Windows 8.3
+ * short names (e.g. `RUNNER~1`) and case differences expand identically to git / OS APIs.
+ */
+export function realpathNative(targetPath) {
+    return typeof fs.realpathSync.native === "function" ? fs.realpathSync.native(targetPath) : fs.realpathSync(targetPath);
+}
 /** Returns true when `target` is equal to or lexically inside `root` (case-insensitive on Windows). */
 export function isInside(root, target, platform = process.platform) {
     const p = platform === "win32" ? path.win32 : path.posix;

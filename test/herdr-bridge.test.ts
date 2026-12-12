@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_CONFIG, type RpConfig } from "../src/extension/config.ts";
+import { rmTmpDir } from "./helpers.ts";
 import { ALLOW, ALLOW_SESSION, DENY } from "../src/extension/prompts/gate.ts";
 import {
   AGY_CONTEXT_WINDOW,
@@ -80,7 +81,7 @@ describe("agy-transcript", () => {
   afterEach(() => {
     while (tmpDirs.length) {
       const dir = tmpDirs.pop()!;
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTmpDir(dir);
     }
   });
 
@@ -312,7 +313,7 @@ describe("agy-transcript", () => {
     expect(() => resolveAgyTranscriptPath("../etc/passwd", "/tmp/home")).toThrow(/invalid conversationId/);
     expect(() => resolveAgyTranscriptPath("conv/../../secret", "/tmp/home")).toThrow(/invalid conversationId/);
     expect(resolveAgyTranscriptPath("conv-123", "/tmp/home")).toBe(
-      path.join("/tmp/home", ".gemini", "antigravity-cli", "brain", "conv-123", ".system_generated", "logs", "transcript.jsonl"),
+      path.resolve("/tmp/home", ".gemini", "antigravity-cli", "brain", "conv-123", ".system_generated", "logs", "transcript.jsonl"),
     );
   });
 
@@ -1100,8 +1101,8 @@ describe("agy-transcript", () => {
   it("reads external context usage for claude, codex, and terminal footers", () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "rp-ext-ctx-"));
     tmpDirs.push(home);
-    const cwd = "/mnt/repo/demo";
-    const claudeDir = path.join(home, ".claude", "projects", "-mnt-repo-demo");
+    const cwd = path.resolve("/mnt/repo/demo");
+    const claudeDir = path.join(home, ".claude", "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
     fs.mkdirSync(claudeDir, { recursive: true });
     fs.writeFileSync(
       path.join(claudeDir, "sess-claude.jsonl"),
@@ -1301,7 +1302,7 @@ describe("herdr-bridge & PreToolUse gate", () => {
   afterEach(() => {
     while (tmpDirs.length) {
       const dir = tmpDirs.pop()!;
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTmpDir(dir);
     }
   });
 
@@ -1730,7 +1731,7 @@ describe("herdr-bridge & PreToolUse gate", () => {
       }),
     );
 
-    const writtenPath = installAgyHooks("/usr/bin/node", "/opt/rp-plugin/bin/rp-host.mjs", dir);
+    const writtenPath = installAgyHooks("/usr/bin/node", "/opt/rp-plugin/bin/rp-host.mjs", dir, "linux");
     const content = JSON.parse(fs.readFileSync(writtenPath, "utf8"));
     expect(content.herdr).toBeDefined();
     expect(content["rp-gate"]).toEqual({
@@ -2753,7 +2754,7 @@ describe("herdr-bridge & PreToolUse gate", () => {
 describe("agy background run_command tasks", () => {
   const dirs: string[] = [];
   afterEach(() => {
-    for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
+    for (const d of dirs.splice(0)) rmTmpDir(d);
   });
 
   function setupBgWorkspace() {
@@ -3336,7 +3337,7 @@ describe("agy background run_command tasks", () => {
       codexSession.stop();
     }
     } finally {
-      fs.rmSync(home, { recursive: true, force: true });
+      rmTmpDir(home);
     }
   });
 
@@ -3524,7 +3525,7 @@ describe("agy background run_command tasks", () => {
         readExternalAgentModelWithState("codex", cwd, "codex-large", home, { knownTranscriptModel: "gpt-5.6-sol" }),
       ).toEqual({ model: { provider: "openai", id: "gpt-5.6-sol" }, uncertain: false });
     } finally {
-      fs.rmSync(home, { recursive: true, force: true });
+      rmTmpDir(home);
     }
   });
 
@@ -3650,7 +3651,7 @@ describe("agy background run_command tasks", () => {
         session.stop();
       }
     } finally {
-      fs.rmSync(home, { recursive: true, force: true });
+      rmTmpDir(home);
     }
   });
 
@@ -3760,7 +3761,7 @@ describe("agy background run_command tasks", () => {
         session.stop();
       }
     } finally {
-      fs.rmSync(home, { recursive: true, force: true });
+      rmTmpDir(home);
     }
   });
 });
@@ -3886,7 +3887,7 @@ describe("BridgedAgentSession E2E enc1 sealing", () => {
       await gatePromise;
     } finally {
       session.stop();
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTmpDir(dir);
     }
   });
 
@@ -4001,7 +4002,7 @@ describe("BridgedAgentSession E2E enc1 sealing", () => {
       session.broker.close(sealedPrompt);
     } finally {
       session.stop();
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTmpDir(dir);
     }
   });
 
@@ -4087,7 +4088,7 @@ describe("BridgedAgentSession E2E enc1 sealing", () => {
       session.broker.close(prompt);
     } finally {
       session.stop();
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTmpDir(dir);
     }
   });
 
@@ -4199,7 +4200,7 @@ describe("BridgedAgentSession E2E enc1 sealing", () => {
       expect(delivered).toHaveLength(1);
     } finally {
       session.stop();
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTmpDir(dir);
     }
   });
 
@@ -4431,7 +4432,7 @@ describe("BridgedAgentSession E2E enc1 sealing", () => {
       session.broker.close(helloPrompt);
     } finally {
       session.stop();
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTmpDir(dir);
     }
   });
 });

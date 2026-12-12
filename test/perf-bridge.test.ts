@@ -18,6 +18,7 @@ import { readHerdrPanelSortMode } from "../src/host/bridge/herdr-discovery.ts";
 import { BridgedAgentSession, HerdrAgentBridge } from "../src/host/herdr-bridge.ts";
 import { HostManager } from "../src/host/manager.ts";
 import type { Envelope } from "../src/shared/protocol.ts";
+import { rmTmpDir } from "./helpers.ts";
 
 class FakeTransport implements Transport {
   readonly sent: Envelope[] = [];
@@ -73,7 +74,7 @@ describe("S1 bridge performance & battery optimizations", () => {
     vi.useRealTimers();
     while (tmpDirs.length) {
       const dir = tmpDirs.pop()!;
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTmpDir(dir);
     }
   });
 
@@ -688,6 +689,7 @@ describe("S1 bridge performance & battery optimizations", () => {
       reader.pollNewEvents();
 
       const realpathSpy = vi.spyOn(fs, "realpathSync");
+      const realpathNativeSpy = vi.spyOn(fs.realpathSync, "native");
       const statSpy = vi.spyOn(fs, "statSync");
 
       // 5 steady-state polls within 5s: ZERO realpathSync calls, and child model DB stat throttled!
@@ -696,6 +698,7 @@ describe("S1 bridge performance & battery optimizations", () => {
         reader.pollNewEvents();
       }
       expect(realpathSpy).toHaveBeenCalledTimes(0);
+      expect(realpathNativeSpy).toHaveBeenCalledTimes(0);
       const childDbPath = path.join(homeDir, ".gemini", "antigravity-cli", "conversations", `${childConv}.db`);
       expect(statSpy.mock.calls.filter((c) => String(c[0]) === childDbPath)).toHaveLength(0);
 

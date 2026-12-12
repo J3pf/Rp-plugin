@@ -7,6 +7,8 @@ import { normalizeHostConfig } from "../src/host/config.ts";
 import { cleanupHostWorktree, createGitWorktree } from "../src/host/git.ts";
 import { HostManager } from "../src/host/manager.ts";
 import { HostError, validateGitRefName } from "../src/host/validate.ts";
+import { realpathNative } from "../src/shared/path-guard.ts";
+import { rmTmpDir } from "./helpers.ts";
 
 const tempDirs: string[] = [];
 function makeTmp(prefix: string): string {
@@ -27,7 +29,7 @@ function initGitRepo(dir: string): void {
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    rmTmpDir(tempDirs.pop()!);
   }
 });
 
@@ -49,7 +51,7 @@ describe("git worktree spawn", () => {
 
     const created = await createGitWorktree(cfg, repoDir, { branch: "feat/isolated-wt", baseRef: "main" });
     expect(created.branch).toBe("feat/isolated-wt");
-    expect(created.worktreePath.startsWith(fs.realpathSync(root))).toBe(true);
+    expect(created.worktreePath.startsWith(realpathNative(root))).toBe(true);
     expect(fs.existsSync(path.join(created.worktreePath, "README.md"))).toBe(true);
 
     // Branch inside worktree matches requested name
@@ -70,6 +72,7 @@ describe("git worktree spawn", () => {
     // HostManager.spawn passes the new worktree path to backend and returns worktreePath/worktreeBranch
     let spawnedCwd = "";
     const mgr = new HostManager(cfg, {
+      platform: "linux",
       storeFile: path.join(root, "spawns.json"),
       run: async (cmd, args) => {
         if (cmd === "tmux" && args[0] === "-V") return { code: 0, stdout: "tmux 3.4\n", stderr: "" };
@@ -100,6 +103,7 @@ describe("git worktree spawn", () => {
 
     // 1. Invalid sessionId must reject BEFORE any git worktree or branch is created
     const mgrInvalid = new HostManager(cfg, {
+      platform: "linux",
       storeFile: path.join(root, "spawns-1.json"),
       run: async (cmd, args) => {
         if (cmd === "tmux" && args[0] === "-V") return { code: 0, stdout: "tmux 3.4\n", stderr: "" };
@@ -125,6 +129,7 @@ describe("git worktree spawn", () => {
     // 2. Backend spawn failure must remove the created worktree and delete the created branch before rethrowing
     let attemptedCwd = "";
     const mgrFail = new HostManager(cfg, {
+      platform: "linux",
       storeFile: path.join(root, "spawns-2.json"),
       run: async (cmd, args) => {
         if (cmd === "tmux" && args[0] === "-V") return { code: 0, stdout: "tmux 3.4\n", stderr: "" };

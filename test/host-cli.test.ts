@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { inspectService, type ServiceInspection } from "../src/host/service.ts";
 import { NO_ROOTS_HINT } from "../src/host/config.ts";
 import { main } from "../src/host/main.ts";
+import { rmTmpDir } from "./helpers.ts";
 
 vi.mock("../src/host/service.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/host/service.ts")>();
@@ -25,12 +26,13 @@ beforeEach(() => {
   vi.mocked(inspectService).mockReset();
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "rphostcli-"));
   process.env.XDG_CONFIG_HOME = dir;
+  process.env.APPDATA = dir;
   process.env.RP_CONFIG = path.join(dir, "rp", "config.json");
 });
 afterEach(() => {
   for (const k of Object.keys(process.env)) if (!(k in backup)) delete process.env[k];
   Object.assign(process.env, backup);
-  fs.rmSync(dir, { recursive: true, force: true });
+  rmTmpDir(dir);
   process.exitCode = previousExitCode;
   vi.restoreAllMocks();
 });

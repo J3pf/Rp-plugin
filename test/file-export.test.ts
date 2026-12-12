@@ -9,6 +9,7 @@ import { HostConnection } from "../src/host/connection.ts";
 import { exportHostFile } from "../src/host/file-export.ts";
 import { HostManager } from "../src/host/manager.ts";
 import { HostError, isBlockedSecretPath, resolveFileWithinRoots } from "../src/host/validate.ts";
+import { realpathNative } from "../src/shared/path-guard.ts";
 import { envelope, type Envelope } from "../src/shared/protocol.ts";
 
 const tempDirs: string[] = [];
@@ -292,11 +293,11 @@ describe("exportHostFile & HostConnection host.file_export", () => {
     const aliasFile = path.join(aliasRepo, "dist", "report.pdf");
 
     // cwd through the symlink, absolute path through the same symlink
-    expect(resolveFileWithinRoots(cfg, aliasRepo, aliasFile).realPath).toBe(fs.realpathSync(file));
+    expect(resolveFileWithinRoots(cfg, aliasRepo, aliasFile).realPath).toBe(realpathNative(file));
     // cwd through the symlink, absolute path in canonical form
-    expect(resolveFileWithinRoots(cfg, aliasRepo, file).realPath).toBe(fs.realpathSync(file));
+    expect(resolveFileWithinRoots(cfg, aliasRepo, file).realPath).toBe(realpathNative(file));
     // cwd canonical, absolute path through the symlink
-    expect(resolveFileWithinRoots(cfg, repo, aliasFile).realPath).toBe(fs.realpathSync(file));
+    expect(resolveFileWithinRoots(cfg, repo, aliasFile).realPath).toBe(realpathNative(file));
 
     // The escape hatch must stay closed: a path through the alias that lands outside the cwd
     const outside = makeTmp("rp-export-outside2-");

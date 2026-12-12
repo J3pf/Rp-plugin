@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { DEFAULT_HOST_CONFIG } from "../src/host/config.ts";
 import { discoverGentleWorkspaces, resolveGentleDesktopDataDir } from "../src/host/workspaces.ts";
+import { realpathNative } from "../src/shared/path-guard.ts";
 
 const tmpDirs: string[] = [];
 
@@ -51,14 +52,14 @@ describe("host/workspaces (Gentle Shell Desktop discovery)", () => {
     expect(result).toEqual([
       {
         name: "RemotePi",
-        path: fs.realpathSync(projectA),
+        path: realpathNative(projectA),
         active: true,
         tabs: 3,
         source: "gentle-shell-desktop",
       },
       {
         name: "WebApp",
-        path: fs.realpathSync(projectB),
+        path: realpathNative(projectB),
         active: false,
         tabs: 1,
         source: "gentle-shell-desktop",
@@ -94,14 +95,14 @@ describe("host/workspaces (Gentle Shell Desktop discovery)", () => {
     expect(result).toEqual([
       {
         name: "Alpha",
-        path: fs.realpathSync(proj1),
+        path: realpathNative(proj1),
         active: false,
         tabs: 1,
         source: "gentle-shell-desktop",
       },
       {
         name: "Beta",
-        path: fs.realpathSync(proj2),
+        path: realpathNative(proj2),
         active: true,
         tabs: 2,
         source: "gentle-shell-desktop",

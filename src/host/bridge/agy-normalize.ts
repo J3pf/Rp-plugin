@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LIMITS } from "../../extension/forwarder.ts";
 import type { SubagentUpdateEvent } from "../../shared/protocol.ts";
+import { realpathNative } from "../../shared/path-guard.ts";
 import { SAFE_CONV_ID_RE, truncateBytes } from "../../shared/util.ts";
 import { AGY_TAIL_WINDOW_BYTES, readTailBuffer, type ContextUsageInfo } from "./agy-paths.ts";
 
@@ -773,7 +774,7 @@ export function subagentChanged(a: SubagentUpdateEvent, b: SubagentUpdateEvent):
 
 export function realpathOrNull(targetPath: string): string | null {
   try {
-    return fs.realpathSync(targetPath);
+    return realpathNative(targetPath);
   } catch {
     return null;
   }
@@ -793,7 +794,7 @@ export function resolveSafeFileCandidate(
   try {
     const st = fs.lstatSync(abs);
     if (st.isSymbolicLink() || !st.isFile()) return null;
-    const realPath = fs.realpathSync(abs);
+    const realPath = realpathNative(abs);
     return { realPath, exists: true };
   } catch (e: any) {
     if (requireExists || e?.code !== "ENOENT") return null;
@@ -803,7 +804,7 @@ export function resolveSafeFileCandidate(
   let cur = abs;
   while (true) {
     try {
-      const realAncestor = fs.realpathSync(cur);
+      const realAncestor = realpathNative(cur);
       return {
         realPath: tail.length > 0 ? path.join(realAncestor, ...tail.reverse()) : realAncestor,
         exists: false,
