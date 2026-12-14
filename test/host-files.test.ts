@@ -75,6 +75,13 @@ describe("host files list & read", () => {
     const trunc = readHostFile(cfg, repo, "notes.txt", { maxBytes: 5 });
     expect(trunc).toMatchObject({ content: "hello", truncated: true, size: 22 });
 
+    // Cutting mid-multi-byte UTF-8 char trims incomplete trailing bytes cleanly (no U+FFFD).
+    fs.writeFileSync(path.join(repo, "utf8.md"), "café — listo 🚀");
+    const utf8Trunc = readHostFile(cfg, repo, "utf8.md", { maxBytes: 4 }); // "caf" (3) + first byte of "é" (1)
+    expect(utf8Trunc.content).toBe("caf");
+    expect(utf8Trunc.content).not.toContain("\uFFFD");
+    expect(utf8Trunc.truncated).toBe(true);
+
     const bin = readHostFile(cfg, repo, "bin.dat");
     expect(bin).toMatchObject({ binary: true, content: "" });
 
@@ -110,5 +117,117 @@ describe("host files list & read", () => {
     // Parent .git above roots must NOT be consulted: walkBoundedFiles sees visible.txt
     const listed = await listHostFiles(cfg, sub);
     expect(listed.files.map((f) => f.path)).toEqual(["visible.txt"]);
+  });
+
+  it("allows reading direct Antigravity .md artifacts under brain/<uuid>/ while blocking nested logs, non-md, symlinks, and secrets", () => {
+    const root = makeTmp("rp-agy-art-root-");
+    const fakeHome = makeTmp("rp-agy-home-");
+    const outside = makeTmp("rp-agy-outside-");
+    const repo = path.join(root, "proj");
+    fs.mkdirSync(repo, { recursive: true });
+
+    const convId = "714f3508-72d1-45fb-bae6-89ddfec13d7a";
+    const convDir = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", convId);
+    fs.mkdirSync(path.join(convDir, ".system_generated", "logs"), { recursive: true });
+    fs.mkdirSync(path.join(convDir, "scratch"), { recursive: true });
+
+    const mdArtifact = path.join(convDir, "competitive_new_features_audit.md");
+    fs.writeFileSync(mdArtifact, "# Audit\n\nAll good.\n");
+    const txtFile = path.join(convDir, "notes.txt");
+    fs.writeFileSync(txtFile, "not markdown");
+    const dotMd = path.join(convDir, ".env.md");
+    fs.writeFileSync(dotMd, "SECRET=1");
+    const nestedLog = path.join(convDir, ".system_generated", "logs", "transcript.md");
+    fs.writeFileSync(nestedLog, "transcript");
+    const scratchMd = path.join(convDir, "scratch", "tmp.md");
+    fs.writeFileSync(scratchMd, "scratch");
+    const settingsJson = path.join(fakeHome, ".gemini", "antigravity-cli", "settings.json");
+    fs.writeFileSync(settingsJson, "{}");
+    const extMd = path.join(outside, "escape.md");
+    fs.writeFileSync(extMd, "escaped");
+    const symlinkMd = path.join(convDir, "link.md");
+    fs.symlinkSync(extMd, symlinkMd);
+
+    const cfg = normalizeHostConfig({ roots: [root] });
+
+    // Valid direct .md artifact under brain/<uuid>/ is readable and returns clean basename
+    const res = readHostFile(cfg, repo, mdArtifact, { homeDir: fakeHome });
+    expect(res).toMatchObject({
+      path: "competitive_new_features_audit.md",
+      content: "# Audit\n\nAll good.\n",
+      truncated: false,
+    });
+
+    // Blocked: redactContent, invalid cwd, non-md, dotfiles, nested dirs, symlinks, non-uuid dirs, settings.json
+    expect(() => readHostFile(cfg, repo, mdArtifact, { homeDir: fakeHome, redactContent: true })).toThrow(HostError);
+    expect(() => readHostFile(cfg, outside, mdArtifact, { homeDir: fakeHome })).toThrow(HostError);
+    expect(() => readHostFile(cfg, repo, txtFile, { homeDir: fakeHome })).toThrow(HostError);
+    expect(() => readHostFile(cfg, repo, dotMd, { homeDir: fakeHome })).toThrow(HostError);
+    expect(() => readHostFile(cfg, repo, nestedLog, { homeDir: fakeHome })).toThrow(HostError);
+    expect(() => readHostFile(cfg, repo, scratchMd, { homeDir: fakeHome })).toThrow(HostError);
+    expect(() => readHostFile(cfg, repo, symlinkMd, { homeDir: fakeHome })).toThrow(HostError);
+    expect(() => readHostFile(cfg, repo, settingsJson, { homeDir: fakeHome })).toThrow(HostError);
+
+    // Existence-oracle parity: missing disallowed paths MUST return bad_request (not not_found),
+    // while a missing valid `<uuid>/<name>.md` returns not_found.
+    for (const disallowedMissing of [
+      path.join(convDir, "missing.txt"),
+      path.join(convDir, ".system_generated", "logs", "missing.md"),
+      path.join(fakeHome, ".gemini", "antigravity-cli", "brain", "not-a-uuid", "missing.md"),
+    ]) {
+      try {
+        readHostFile(cfg, repo, disallowedMissing, { homeDir: fakeHome });
+        expect.unreachable("should have thrown");
+      } catch (err) {
+        expect(err).toBeInstanceOf(HostError);
+        expect((err as HostError).code).toBe("bad_request");
+      }
+    }
+    try {
+      readHostFile(cfg, repo, path.join(convDir, "missing.md"), { homeDir: fakeHome });
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(HostError);
+      expect((err as HostError).code).toBe("not_found");
+    }
+
+    // <uuid>-level symlink escape is blocked
+    const uuid2 = "814f3508-72d1-45fb-bae6-89ddfec13d7b";
+    fs.symlinkSync(outside, path.join(fakeHome, ".gemini", "antigravity-cli", "brain", uuid2));
+    expect(() =>
+      readHostFile(cfg, repo, path.join(fakeHome, ".gemini", "antigravity-cli", "brain", uuid2, "escape.md"), {
+        homeDir: fakeHome,
+      }),
+    ).toThrow(HostError);
+
+    // brain-level symlink escape is blocked
+    const symlinkHome = makeTmp("rp-agy-brain-sym-");
+    fs.mkdirSync(path.join(symlinkHome, ".gemini", "antigravity-cli"), { recursive: true });
+    const fakeBrainTarget = path.join(outside, "fake-brain");
+    fs.mkdirSync(path.join(fakeBrainTarget, convId), { recursive: true });
+    fs.writeFileSync(path.join(fakeBrainTarget, convId, "escaped.md"), "nope");
+    fs.symlinkSync(fakeBrainTarget, path.join(symlinkHome, ".gemini", "antigravity-cli", "brain"));
+    expect(() =>
+      readHostFile(cfg, repo, path.join(symlinkHome, ".gemini", "antigravity-cli", "brain", convId, "escaped.md"), {
+        homeDir: symlinkHome,
+      }),
+    ).toThrow(HostError);
+
+    // Open error (EACCES) never leaks the full host path (POSIX non-root)
+    if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+      const noRead = path.join(convDir, "unreadable.md");
+      fs.writeFileSync(noRead, "secret");
+      fs.chmodSync(noRead, 0o000);
+      try {
+        readHostFile(cfg, repo, noRead, { homeDir: fakeHome });
+        expect.unreachable("should have thrown");
+      } catch (err) {
+        expect(err).toBeInstanceOf(HostError);
+        expect((err as HostError).message).toBe("cannot open file");
+        expect((err as HostError).message).not.toContain(fakeHome);
+      } finally {
+        fs.chmodSync(noRead, 0o600);
+      }
+    }
   });
 });

@@ -3,7 +3,15 @@ import fs from "node:fs";
 import path from "node:path";
 import type { HostConfig } from "./config.ts";
 import { canonicalRootsFor, ceilingDirsFor, execGit, resolveGitRepoRoot } from "./git.ts";
-import { HostError, isBlockedSecretPath, isInside, MAX_EXPORT_FILE_BYTES, resolveFileWithinRoots, resolveWithinRoots } from "./validate.ts";
+import {
+  HostError,
+  isBlockedSecretPath,
+  isInside,
+  MAX_EXPORT_FILE_BYTES,
+  resolveFileWithinRoots,
+  resolveReadableAgyArtifact,
+  resolveWithinRoots,
+} from "./validate.ts";
 
 export interface HostFileEntry {
   path: string;
@@ -166,19 +174,48 @@ export async function listHostFiles(
   return { cwd, files, truncated };
 }
 
+/** Trims an incomplete trailing multi-byte UTF-8 sequence caused by slicing at a byte limit. */
+function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf;
+  let leadIdx = buf.length - 1;
+  let continuations = 0;
+  while (leadIdx >= 0 && continuations < 3 && (buf[leadIdx] & 0xc0) === 0x80) {
+    leadIdx--;
+    continuations++;
+  }
+  if (leadIdx < 0) return buf;
+  const lead = buf[leadIdx];
+  let expected = 1;
+  if ((lead & 0xe0) === 0xc0) expected = 2;
+  else if ((lead & 0xf0) === 0xe0) expected = 3;
+  else if ((lead & 0xf8) === 0xf0) expected = 4;
+  return buf.length - leadIdx < expected ? buf.subarray(0, leadIdx) : buf;
+}
+
 export function readHostFile(
   cfg: HostConfig,
   requestedCwd: string,
   requestedPath: string,
-  opts: { maxBytes?: number; redactContent?: boolean } = {},
+  opts: { maxBytes?: number; redactContent?: boolean; homeDir?: string } = {},
 ): HostFileReadResult {
   if (opts.redactContent) {
     throw new HostError("bad_request", "file reading is disabled in redactContent mode");
   }
   const maxBytes = Math.max(1, Math.min(MAX_READ_BYTES, Math.floor(opts.maxBytes ?? DEFAULT_READ_BYTES)));
-  const resolved = resolveFileWithinRoots(cfg, requestedCwd, requestedPath, MAX_EXPORT_FILE_BYTES);
   const realCwd = resolveWithinRoots(cfg, requestedCwd);
-  const relPath = path.relative(realCwd, resolved.realPath).split(path.sep).join("/");
+  let resolved: ReturnType<typeof resolveFileWithinRoots>;
+  let isAgyArtifact = false;
+  try {
+    resolved = resolveFileWithinRoots(cfg, requestedCwd, requestedPath, MAX_EXPORT_FILE_BYTES);
+  } catch (err) {
+    if (err instanceof HostError && err.code === "bad_request" && typeof requestedPath === "string" && path.isAbsolute(requestedPath)) {
+      resolved = resolveReadableAgyArtifact(requestedPath, MAX_EXPORT_FILE_BYTES, opts.homeDir);
+      isAgyArtifact = true;
+    } else {
+      throw err;
+    }
+  }
+  const relPath = isAgyArtifact ? resolved.name : path.relative(realCwd, resolved.realPath).split(path.sep).join("/");
 
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
   let fd: number;
@@ -187,7 +224,7 @@ export function readHostFile(
   } catch (err: any) {
     if (err?.code === "ELOOP") throw new HostError("bad_request", "file path changed to a symlink");
     if (err?.code === "ENOENT") throw new HostError("not_found", "file does not exist");
-    throw new HostError("bad_request", err?.message ?? "cannot open file");
+    throw new HostError("bad_request", "cannot open file");
   }
   try {
     const st = fs.fstatSync(fd);
@@ -209,11 +246,13 @@ export function readHostFile(
         return { path: relPath, content: "", size: st.size, truncated: false, binary: true };
       }
     }
+    const truncated = st.size > slice.length;
+    const utf8Slice = truncated ? trimIncompleteUtf8Tail(slice) : slice;
     return {
       path: relPath,
-      content: slice.toString("utf8"),
+      content: utf8Slice.toString("utf8"),
       size: st.size,
-      truncated: st.size > slice.length,
+      truncated,
     };
   } finally {
     try {

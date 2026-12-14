@@ -1,5 +1,6 @@
 // Validation of everything that comes from the phone: it can choose a directory under `roots` and a launcher key, nothing else.
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { NO_ROOTS_HINT, missingRoots, type HostConfig } from "./config.ts";
 import { SAFE_CONV_ID_RE, splitCommand } from "../shared/util.ts";
@@ -259,6 +260,131 @@ export function resolveFileWithinRoots(
     mime: guessExportMime(name),
     dev: st.dev,
     ino: st.ino,
+  };
+}
+
+const AGY_ARTIFACT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const AGY_ARTIFACT_MD_RE = /\.mdx?$/i;
+
+/**
+ * Narrow read-only fallback for Antigravity markdown artifacts stored directly under
+ * `<homeDir>/.gemini/antigravity-cli/brain/<uuid>/<name>.md(x)`.
+ * Validates lexical containment and strict `<uuid>/<name>.md(x)` shape BEFORE touching the
+ * filesystem (preventing existence oracles and Windows UNC SMB probes), rejects symlinks at
+ * `.gemini`, `antigravity-cli`, `brain`, `<uuid>`, and leaf file levels, and enforces secret
+ * denylists and size caps.
+ */
+export function resolveReadableAgyArtifact(
+  requestedPath: string,
+  maxBytes = MAX_EXPORT_FILE_BYTES,
+  homeDir = os.homedir(),
+  platform: NodeJS.Platform = process.platform,
+): ResolvedExportFile {
+  if (typeof requestedPath !== "string" || !requestedPath.trim() || requestedPath.length > 1024 || requestedPath.includes("\0")) {
+    throw new HostError("bad_request", "invalid file path");
+  }
+  const p = platform === "win32" ? path.win32 : path.posix;
+  const resolvePath = platform === process.platform ? path.resolve : p.resolve;
+  if (!p.isAbsolute(requestedPath) || requestedPath.startsWith("\\\\") || requestedPath.startsWith("//")) {
+    throw new HostError("bad_request", "file path is outside the agent workspace");
+  }
+
+  const candidateLex = resolvePath(requestedPath);
+  if (candidateLex.startsWith("\\\\") || candidateLex.startsWith("//")) {
+    throw new HostError("bad_request", "file path is outside the agent workspace");
+  }
+
+  let realHome: string;
+  try {
+    realHome = realpathNative(resolvePath(homeDir));
+  } catch {
+    throw new HostError("bad_request", "file path is outside the agent workspace");
+  }
+
+  const brainRootLex = resolvePath(homeDir, ".gemini", "antigravity-cli", "brain");
+  const realBrainRoot = p.join(realHome, ".gemini", "antigravity-cli", "brain");
+
+  // 1. Validate lexical containment and strict 2-segment `<uuid>/<file>.md(x)` shape BEFORE touching the filesystem.
+  let matchedRoot: string | null = null;
+  if (isInside(realBrainRoot, candidateLex, platform)) {
+    matchedRoot = realBrainRoot;
+  } else if (isInside(brainRootLex, candidateLex, platform)) {
+    matchedRoot = brainRootLex;
+  }
+  if (!matchedRoot) {
+    throw new HostError("bad_request", "file path is outside the agent workspace");
+  }
+  const relLex = p.relative(matchedRoot, candidateLex);
+  const parts = relLex.split(/[\\/]+/).filter(Boolean);
+  if (parts.length !== 2) {
+    throw new HostError("bad_request", "file path is outside the agent workspace");
+  }
+  const [convId, fileName] = parts;
+  if (!AGY_ARTIFACT_UUID_RE.test(convId) || fileName.startsWith(".") || !AGY_ARTIFACT_MD_RE.test(fileName)) {
+    throw new HostError("bad_request", "file path is outside the agent workspace");
+  }
+  if (isBlockedSecretPath(candidateLex, platform)) {
+    throw new HostError("bad_request", "exporting secret or credential files is forbidden");
+  }
+
+  // 2. Verify `.gemini`, `antigravity-cli`, and `brain` under `realHome` are real non-symlink directories.
+  let cursor = realHome;
+  for (const seg of [".gemini", "antigravity-cli", "brain"]) {
+    cursor = p.join(cursor, seg);
+    let dirLst: fs.Stats;
+    try {
+      dirLst = fs.lstatSync(cursor);
+    } catch {
+      throw new HostError("bad_request", "file path is outside the agent workspace");
+    }
+    if (dirLst.isSymbolicLink() || !dirLst.isDirectory()) {
+      throw new HostError("bad_request", "file path is outside the agent workspace");
+    }
+  }
+
+  // 3. Verify `<uuid>` directory and leaf `.md(x)` file are non-symlinks and resolve identically.
+  const convDir = p.join(realBrainRoot, convId);
+  const targetFile = p.join(convDir, fileName);
+  let convLst: fs.Stats;
+  let fileLst: fs.Stats;
+  try {
+    convLst = fs.lstatSync(convDir);
+    fileLst = fs.lstatSync(targetFile);
+  } catch {
+    throw new HostError("not_found", "file does not exist");
+  }
+  if (convLst.isSymbolicLink() || !convLst.isDirectory()) {
+    throw new HostError("bad_request", "file path is outside the agent workspace");
+  }
+  if (fileLst.isSymbolicLink() || !fileLst.isFile()) {
+    throw new HostError("bad_request", "target is not a regular file");
+  }
+
+  let real: string;
+  try {
+    real = realpathNative(targetFile);
+  } catch {
+    throw new HostError("not_found", "file does not exist");
+  }
+  if (!isInside(realBrainRoot, real, platform) || isBlockedSecretPath(real, platform)) {
+    throw new HostError("bad_request", "file path is outside the agent workspace");
+  }
+  const realParts = p.relative(realBrainRoot, real).split(/[\\/]+/).filter(Boolean);
+  if (realParts.length !== 2 || realParts[0].toLowerCase() !== convId.toLowerCase() || realParts[1].toLowerCase() !== fileName.toLowerCase()) {
+    throw new HostError("bad_request", "file path is outside the agent workspace");
+  }
+  if (fileLst.size > maxBytes) {
+    throw new HostError("bad_request", `file exceeds maximum export size of ${maxBytes} bytes`);
+  }
+
+  const name = fileName.slice(0, 200) || "artifact.md";
+  return {
+    realPath: real,
+    name,
+    size: fileLst.size,
+    mime: guessExportMime(name),
+    dev: fileLst.dev,
+    ino: fileLst.ino,
   };
 }
 
