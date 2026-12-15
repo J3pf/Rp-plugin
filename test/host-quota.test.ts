@@ -1,7 +1,9 @@
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { mapPiquotaJsonToMachineQuotas, piquotaScriptCandidates, QuotaCollector } from "../src/host/quota.ts";
+import { bundledPiquotaScript, mapPiquotaJsonToMachineQuotas, piquotaScriptCandidates, QuotaCollector } from "../src/host/quota.ts";
+import { run } from "../src/host/runner.ts";
 import type { Runner } from "../src/host/runner.ts";
 
 const SAMPLE_PIQUOTA_OUTPUT = {
@@ -320,9 +322,26 @@ describe("piquota not on PATH (service environment)", () => {
   });
 
   it("looks in the pi and gentle-shell agent dirs", () => {
-    const got = piquotaScriptCandidates({ PI_CODING_AGENT_DIR: "/a" }, "/h");
+    const got = piquotaScriptCandidates({ PI_CODING_AGENT_DIR: "/a" }, "/h", "/bundled/piquota.js");
     expect(got[0]).toBe(path.join("/a", "npm", "node_modules", "@j3pf", "piquota", "bin", "piquota.js"));
+    expect(got[1]).toBe("/bundled/piquota.js");
     expect(got).toContain(path.join("/h", ".pi", "agent", "npm", "node_modules", "@j3pf", "piquota", "bin", "piquota.js"));
     expect(got).toContain(path.join("/h", ".gentle-shell", "agent", "npm", "node_modules", "@j3pf", "piquota", "bin", "piquota.js"));
+  });
+
+  it("prefers bundled @j3pf/piquota first when PI_CODING_AGENT_DIR is unset and deduplicates", () => {
+    const piScript = path.join("/h", ".pi", "agent", "npm", "node_modules", "@j3pf", "piquota", "bin", "piquota.js");
+    const got = piquotaScriptCandidates({}, "/h", piScript);
+    expect(got[0]).toBe(piScript);
+    expect(got.filter((entry) => entry === piScript)).toHaveLength(1);
+  });
+
+  it("resolves and executes the bundled @j3pf/piquota dependency script", async () => {
+    const bundled = bundledPiquotaScript();
+    expect(bundled).not.toBeNull();
+    expect(fs.existsSync(bundled!)).toBe(true);
+    const res = await run(process.execPath, [bundled!, "--version"], { timeoutMs: 10_000 });
+    expect(res.code).toBe(0);
+    expect(res.stdout.trim()).toMatch(/^piquota 0\.14\./);
   });
 });

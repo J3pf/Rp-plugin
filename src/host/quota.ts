@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import type { MachineQuota, QuotaWindow } from "../shared/protocol.ts";
@@ -105,14 +106,40 @@ export function mapPiquotaJsonToMachineQuotas(raw: unknown): MachineQuota[] {
 }
 
 /**
- * `piquota` ships as a Pi package, so it is usually not on the PATH of a launchd/systemd
- * service. Look where Pi installs npm packages (pi and gentle-shell homes).
+ * Resolves the bundled `@j3pf/piquota` CLI script shipped in Rp-plugin's own dependencies.
+ * Returns null if the package cannot be resolved (for example in stripped environments).
  */
-export function piquotaScriptCandidates(env: NodeJS.ProcessEnv = process.env, home = os.homedir()): string[] {
-  const agentDirs = [env.PI_CODING_AGENT_DIR, path.join(home, ".pi", "agent"), path.join(home, ".gentle-shell", "agent")].filter(
-    (d): d is string => !!d,
-  );
-  return agentDirs.map((d) => path.join(d, "npm", "node_modules", "@j3pf", "piquota", "bin", "piquota.js"));
+export function bundledPiquotaScript(): string | null {
+  try {
+    const req = createRequire(import.meta.url);
+    const pkgPath = req.resolve("@j3pf/piquota/package.json");
+    return path.join(path.dirname(pkgPath), "bin", "piquota.js");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve `piquota` script candidates when the command is not on PATH (typical for a
+ * launchd/systemd/Windows Task service). Prefers an explicit `PI_CODING_AGENT_DIR` override,
+ * then the `@j3pf/piquota` package bundled with Rp-plugin, then Pi / gentle-shell agent installs.
+ */
+export function piquotaScriptCandidates(
+  env: NodeJS.ProcessEnv = process.env,
+  home = os.homedir(),
+  bundled: string | null = bundledPiquotaScript(),
+): string[] {
+  const toScript = (dir: string) => path.join(dir, "npm", "node_modules", "@j3pf", "piquota", "bin", "piquota.js");
+  const candidates: string[] = [];
+  if (env.PI_CODING_AGENT_DIR) {
+    candidates.push(toScript(env.PI_CODING_AGENT_DIR));
+  }
+  if (bundled) {
+    candidates.push(bundled);
+  }
+  candidates.push(toScript(path.join(home, ".pi", "agent")));
+  candidates.push(toScript(path.join(home, ".gentle-shell", "agent")));
+  return [...new Set(candidates)];
 }
 
 export class QuotaCollector {
