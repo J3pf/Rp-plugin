@@ -567,6 +567,266 @@ describe("4R hardening — E2E enc1 fail-closed & recovery", () => {
       conn.stop();
     }
   });
+
+  it("JD-02: unchanged reloadPins does not clear latched sealFailure when targetSig is unchanged", async () => {
+    relay = await new FakeRelay().start();
+    const tablet = generateMachineIdentity();
+    const tabletRotated = generateMachineIdentity();
+    let diskPins = [
+      { deviceId: "dev-1", pubkey: phone.pubkey },
+      { deviceId: "dev-2", pubkey: tablet.pubkey },
+    ];
+    const baseSealer = createSealer({
+      identity: machine,
+      pins: diskPins,
+      savePins: (next) => {
+        diskPins = next;
+      },
+      loadPins: () => diskPins,
+      ctx: () => ({ agentId: "a1", agentLabel: "pi", machineId: "m1", machineName: "pc", machineContext: "personal" }),
+    });
+
+    let failOnce = true;
+    const wrappedSealer = {
+      ...baseSealer,
+      async transform(t: string, d: unknown, opts?: { id?: string }) {
+        if (t === "prompt.open" && failOnce) {
+          failOnce = false;
+          throw new Error("simulated transient seal failure");
+        }
+        return baseSealer.transform(t, d, opts);
+      },
+    };
+
+    relay.welcomeBody = {
+      serverTime: Date.now(),
+      lastSeq: null,
+      pendingAnswers: [],
+      devices: [
+        { deviceId: "dev-1", pubkey: phone.pubkey, caps: [CAP_ENC] },
+        { deviceId: "dev-2", pubkey: tabletRotated.pubkey, caps: [CAP_ENC] },
+      ],
+    };
+
+    const dispatched: Envelope[] = [];
+    const failures: string[] = [];
+    const conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer: wrappedSealer,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: baseSealer.caps }),
+      onWelcome: (w) => baseSealer.updateDevices((w as { devices?: unknown }).devices, { trustFirstUse: true }),
+      onMessage: (env) => dispatched.push(env),
+      onSealFailure: (m) => failures.push(m),
+    });
+
+    conn.start();
+    try {
+      await vi.waitFor(() => expect(conn.connected).toBe(true));
+      expect(baseSealer.issues().length).toBeGreaterThan(0);
+      expect(baseSealer.devices().map((d) => d.deviceId)).toEqual(["dev-1"]);
+
+      // Latch sealFailure while targetSig is non-null ("dev-1:<pk>") and hasIssues is true.
+      conn.send("prompt.open", {
+        promptId: "P-JD02-FAIL",
+        kind: "confirm",
+        category: "permission",
+        title: "Secret",
+        options: [{ id: "yes", label: "Yes" }],
+      });
+      await vi.waitFor(() => expect(failures.some((m) => m.includes("simulated transient seal failure"))).toBe(true));
+
+      // Disk pins have NOT changed -> reloadPins() must NOT clear sealFailure; agent.control stays blocked.
+      expect(conn.tryRecoverSealFailure()).toBe(false);
+      relay.deliver(envelope("agent.control", { reqId: "ctrl-jd02-blocked", deviceId: "dev-1", action: "get_permissions" }));
+      await vi.waitFor(() =>
+        expect(relay!.all.some((e) => e.t === "agent.control.result" && (e.d as any).reqId === "ctrl-jd02-blocked")).toBe(true),
+      );
+      const blocked = relay.all.find(
+        (e) => e.t === "agent.control.result" && (e.d as any).reqId === "ctrl-jd02-blocked",
+      )!.d as Record<string, unknown>;
+      expect(blocked.ok).toBe(false);
+      expect(String(blocked.error)).toMatch(/E2E sealing blocked/);
+      expect(dispatched).toHaveLength(0);
+
+      // Once disk pins genuinely change (dev-2 re-paired), targetSig changes and latch clears.
+      diskPins = [
+        { deviceId: "dev-1", pubkey: phone.pubkey },
+        { deviceId: "dev-2", pubkey: tabletRotated.pubkey },
+      ];
+      expect(conn.tryRecoverSealFailure()).toBe(true);
+      relay.deliver(envelope("agent.control", { reqId: "ctrl-jd02-ok", deviceId: "dev-1", action: "get_permissions" }));
+      await vi.waitFor(() =>
+        expect(dispatched.some((e) => e.t === "agent.control" && (e.d as any).reqId === "ctrl-jd02-ok")).toBe(true),
+      );
+    } finally {
+      conn.stop();
+    }
+  });
+
+  it("JD-03: drops untrusted prompt.answer without emitting prompt.ack(accepted=false) while trusted peers exist", async () => {
+    relay = await new FakeRelay().start();
+    const sealer = createSealer({
+      identity: machine,
+      pins: [{ deviceId: "dev-1", pubkey: phone.pubkey }],
+      savePins: () => {},
+      ctx: () => ({ agentId: "a1", agentLabel: "pi", machineId: "m1", machineName: "pc", machineContext: "personal" }),
+    });
+    relay.welcomeBody = {
+      serverTime: Date.now(),
+      lastSeq: null,
+      pendingAnswers: [],
+      devices: [
+        { deviceId: "dev-1", pubkey: phone.pubkey, caps: [CAP_ENC] },
+        { deviceId: "dev-2", pubkey: rogue.pubkey, caps: [CAP_ENC] },
+      ],
+    };
+
+    const dispatched: Envelope[] = [];
+    const failures: string[] = [];
+    const conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices, { trustFirstUse: true }),
+      onMessage: (env) => dispatched.push(env),
+      onSealFailure: (m) => failures.push(m),
+    });
+
+    conn.start();
+    try {
+      await vi.waitFor(() => expect(conn.connected).toBe(true));
+
+      // Untrusted dev-2 attempts to answer live prompt -> dropped WITHOUT emitting prompt.ack{accepted:false}.
+      relay.deliver(
+        envelope("prompt.answer", {
+          promptId: "P-LIVE",
+          deviceId: "dev-2",
+          answer: { optionIds: ["0"] },
+        }),
+      );
+      await vi.waitFor(() => expect(failures.length).toBeGreaterThanOrEqual(1));
+      await new Promise((r) => setTimeout(r, 30));
+      expect(dispatched).toHaveLength(0);
+      expect(relay.all.filter((e) => e.t === "prompt.ack")).toHaveLength(0);
+
+      // Trusted dev-1 sending corrupted ciphertext STILL emits prompt.ack{accepted:false}.
+      const badBox = { ...sealAsPhone("hello", "prompt.answer", "P-TRUSTED-BAD"), c: "AAAA" };
+      relay.deliver(
+        envelope("prompt.answer", {
+          promptId: "P-TRUSTED-BAD",
+          deviceId: "dev-1",
+          answer: { text: badBox },
+        }),
+      );
+      await vi.waitFor(() => expect(relay!.all.filter((e) => e.t === "prompt.ack")).toHaveLength(1));
+      expect(relay.all.find((e) => e.t === "prompt.ack")!.d).toEqual({ promptId: "P-TRUSTED-BAD", accepted: false });
+    } finally {
+      conn.stop();
+    }
+  });
+
+  it("JD-04: performs zero loadPins disk reloads on streaming events and healthy dev-1 inbound traffic during S3 isolation", async () => {
+    relay = await new FakeRelay().start();
+    const tablet = generateMachineIdentity();
+    let diskPins = [{ deviceId: "dev-1", pubkey: phone.pubkey }];
+    const loadPinsSpy = vi.fn(() => diskPins);
+
+    const sealer = createSealer({
+      identity: machine,
+      pins: diskPins,
+      savePins: (next) => {
+        diskPins = next;
+      },
+      loadPins: loadPinsSpy,
+      ctx: () => ({ agentId: "a1", agentLabel: "pi", machineId: "m1", machineName: "pc", machineContext: "personal" }),
+    });
+
+    relay.welcomeBody = {
+      serverTime: Date.now(),
+      lastSeq: null,
+      pendingAnswers: [],
+      devices: [
+        { deviceId: "dev-1", pubkey: phone.pubkey, caps: [CAP_ENC] },
+        { deviceId: "dev-2", pubkey: tablet.pubkey, caps: [CAP_ENC] },
+      ],
+    };
+
+    const dispatched: Envelope[] = [];
+    const conn = new Connection({
+      relayUrl: relay.url,
+      token: "tok",
+      agentId: "a1",
+      instance: "i1",
+      sealer,
+      makeHello: () => ({ agentId: "a1", kind: "pi", instance: "i1", epoch: "e1", caps: sealer.caps }),
+      onWelcome: (w) => sealer.updateDevices((w as { devices?: unknown }).devices, { trustFirstUse: true }),
+      onMessage: (env) => dispatched.push(env),
+    });
+
+    conn.start();
+    try {
+      await vi.waitFor(() => expect(conn.connected).toBe(true));
+      expect(sealer.issues().length).toBeGreaterThan(0);
+      expect(sealer.devices().map((d) => d.deviceId)).toEqual(["dev-1"]);
+
+      // High-frequency streaming outbound frames during S3 isolation must bypass sealChain & reloadPins.
+      for (let seq = 1; seq <= 10; seq++) {
+        conn.send("agent.event", { agentId: "a1", epoch: "e1", seq, e: { type: "message_delta", text: `chunk-${seq}` } });
+      }
+      await vi.waitFor(() => expect(relay!.all.filter((e) => e.t === "agent.event")).toHaveLength(10));
+
+      // Healthy inbound user.message, prompt.answer, and agent.control from trusted dev-1 must also do 0 reloads.
+      relay.deliver(
+        envelope("user.message", {
+          clientMsgId: "msg-jd04-1",
+          deviceId: "dev-1",
+          text: sealAsPhone("hola dev-1", "user.message", "msg-jd04-1"),
+        }),
+      );
+      relay.deliver(
+        envelope("prompt.answer", {
+          promptId: "p-jd04-1",
+          deviceId: "dev-1",
+          answer: { confirmed: true },
+        }),
+      );
+      relay.deliver(
+        envelope("agent.control", {
+          reqId: "ctrl-jd04-1",
+          deviceId: "dev-1",
+          action: "get_permissions",
+        }),
+      );
+      await vi.waitFor(() => expect(dispatched).toHaveLength(3));
+      expect(loadPinsSpy).toHaveBeenCalledTimes(0);
+
+      // Out-of-process re-pair of dev-2 still recovers seamlessly on retry when dev-2 sends a frame.
+      diskPins = [
+        { deviceId: "dev-1", pubkey: phone.pubkey },
+        { deviceId: "dev-2", pubkey: tablet.pubkey },
+      ];
+      const tabletKey = deriveContentKey(createPrivateKey(tablet.privateKeyPem), machine.pubkey, tablet.keyId);
+      const tabletBox = sealText(tabletKey, tablet.keyId, "hola dev-2", sealedAad(tablet.keyId, "user.message", "msg-jd04-2"));
+      relay.deliver(
+        envelope("user.message", {
+          clientMsgId: "msg-jd04-2",
+          deviceId: "dev-2",
+          text: tabletBox,
+        }),
+      );
+      await vi.waitFor(() => expect(dispatched).toHaveLength(4));
+      expect((dispatched[3]!.d as Record<string, unknown>).text).toBe("hola dev-2");
+      expect(loadPinsSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      conn.stop();
+    }
+  });
 });
 
 describe("4R hardening — Direct Mode, Config, Security & Host Resilience", () => {

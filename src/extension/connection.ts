@@ -718,42 +718,55 @@ export class Connection {
     const sealer = this.o.sealer;
     if (!sealer) return null;
     this.tryRecoverSealFailure();
-    if (this.sealFailure) return this.sealFailure;
-    const issues = sealer.issues?.() ?? [];
-    const trusted = typeof sealer.devices === "function" ? sealer.devices() : [];
-    const pins = typeof sealer.pins === "function" ? sealer.pins() : [];
-    if (issues.length > 0 && trusted.length === 0) return issues.join("; ");
-    if (sealer.awaitDirectory?.()) return "device directory has not settled yet";
-    if (pins.length > 0) {
-      if (!senderDeviceId) {
-        return issues.length > 0 ? issues.join("; ") : "missing deviceId on agent.control while E2E is pinned";
+    const evalBlocked = (): string | null => {
+      if (this.sealFailure) return this.sealFailure;
+      const issues = sealer.issues?.() ?? [];
+      const trusted = typeof sealer.devices === "function" ? sealer.devices() : [];
+      const pins = typeof sealer.pins === "function" ? sealer.pins() : [];
+      if (issues.length > 0 && trusted.length === 0) return issues.join("; ");
+      if (sealer.awaitDirectory?.()) return "device directory has not settled yet";
+      if (pins.length > 0) {
+        if (!senderDeviceId) {
+          return issues.length > 0 ? issues.join("; ") : "missing deviceId on agent.control while E2E is pinned";
+        }
+        if (!trusted.some((d) => d.deviceId === senderDeviceId)) {
+          return `untrusted or unpinned device ${senderDeviceId}`;
+        }
       }
-      if (!trusted.some((d) => d.deviceId === senderDeviceId)) {
-        return `untrusted or unpinned device ${senderDeviceId}`;
-      }
+      return null;
+    };
+    const blocked = evalBlocked();
+    if (!blocked) return null;
+    if (
+      !this.sealFailure &&
+      (sealer.issues?.().length ?? 0) > 0 &&
+      this.tryRecoverSealFailure({ reloadOnIssues: true })
+    ) {
+      return evalBlocked();
     }
-    return null;
+    return blocked;
   }
 
   /**
    * Attempts to recover from a latched sealing failure or pin mismatch by reloading device pins from disk
    * (e.g. after `/rp device re-pair <deviceId>` updates `machine.key` without triggering a relay broadcast).
-   * Performs zero disk I/O on the healthy hot path and stays strictly fail-closed unless a pinned enc1
-   * target is available.
+   * Performs zero disk I/O on the healthy hot path (including S3 per-device isolation when a trusted peer
+   * remains active) and stays strictly fail-closed unless the trusted target signature actually changes.
    */
-  tryRecoverSealFailure(): boolean {
+  tryRecoverSealFailure(opts?: { reloadOnIssues?: boolean }): boolean {
     const sealer = this.o.sealer;
     if (!sealer) return false;
     const hasIssues = (sealer.issues?.().length ?? 0) > 0;
     const targetSigNow = this.currentTargetSig();
-    if (!hasIssues || targetSigNow !== null) {
-      if (this.sealFailure !== null && targetSigNow !== null && targetSigNow !== this.sealFailureTargetSig) {
-        this.sealFailure = null;
-        this.sealFailureTargetSig = null;
-        this.log("e2e: a pinned enc1 peer is available again, re-arming the sealing latch");
-        return true;
-      }
-      if (!hasIssues) return false;
+    if (this.sealFailure !== null && targetSigNow !== null && targetSigNow !== this.sealFailureTargetSig) {
+      this.sealFailure = null;
+      this.sealFailureTargetSig = null;
+      this.log("e2e: a pinned enc1 peer is available again, re-arming the sealing latch");
+      return true;
+    }
+    if (!hasIssues) return false;
+    if (this.sealFailure === null && targetSigNow !== null && !opts?.reloadOnIssues) {
+      return false;
     }
     if (!sealer.reloadPins) return false;
     try {
@@ -763,25 +776,40 @@ export class Connection {
       return false;
     }
     const targetSig = this.currentTargetSig();
-    if (targetSig !== null) {
-      if (this.sealFailure !== null) {
+    if (this.sealFailure !== null) {
+      if (targetSig !== null && targetSig !== this.sealFailureTargetSig) {
         this.sealFailure = null;
         this.sealFailureTargetSig = null;
         this.log("e2e: reloaded device pins; a pinned enc1 peer is available again, re-arming the sealing latch");
+        return true;
       }
-      return true;
+      return false;
     }
-    return false;
+    return targetSig !== null && targetSig !== targetSigNow;
   }
 
   private unsealInboundEnvelope(env: Envelope): Envelope | null {
-    const unseal = this.o.sealer?.unsealInbound;
+    const sealer = this.o.sealer;
+    const unseal = sealer?.unsealInbound;
     if (unseal) {
       this.tryRecoverSealFailure();
       try {
         const body = unseal(env.t, env.d, { id: env.id });
         return body === env.d ? env : { ...env, d: body };
       } catch (err) {
+        if (
+          !this.sealFailure &&
+          (sealer.issues?.().length ?? 0) > 0 &&
+          this.tryRecoverSealFailure({ reloadOnIssues: true })
+        ) {
+          try {
+            const body = unseal(env.t, env.d, { id: env.id });
+            return body === env.d ? env : { ...env, d: body };
+          } catch (retryErr) {
+            this.handleInboundUnsealFailure(env, errMsg(retryErr));
+            return null;
+          }
+        }
         this.handleInboundUnsealFailure(env, errMsg(err));
         return null;
       }
@@ -814,9 +842,18 @@ export class Connection {
         });
       }
     } else if (env.t === "prompt.answer") {
-      const rawPromptId = (env.d as { promptId?: unknown } | null)?.promptId;
+      const body = env.d as { promptId?: unknown; deviceId?: unknown } | null;
+      const rawPromptId = body?.promptId;
       const promptId = typeof rawPromptId === "string" && rawPromptId.trim().length > 0 ? rawPromptId : "";
       if (promptId) {
+        const trusted = typeof this.o.sealer?.devices === "function" ? this.o.sealer.devices() : [];
+        const senderDeviceId = typeof body?.deviceId === "string" && body.deviceId.trim().length > 0 ? body.deviceId : "";
+        if (this.o.sealer && trusted.length > 0 && !trusted.some((d) => d.deviceId === senderDeviceId)) {
+          this.log(
+            `e2e: dropping untrusted prompt.answer for ${promptId} from ${senderDeviceId || "unknown"} without closing prompt`,
+          );
+          return;
+        }
         // Send protocol-valid rejection ack directly so relay/mobile do not leave the prompt stranded.
         this.sendEnvelope("prompt.ack", {
           promptId,
@@ -960,6 +997,7 @@ export class Connection {
     }
     const mustWait = sealer.awaitDirectory?.() === true;
     if (this.connected && !mustWait) {
+      const trustedCount = typeof sealer.devices === "function" ? sealer.devices().length : 0;
       // Bypass sealChain allocation on high-frequency unsealed frames when the pipeline is idle and healthy.
       if (
         t !== "prompt.open" &&
@@ -967,7 +1005,7 @@ export class Connection {
         !this.drainInFlight &&
         this.queue.length === 0 &&
         !this.sealFailure &&
-        (sealer.issues?.().length ?? 0) === 0
+        ((sealer.issues?.().length ?? 0) === 0 || trustedCount > 0)
       ) {
         this.sendEnvelope(t, d, opts);
         return;
@@ -981,7 +1019,7 @@ export class Connection {
           if (this.stopped) return;
           await this.startDrain();
           if (this.stopped) return;
-          this.tryRecoverSealFailure();
+          this.tryRecoverSealFailure(t === "prompt.open" ? { reloadOnIssues: true } : undefined);
           if (this.sealFailure) {
             // S31 / R3-002: every drop is surfaced, not just the first, and not only through onLog.
             this.log(`e2e: not sending ${t}, an earlier sealing failure is latched`);
@@ -1184,7 +1222,7 @@ export class Connection {
       item.pending = undefined;
       return "ready";
     }
-    this.tryRecoverSealFailure();
+    this.tryRecoverSealFailure(pending.t === "prompt.open" ? { reloadOnIssues: true } : undefined);
     if (this.sealFailure) {
       // R4-001: the latch must not keep a spent deadline alive. A send queued after the bound was reached
       // would otherwise never arm a fresh timer and could sit in the queue mute, which is the same defect
