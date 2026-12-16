@@ -44,6 +44,9 @@
     "ulid": "^3.0.2",
     "ws": "^8.22.0"
   },
+  "bundleDependencies": [
+    "@j3pf/piquota"
+  ],
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",

@@ -10,6 +10,7 @@ import { HerdrBackend, parseJson, pick, PANE_PATHS } from "../src/host/backends/
 import { TmuxBackend, parseTmuxVersion, tmuxSupportsEnv, tmuxSessionName } from "../src/host/backends/tmux.ts";
 import { WindowsTerminalBackend, ConsoleBackend, wtArgs, consoleArgs, killScript } from "../src/host/backends/windows.ts";
 import { HostManager } from "../src/host/manager.ts";
+import { bundledPiquotaScript } from "../src/host/quota.ts";
 import { HostConnection, parseTarget } from "../src/host/connection.ts";
 import { checkLinger, enableLinger, ensureHostService, inspectService, isStaleNodePath, launchdPlist, resolveStableNodePath, schtasksCreateArgs, schtasksCreateXmlArgs, schtasksXml, systemdUnit, installService, uninstallService } from "../src/host/service.ts";
 import type { Runner } from "../src/host/runner.ts";
@@ -541,8 +542,10 @@ describe("HostConnection protocol", () => {
       ],
     };
     const cfg = normalizeHostConfig({ roots: [tmp()], quotaEnabled: true, quotaIntervalSec: 60 });
+    const bundled = bundledPiquotaScript();
+    const quotaKey = bundled ? `${process.execPath} ${bundled} --json` : "piquota --json";
     const f = fakeRun({
-      "piquota --json": () => ({ stdout: JSON.stringify(sampleOutput) }),
+      [quotaKey]: () => ({ stdout: JSON.stringify(sampleOutput) }),
     });
     const manager = new HostManager(cfg, { run: f.run, platform: "linux", storeFile: path.join(tmp(), "s.json") });
     hc = new HostConnection({ relayUrl: relay.url, machineId: "MACH-Q", token: "tok", cfg, manager, backoff: () => 20 });

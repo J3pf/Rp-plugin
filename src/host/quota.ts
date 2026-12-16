@@ -175,9 +175,10 @@ export function bundledPiquotaScript(): string | null {
 }
 
 /**
- * Resolve `piquota` script candidates when the command is not on PATH (typical for a
- * launchd/systemd/Windows Task service). Prefers an explicit `PI_CODING_AGENT_DIR` override,
- * then the `@j3pf/piquota` package bundled with Rp-plugin, then Pi / gentle-shell agent installs.
+ * Resolve `piquota` script candidates for deterministic execution of Rp-plugin's
+ * pinned `@j3pf/piquota` dependency (and fallback in service environments where
+ * `piquota` is not on PATH). Prefers the `@j3pf/piquota` package bundled with
+ * Rp-plugin first, then `PI_CODING_AGENT_DIR`, then Pi / gentle-shell agent installs.
  */
 export function piquotaScriptCandidates(
   env: NodeJS.ProcessEnv = process.env,
@@ -186,11 +187,11 @@ export function piquotaScriptCandidates(
 ): string[] {
   const toScript = (dir: string) => path.join(dir, "npm", "node_modules", "@j3pf", "piquota", "bin", "piquota.js");
   const candidates: string[] = [];
-  if (env.PI_CODING_AGENT_DIR) {
-    candidates.push(toScript(env.PI_CODING_AGENT_DIR));
-  }
   if (bundled) {
     candidates.push(bundled);
+  }
+  if (env.PI_CODING_AGENT_DIR) {
+    candidates.push(toScript(env.PI_CODING_AGENT_DIR));
   }
   candidates.push(toScript(path.join(home, ".pi", "agent")));
   candidates.push(toScript(path.join(home, ".gentle-shell", "agent")));
@@ -236,27 +237,32 @@ export class QuotaCollector {
     const [bin, ...args] = parts;
 
     try {
-      let res: Awaited<ReturnType<Runner>>;
+      let res: Awaited<ReturnType<Runner>> | null = null;
       if (this.resolvedCmd) {
         res = await this.runner(this.resolvedCmd.bin, this.resolvedCmd.args, { timeoutMs: this.timeoutMs });
         if (res.code === -1) {
           this.resolvedCmd = null;
-        }
-      } else {
-        res = await this.runner(bin!, args, { timeoutMs: this.timeoutMs });
-        if (res.code !== -1) {
-          this.resolvedCmd = { bin: bin!, args };
-          this.missingUntil = 0;
+          res = null;
         }
       }
-      if (res.code === -1 && bin === "piquota") {
-        // Not on PATH (typical for a service): run the Pi-installed script with this same node.
-        const script = this.fallbackScripts().find((f) => fs.existsSync(f));
-        if (script) {
-          const fallbackArgs = [script, ...args];
-          res = await this.runner(process.execPath, fallbackArgs, { timeoutMs: this.timeoutMs });
+      if (!res) {
+        if (bin === "piquota") {
+          // Prefer Rp-plugin's bundled @j3pf/piquota (deterministic version, works in services without PATH).
+          const script = this.fallbackScripts().find((f) => fs.existsSync(f));
+          if (script) {
+            const scriptArgs = [script, ...args];
+            const scriptRes = await this.runner(process.execPath, scriptArgs, { timeoutMs: this.timeoutMs });
+            if (scriptRes.code !== -1) {
+              res = scriptRes;
+              this.resolvedCmd = { bin: process.execPath, args: scriptArgs };
+              this.missingUntil = 0;
+            }
+          }
+        }
+        if (!res) {
+          res = await this.runner(bin!, args, { timeoutMs: this.timeoutMs });
           if (res.code !== -1) {
-            this.resolvedCmd = { bin: process.execPath, args: fallbackArgs };
+            this.resolvedCmd = { bin: bin!, args };
             this.missingUntil = 0;
           }
         }

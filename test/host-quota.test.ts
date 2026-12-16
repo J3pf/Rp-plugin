@@ -190,12 +190,14 @@ describe("mapPiquotaJsonToMachineQuotas", () => {
 });
 
 describe("QuotaCollector", () => {
-  it("collects and maps quotas successfully", async () => {
+  it("prefers bundled @j3pf/piquota script over PATH when using the default piquota command", async () => {
     const { runner, calls } = fakeRunner({
       code: 0,
       stdout: JSON.stringify(SAMPLE_PIQUOTA_OUTPUT),
     });
     const logs: string[] = [];
+    const bundled = bundledPiquotaScript();
+    expect(bundled).not.toBeNull();
     const collector = new QuotaCollector({
       runner,
       command: "piquota --json",
@@ -206,6 +208,24 @@ describe("QuotaCollector", () => {
     const quotas = await collector.collect();
     expect(quotas).toHaveLength(2);
     expect(collector.getLastQuotas()).toEqual(quotas);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].cmd).toBe(process.execPath);
+    expect(calls[0].args).toEqual([bundled, "--json"]);
+  });
+
+  it("falls back to piquota on PATH when no bundled or candidate script exists", async () => {
+    const { runner, calls } = fakeRunner({
+      code: 0,
+      stdout: JSON.stringify(SAMPLE_PIQUOTA_OUTPUT),
+    });
+    const collector = new QuotaCollector({
+      runner,
+      command: "piquota --json",
+      fallbackScripts: () => ["/nope/piquota.js"],
+    });
+
+    const quotas = await collector.collect();
+    expect(quotas).toHaveLength(2);
     expect(calls).toHaveLength(1);
     expect(calls[0].cmd).toBe("piquota");
     expect(calls[0].args).toEqual(["--json"]);
@@ -294,7 +314,7 @@ describe("piquota not on PATH (service environment)", () => {
   const script = fileURLToPath(import.meta.url); // any existing file (cross-platform)
   const miss: Awaited<ReturnType<Runner>> = { code: -1, stdout: "", stderr: "spawn piquota ENOENT" };
 
-  it("falls back to the Pi-installed script run with the host's node", async () => {
+  it("prefers the first existing candidate script run with the host's node before trying PATH", async () => {
     const calls: Array<{ cmd: string; args: string[] }> = [];
     const runner: Runner = async (cmd, args) => {
       calls.push({ cmd, args });
@@ -303,7 +323,24 @@ describe("piquota not on PATH (service environment)", () => {
     const c = new QuotaCollector({ runner, fallbackScripts: () => ["/nope/piquota.js", script] });
     const quotas = await c.collect();
     expect(quotas?.map((q) => q.family)).toContain("antigravity");
-    expect(calls[1]).toEqual({ cmd: process.execPath, args: [script, "--json", "--incidents"] });
+    expect(calls).toEqual([{ cmd: process.execPath, args: [script, "--json", "--incidents"] }]);
+  });
+
+  it("falls back to PATH piquota when candidate script fails to spawn", async () => {
+    const calls: Array<{ cmd: string; args: string[] }> = [];
+    const runner: Runner = async (cmd, args) => {
+      calls.push({ cmd, args });
+      return cmd === process.execPath
+        ? miss
+        : { code: 0, stdout: JSON.stringify(SAMPLE_PIQUOTA_OUTPUT), stderr: "" };
+    };
+    const c = new QuotaCollector({ runner, fallbackScripts: () => [script] });
+    const quotas = await c.collect();
+    expect(quotas?.map((q) => q.family)).toContain("antigravity");
+    expect(calls).toEqual([
+      { cmd: process.execPath, args: [script, "--json", "--incidents"] },
+      { cmd: "piquota", args: ["--json", "--incidents"] },
+    ]);
   });
 
   it("maps piquota v0.16 pace deficit, staleAgeSec, and providerIncident into window notes and errors", () => {
@@ -367,10 +404,10 @@ describe("piquota not on PATH (service environment)", () => {
     expect(n).toBe(1);
   });
 
-  it("looks in the pi and gentle-shell agent dirs", () => {
+  it("prefers bundled @j3pf/piquota before PI_CODING_AGENT_DIR and agent dirs", () => {
     const got = piquotaScriptCandidates({ PI_CODING_AGENT_DIR: "/a" }, "/h", "/bundled/piquota.js");
-    expect(got[0]).toBe(path.join("/a", "npm", "node_modules", "@j3pf", "piquota", "bin", "piquota.js"));
-    expect(got[1]).toBe("/bundled/piquota.js");
+    expect(got[0]).toBe("/bundled/piquota.js");
+    expect(got[1]).toBe(path.join("/a", "npm", "node_modules", "@j3pf", "piquota", "bin", "piquota.js"));
     expect(got).toContain(path.join("/h", ".pi", "agent", "npm", "node_modules", "@j3pf", "piquota", "bin", "piquota.js"));
     expect(got).toContain(path.join("/h", ".gentle-shell", "agent", "npm", "node_modules", "@j3pf", "piquota", "bin", "piquota.js"));
   });

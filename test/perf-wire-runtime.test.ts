@@ -708,22 +708,31 @@ describe("PLG-PERF-11 & PLG-PERF-12: Startup, autostart stamp, service inspectio
     await rt.dispose();
   });
 
-  it("QuotaCollector caches resolved fallback script and backs off when piquota is absent", async () => {
+  it("QuotaCollector caches resolved bundled script and backs off when piquota is absent", async () => {
     const script = fileURLToPath(import.meta.url);
     const miss = { code: -1, stdout: "", stderr: "ENOENT" };
     const okOut = JSON.stringify({ providers: [{ family: "claude", label: "Claude", ok: true, windows: [] }] });
 
     const calls: Array<{ cmd: string; args: string[] }> = [];
+    let probeCount = 0;
     const runner: Runner = async (cmd, args) => {
       calls.push({ cmd, args });
       return cmd === "piquota" ? miss : { code: 0, stdout: okOut, stderr: "" };
     };
-    const collector = new QuotaCollector({ runner, fallbackScripts: () => [script] });
+    const collector = new QuotaCollector({
+      runner,
+      fallbackScripts: () => {
+        probeCount++;
+        return [script];
+      },
+    });
     await collector.collect();
-    expect(calls).toHaveLength(2); // 1st call: piquota ENOENT -> fallback node script
+    expect(calls).toHaveLength(1); // 1st call: bundled node script directly (no wasted PATH ENOENT)
+    expect(calls[0]!.cmd).toBe(process.execPath);
     await collector.collect();
-    expect(calls).toHaveLength(3); // 2nd call: cached node script directly (1 spawn!)
-    expect(calls[2]!.cmd).toBe(process.execPath);
+    expect(calls).toHaveLength(2); // 2nd call: cached node script directly (1 spawn, no re-probe!)
+    expect(calls[1]!.cmd).toBe(process.execPath);
+    expect(probeCount).toBe(1);
 
     // Absent everywhere -> backs off and skips spawns until window expires
     let now = 1_000_000;
