@@ -29,8 +29,8 @@ export function buildPairUri(f: PairUriFields): string {
   const url = f.publicUrl.replace(/\/+$/, "");
   const params = [`u=${encodeURIComponent(url)}`, `c=${f.code}`];
   if (f.endpointKind === "direct") {
-    if (!f.fingerprint) throw new Error("a direct pairing QR needs the machine fingerprint (f)");
-    params.push("k=direct", `f=${f.fingerprint}`);
+    params.push("k=direct");
+    if (f.fingerprint) params.push(`f=${f.fingerprint}`);
   }
   if (f.name) params.push(`n=${encodeURIComponent(f.name)}`);
   return `rp://pair?${params.join("&")}`;
@@ -53,6 +53,8 @@ export interface DirectRequest {
   dataDir: string;
   /** Canonical machine key; defaults to the shared RP config dir (see `machineKeyPath`). */
   keyPath?: string;
+  /** Enables enc1 E2E identity creation, pubkey upload and QR fingerprint. Defaults to false. */
+  e2e?: boolean;
   tunnel: TunnelProviderName;
   relayCommand?: string | null;
   relayPath?: string | null;
@@ -152,7 +154,7 @@ export async function startDirectMode(req: DirectRequest): Promise<DirectRun> {
   }
   const deps = req.deps ?? {};
   const configPath = path.join(req.dataDir, "relay.json");
-  const identity = loadOrCreateMachineIdentity(req.keyPath ?? machineKeyPath()).identity;
+  const identity = req.e2e === true ? loadOrCreateMachineIdentity(req.keyPath ?? machineKeyPath()).identity : null;
   const runServe = deps.startServe ?? startServe;
   const cli = deps.relayCli ?? ((args: string[], cfg: string) => relayCliDefault(cfg, req.relayCommand, req.relayPath)(args));
   const pair = deps.pairMachine ?? defaultPairMachine;
@@ -192,14 +194,14 @@ export async function startDirectMode(req: DirectRequest): Promise<DirectRun> {
         hostname,
         name: req.name,
         context: req.context,
-        pubkey: identity.pubkey,
+        ...(identity ? { pubkey: identity.pubkey } : {}),
       });
       if (req.signal?.aborted) throw new Error("direct mode startup aborted");
       stored = {
         v: 1,
         machineId: result.machineId,
         machineToken: result.machineToken,
-        keyId: identity.keyId,
+        keyId: identity?.keyId ?? "",
         publicUrl: serve.publicUrl,
         pairedAt: new Date().toISOString(),
       };
@@ -216,7 +218,7 @@ export async function startDirectMode(req: DirectRequest): Promise<DirectRun> {
       publicUrl: serve.publicUrl,
       code: deviceCode,
       endpointKind: "direct",
-      fingerprint: identity.keyId,
+      ...(identity ? { fingerprint: identity.keyId } : {}),
       name: req.name ?? hostname,
     });
 
@@ -232,8 +234,8 @@ export async function startDirectMode(req: DirectRequest): Promise<DirectRun> {
       port: serve.port,
       dataDir: req.dataDir,
       tunnel: req.tunnel,
-      pubkey: identity.pubkey,
-      keyId: identity.keyId,
+      pubkey: identity?.pubkey ?? "",
+      keyId: identity?.keyId ?? "",
       machineId: stored.machineId,
       machineToken: stored.machineToken,
       machinePaired,

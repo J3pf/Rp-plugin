@@ -127,6 +127,7 @@ systemctl --user enable --now engram-http.service
 | `/rp status` | Muestra estado de conexión, endpoint actual y huella de máquina. |
 | `/rp doctor` | Comprueba red, proxy, certificados CA, versión de `gentle-pi` y conectividad al relay. |
 | `/rp on` / `/rp off` | Activa o detiene la conexión RP (en `/rp off` detiene el stack de Modo directo y restaura `previousRelay` si aplica). |
+| `/rp e2e [on\|off]` | Consulta o activa/desactiva el cifrado E2E (`enc1`) de forma persistente en `config.json` (desactivado por defecto). |
 | `/rp gate [auto-detect\|off\|dangerous\|writes\|all]` | Consulta o cambia el modo de autorización móvil. |
 | `/rp test` | Envía una prueba de extremo a extremo hacia el relay/móvil. |
 | `/rp unpair` | Desempareja la máquina y apaga el stack directo si está activo. |
@@ -213,6 +214,7 @@ Ubicación: `~/.config/rp/config.json` (Windows: `%APPDATA%\rp\config.json`; res
 
 ```jsonc
 {
+  "e2e": false,                            // true: habilita cifrado E2E (enc1) con machine.key
   "redactContent": false,                  // true: solo estados/preguntas/respuestas; deshabilita files, export, terminal, tunnel y diffs
   "gate": {
     "mode": "auto-detect",                 // auto-detect|off|dangerous|writes|all (auto-detect: off con gentle-pi)
@@ -229,7 +231,7 @@ Ubicación: `~/.config/rp/config.json` (Windows: `%APPDATA%\rp\config.json`; res
 }
 ```
 
-Variables de entorno: `RP_RELAY_URL`, `RP_DISABLED=1`, `RP_CONFIG`, `RP_DEBUG=1`. Flags de Pi: `--rp-off`, `--rp-spawn-id`, `--rp-no-auto-host`.
+Variables de entorno: `RP_RELAY_URL`, `RP_DISABLED=1`, `RP_E2E=1|0`, `RP_CONFIG`, `RP_DEBUG=1`. Flags de Pi: `--rp-off`, `--rp-spawn-id`, `--rp-no-auto-host`.
 
 ### Demonio de host (`host.json`)
 

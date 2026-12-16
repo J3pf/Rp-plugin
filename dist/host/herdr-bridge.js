@@ -173,7 +173,7 @@ export class BridgedAgentSession {
     buildSealer() {
         if (this.d.sealer !== undefined)
             return this.d.sealer;
-        if (this.d.retireOnly)
+        if (this.d.retireOnly || !this.d.cfg.e2e)
             return null;
         const keyPath = this.d.keyPath !== undefined
             ? this.d.keyPath

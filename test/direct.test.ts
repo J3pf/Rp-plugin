@@ -66,6 +66,7 @@ async function run(h: ReturnType<typeof harness>, dir: string, extra: Record<str
     dataDir: dir,
     keyPath: path.join(dir, "machine.key"),
     tunnel: "cloudflared",
+    e2e: true,
     name: "PC de Jorge",
     context: "personal",
     onLog: (l) => h.lines.push(l),
@@ -90,6 +91,12 @@ describe("buildPairUri", () => {
   it("keeps the v1 shape for relay pairing and never invents a fingerprint", () => {
     expect(buildPairUri({ publicUrl: "https://relay.example", code: "ABCD2345", endpointKind: "relay" })).toBe(
       "rp://pair?u=https%3A%2F%2Frelay.example&c=ABCD2345",
+    );
+  });
+
+  it("omits fingerprint in direct URI when e2e is disabled", () => {
+    expect(buildPairUri({ publicUrl: "https://x.trycloudflare.com", code: "DEVI2345", endpointKind: "direct", name: "PC" })).toBe(
+      "rp://pair?u=https%3A%2F%2Fx.trycloudflare.com&c=DEVI2345&k=direct&n=PC",
     );
   });
 });
@@ -190,6 +197,19 @@ describe("startDirectMode", () => {
     expect(r.publicUrl).toBe("https://192.168.1.50:8787");
     expect(r.localUrl).toBe("https://192.168.1.50:8787");
     expect(h.paired[0]!.url).toBe("https://192.168.1.50:8787");
+    await r.stop();
+  });
+
+  it("omits machine.key, pubkey and QR fingerprint when e2e is disabled", async () => {
+    const dir = dataDir();
+    const h = harness();
+    const r = await run(h, dir, { e2e: false });
+    expect(fs.existsSync(path.join(dir, "machine.key"))).toBe(false);
+    expect(h.paired[0]!.body.pubkey).toBeUndefined();
+    expect(r.keyId).toBe("");
+    expect(r.pubkey).toBe("");
+    expect(r.uri).toContain("k=direct");
+    expect(r.uri).not.toContain("&f=");
     await r.stop();
   });
 });

@@ -309,6 +309,7 @@ export class Runtime {
    * break the session: the plugin then runs in clear, exactly like a v1 client.
    */
   private buildSealer(): Sealer | null {
+    if (!this.cfg.e2e) return null;
     const keyPath = machineKeyPath();
     try {
       const stored = loadOrCreateMachineIdentity(keyPath);

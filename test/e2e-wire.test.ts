@@ -765,7 +765,7 @@ describe("sealed content on the wire", () => {
     const rt = new Runtime(
       pi,
       ctx,
-      baseConfig(relay.url),
+      baseConfig(relay.url, { e2e: true }),
       { ...detectStaticEnv({}), launcher: "pi", herdr: null, spawnId: null },
       "startup",
     );
@@ -825,6 +825,64 @@ describe("sealed content on the wire", () => {
     }
   });
 
+  it("disables E2E sealing on Runtime when cfg.e2e is false even if pinned machine.key exists", async () => {
+    relay = await new FakeRelay().start();
+    relay.autoWelcome = false;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpwire-rt-disabled-"));
+    const prevCfg = process.env.RP_CONFIG;
+    process.env.RP_CONFIG = path.join(dir, "config.json");
+    const stored = loadOrCreateMachineIdentity(path.join(dir, "machine.key"));
+    stored.saveDevicePins([{ deviceId: "dev-1", pubkey: phone.pubkey }]);
+
+    const { pi, sent } = makePi();
+    const ctx = makeCtx({ sessionId: "sess-hello-e2e-off" });
+    const rt = new Runtime(
+      pi,
+      ctx,
+      baseConfig(relay.url, { e2e: false }),
+      { ...detectStaticEnv({}), launcher: "pi", herdr: null, spawnId: null },
+      "startup",
+    );
+    try {
+      const openPrompt = rt.broker.openSpec(
+        { kind: "confirm", title: "Clear when e2e off", message: "Plain body" },
+        true,
+      );
+      const hello = rt.makeHello();
+      expect(hello.caps).toBeUndefined();
+      expect(hello.openPrompts).toHaveLength(1);
+      expect(hello.openPrompts[0]!.title).toBe("Clear when e2e off");
+
+      rt.start();
+      await received(relay, "agent.hello");
+      relay.deliver(
+        envelope("agent.welcome", {
+          serverTime: Date.now(),
+          lastSeq: null,
+          pendingAnswers: [],
+          devices: [{ deviceId: "dev-1", pubkey: phone.pubkey, caps: [CAP_ENC] }],
+        }),
+      );
+      await waitFor(() => rt.conn.connected);
+
+      relay.deliver(
+        envelope("user.message", {
+          clientMsgId: "msg-clear-1",
+          text: "hola en claro",
+          delivery: "auto",
+        }),
+      );
+      await waitFor(() => sent.some((m) => m.content === "hola en claro"));
+      expect(sent.find((m) => m.content === "hola en claro")).toBeTruthy();
+      rt.broker.close(openPrompt);
+    } finally {
+      await rt.dispose();
+      if (prevCfg === undefined) delete process.env.RP_CONFIG;
+      else process.env.RP_CONFIG = prevCfg;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("passes Runtime.makeHello().openPrompts through in clear when no enc1 peer or pin exists (JD-S4)", async () => {
     relay = await new FakeRelay().start();
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpwire-rt-clear-"));
@@ -835,7 +893,7 @@ describe("sealed content on the wire", () => {
     const rt = new Runtime(
       pi,
       ctx,
-      baseConfig(relay.url),
+      baseConfig(relay.url, { e2e: true }),
       { ...detectStaticEnv({}), launcher: "pi", herdr: null, spawnId: null },
       "startup",
     );

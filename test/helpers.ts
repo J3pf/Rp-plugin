@@ -351,6 +351,7 @@ export function baseConfig(relayUrl: string, over: Record<string, any> = {}) {
     machineToken: "tok",
     machine: { name: "PC", context: "personal" },
     enabled: true,
+    e2e: false,
     redactContent: false,
     gate: {
       mode: "auto-detect",

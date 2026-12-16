@@ -7,6 +7,7 @@ export const DEFAULT_CONFIG = {
     machineToken: null,
     machine: {},
     enabled: true,
+    e2e: false,
     hostAutostart: true,
     redactContent: false,
     gate: {
@@ -50,6 +51,7 @@ export function normalizeConfig(raw) {
         machineToken: typeof r.machineToken === "string" ? r.machineToken : null,
         machine: r.machine && typeof r.machine === "object" ? { ...r.machine } : {},
         enabled: bool(r.enabled, d.enabled),
+        e2e: bool(r.e2e, d.e2e),
         hostAutostart: bool(r.hostAutostart ?? r.autoHost, d.hostAutostart),
         redactContent: bool(r.redactContent, d.redactContent),
         gate: {
@@ -123,6 +125,10 @@ export function loadConfig(env = process.env, platform = process.platform) {
         cfg.relayUrl = env.RP_RELAY_URL;
     if (env.RP_DISABLED === "1" || env.RP_DISABLED === "true")
         cfg.enabled = false;
+    if (env.RP_E2E === "1" || env.RP_E2E === "true")
+        cfg.e2e = true;
+    else if (env.RP_E2E === "0" || env.RP_E2E === "false")
+        cfg.e2e = false;
     return error ? { cfg, path: p, error } : { cfg, path: p };
 }
 /** Atomic write with 0600 permissions. Persisted file never contains env overrides applied at load. */

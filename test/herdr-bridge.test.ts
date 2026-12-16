@@ -3781,7 +3781,7 @@ describe("BridgedAgentSession E2E enc1 sealing", () => {
     const machine = loadOrCreateMachineIdentity(keyPath).identity;
     const phone = generateMachineIdentity();
     const tc: { instance: FakeTransport | null } = { instance: null };
-    const cfg: RpConfig = { ...DEFAULT_CONFIG, machine: { name: "DevPC", context: "work" } };
+    const cfg: RpConfig = { ...DEFAULT_CONFIG, e2e: true, machine: { name: "DevPC", context: "work" } };
 
     const session = new BridgedAgentSession(
       {
@@ -3914,7 +3914,7 @@ describe("BridgedAgentSession E2E enc1 sealing", () => {
         relayUrl: "ws://127.0.0.1:9999",
         machineId: "m1",
         token: "tok",
-        cfg: DEFAULT_CONFIG,
+        cfg: { ...DEFAULT_CONFIG, e2e: true },
         herdrSession: "default",
         runner: async () => ({ code: 0, stdout: "", stderr: "" }),
         keyPath,
@@ -4033,7 +4033,7 @@ describe("BridgedAgentSession E2E enc1 sealing", () => {
         relayUrl: "ws://127.0.0.1:9999",
         machineId: "m1",
         token: "tok",
-        cfg: DEFAULT_CONFIG,
+        cfg: { ...DEFAULT_CONFIG, e2e: true },
         herdrSession: "default",
         runner: async () => ({ code: 0, stdout: "", stderr: "" }),
         keyPath,
@@ -4117,7 +4117,7 @@ describe("BridgedAgentSession E2E enc1 sealing", () => {
         relayUrl: "ws://127.0.0.1:9999",
         machineId: "m1",
         token: "tok",
-        cfg: DEFAULT_CONFIG,
+        cfg: { ...DEFAULT_CONFIG, e2e: true },
         herdrSession: "default",
         runner: async () => ({ code: 0, stdout: "", stderr: "" }),
         adapter: {
@@ -4234,7 +4234,7 @@ describe("BridgedAgentSession E2E enc1 sealing", () => {
         relayUrl: "ws://127.0.0.1:9999",
         machineId: "m1",
         token: "tok",
-        cfg: DEFAULT_CONFIG,
+        cfg: { ...DEFAULT_CONFIG, e2e: true },
         herdrSession: "default",
         runner: async () => ({ code: 0, stdout: "", stderr: "" }),
         adapter: {
@@ -4430,6 +4430,93 @@ describe("BridgedAgentSession E2E enc1 sealing", () => {
         "HELLO_AFTER_REPAIR",
       );
       session.broker.close(helloPrompt);
+    } finally {
+      session.stop();
+      rmTmpDir(dir);
+    }
+  });
+
+  it("disables BridgedAgentSession sealing when cfg.e2e is false even with pinned machine.key", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rp-bridge-e2e-off-"));
+    const keyPath = path.join(dir, "machine.key");
+    const stored = loadOrCreateMachineIdentity(keyPath);
+    const phone = generateMachineIdentity();
+    stored.saveDevicePins([{ deviceId: "phone-1", pubkey: phone.pubkey }]);
+    const tc: { instance: FakeTransport | null } = { instance: null };
+    const delivered: Array<{ paneId: string; text: string }> = [];
+
+    const session = new BridgedAgentSession(
+      {
+        agent: "agy",
+        sessionId: "conv-e2e-off",
+        status: "working",
+        cwd: dir,
+        paneId: "pane-e2e-off",
+        tabId: "tab-e2e-off",
+        workspaceId: "ws-e2e-off",
+        title: "agy",
+        stateChangeSeq: 1,
+      },
+      {
+        relayUrl: "ws://127.0.0.1:9999",
+        machineId: "m1",
+        token: "tok",
+        cfg: { ...DEFAULT_CONFIG, e2e: false },
+        herdrSession: "default",
+        runner: async () => ({ code: 0, stdout: "", stderr: "" }),
+        adapter: {
+          name: "herdr",
+          session: "default",
+          listAgents: async () => ({ ok: true, agents: [] }),
+          deliverPrompt: async (paneId, text) => {
+            delivered.push({ paneId, text });
+            return { ok: true };
+          },
+          sendText: async () => true,
+          sendKeys: async () => true,
+          capturePane: async () => "",
+          closePane: async () => true,
+        },
+        keyPath,
+        activePollIntervalMs: 60_000,
+        idlePollIntervalMs: 60_000,
+        connectionFactory: (opts) =>
+          new Connection({
+            ...opts,
+            transportFactory: (_name, handlers) => {
+              const ft = new FakeTransport("ws", handlers);
+              tc.instance = ft;
+              return ft;
+            },
+          }),
+      },
+    );
+    try {
+      const t = tc.instance!;
+      t.open();
+      const hello = t.sent.find((e) => e.t === "agent.hello")!.d as Record<string, any>;
+      expect(hello.caps).toBeUndefined();
+      t.receive({
+        v: 1,
+        id: "w-e2e-off",
+        t: "agent.welcome",
+        ts: Date.now(),
+        d: {
+          serverTime: Date.now(),
+          lastSeq: null,
+          pendingAnswers: [],
+          devices: [{ deviceId: "phone-1", pubkey: phone.pubkey, caps: [CAP_ENC] }],
+        },
+      });
+      t.receive({
+        v: 1,
+        id: "u-e2e-off",
+        t: "user.message",
+        ts: Date.now(),
+        d: { clientMsgId: "m-clear-off", deviceId: "phone-1", text: "clear message", delivery: "auto" },
+      });
+      await waitForCondition(() => delivered.length === 1);
+      expect(delivered[0]).toEqual({ paneId: "pane-e2e-off", text: "clear message" });
     } finally {
       session.stop();
       rmTmpDir(dir);

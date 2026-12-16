@@ -16,9 +16,9 @@ export function buildPairUri(f) {
     const url = f.publicUrl.replace(/\/+$/, "");
     const params = [`u=${encodeURIComponent(url)}`, `c=${f.code}`];
     if (f.endpointKind === "direct") {
-        if (!f.fingerprint)
-            throw new Error("a direct pairing QR needs the machine fingerprint (f)");
-        params.push("k=direct", `f=${f.fingerprint}`);
+        params.push("k=direct");
+        if (f.fingerprint)
+            params.push(`f=${f.fingerprint}`);
     }
     if (f.name)
         params.push(`n=${encodeURIComponent(f.name)}`);
@@ -56,7 +56,7 @@ export async function startDirectMode(req) {
     }
     const deps = req.deps ?? {};
     const configPath = path.join(req.dataDir, "relay.json");
-    const identity = loadOrCreateMachineIdentity(req.keyPath ?? machineKeyPath()).identity;
+    const identity = req.e2e === true ? loadOrCreateMachineIdentity(req.keyPath ?? machineKeyPath()).identity : null;
     const runServe = deps.startServe ?? startServe;
     const cli = deps.relayCli ?? ((args, cfg) => relayCliDefault(cfg, req.relayCommand, req.relayPath)(args));
     const pair = deps.pairMachine ?? defaultPairMachine;
@@ -97,7 +97,7 @@ export async function startDirectMode(req) {
                 hostname,
                 name: req.name,
                 context: req.context,
-                pubkey: identity.pubkey,
+                ...(identity ? { pubkey: identity.pubkey } : {}),
             });
             if (req.signal?.aborted)
                 throw new Error("direct mode startup aborted");
@@ -105,7 +105,7 @@ export async function startDirectMode(req) {
                 v: 1,
                 machineId: result.machineId,
                 machineToken: result.machineToken,
-                keyId: identity.keyId,
+                keyId: identity?.keyId ?? "",
                 publicUrl: serve.publicUrl,
                 pairedAt: new Date().toISOString(),
             };
@@ -123,7 +123,7 @@ export async function startDirectMode(req) {
             publicUrl: serve.publicUrl,
             code: deviceCode,
             endpointKind: "direct",
-            fingerprint: identity.keyId,
+            ...(identity ? { fingerprint: identity.keyId } : {}),
             name: req.name ?? hostname,
         });
         const painted = await cli(["qr", uri], configPath);
@@ -139,8 +139,8 @@ export async function startDirectMode(req) {
             port: serve.port,
             dataDir: req.dataDir,
             tunnel: req.tunnel,
-            pubkey: identity.pubkey,
-            keyId: identity.keyId,
+            pubkey: identity?.pubkey ?? "",
+            keyId: identity?.keyId ?? "",
             machineId: stored.machineId,
             machineToken: stored.machineToken,
             machinePaired,

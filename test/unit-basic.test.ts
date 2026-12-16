@@ -123,6 +123,8 @@ describe("config", () => {
     expect(c.delivery.method).toBe("auto");
     expect(c.subagents).toBe("connect");
     expect(c.enabled).toBe(true);
+    expect(c.e2e).toBe(false);
+    expect(normalizeConfig({ e2e: true }).e2e).toBe(true);
     expect(normalizeConfig(null).relayUrl).toBeNull();
   });
   it("saves with 0600, applies env overrides on load, persists without them", () => {
@@ -130,15 +132,17 @@ describe("config", () => {
     const p = path.join(dir, "sub", "config.json");
     saveConfig(p, { ...DEFAULT_CONFIG, relayUrl: "https://r", machineToken: "t" });
     if (process.platform !== "win32") expect(fs.statSync(p).mode & 0o777).toBe(0o600);
-    const l = loadConfig({ RP_CONFIG: p, RP_RELAY_URL: "https://override", RP_DISABLED: "1" });
+    const l = loadConfig({ RP_CONFIG: p, RP_RELAY_URL: "https://override", RP_DISABLED: "1", RP_E2E: "1" });
     expect(l.cfg.relayUrl).toBe("https://override");
     expect(l.cfg.enabled).toBe(false);
+    expect(l.cfg.e2e).toBe(true);
     updateConfigFile(p, (c) => {
       c.redactContent = true;
     });
     const raw = JSON.parse(fs.readFileSync(p, "utf8"));
     expect(raw.relayUrl).toBe("https://r");
     expect(raw.enabled).toBe(true);
+    expect(raw.e2e).toBe(false);
     expect(raw.redactContent).toBe(true);
   });
   it("missing or corrupt file yields defaults", () => {

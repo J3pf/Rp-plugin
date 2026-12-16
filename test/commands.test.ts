@@ -110,6 +110,7 @@ describe("doctor helpers", () => {
     const text = formatStatus({ cfg: normalizeConfig({ relayUrl: "https://r", machineToken: "t", machine: { name: "PC", context: "work" } }), cfgPath: "x", getRuntime: () => undefined, startRuntime() {}, stopRuntime: async () => {} }, undefined);
     expect(text).toContain("https://r");
     expect(text).toContain("work");
+    expect(text).toContain("E2E: no");
     expect(text).toContain("inactivo");
   });
 
@@ -133,10 +134,10 @@ describe("doctor helpers", () => {
 });
 
 describe("/rp command", () => {
-  function setup() {
+  function setup(over: Record<string, unknown> = {}) {
     const { pi, commands } = makePi();
     const cfgPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rpcmd-")), "config.json");
-    const cfg = baseConfig("http://127.0.0.1:1", { machineToken: null });
+    const cfg = baseConfig("http://127.0.0.1:1", { machineToken: null, ...over });
     let started = 0;
     let stopped = 0;
     registerCommands(pi, { cfg, cfgPath, getRuntime: () => undefined, startRuntime: () => void started++, stopRuntime: async () => void stopped++ });
@@ -147,12 +148,13 @@ describe("/rp command", () => {
   it("registers a single /rp command with completions", () => {
     const { commands } = setup();
     expect(commands.get("rp").getArgumentCompletions("p").map((c: any) => c.value)).toEqual(["pair"]);
+    expect(commands.get("rp").getArgumentCompletions("e").map((c: any) => c.value)).toEqual(["e2e"]);
     expect(commands.get("rp").getArgumentCompletions("zz")).toBeNull();
   });
-  it("pair: stores credentials (0600), sends machine pubkey, updates the live config and starts the runtime", async () => {
+  it("pair: stores credentials (0600), sends machine pubkey when e2e is enabled, updates the live config and starts the runtime", async () => {
     relay = await new FakeRelay().start();
     relay.httpResponses.set("/v1/pair/machine", () => ({ status: 200, body: { machineId: "01M", machineToken: "T0K" } }));
-    const s = setup();
+    const s = setup({ e2e: true });
     await s.run(`pair ${relay.url} abcd2345 --name "PC Empresa" --context work`);
     expect(relay.httpLog[0]!.body.code).toBe("ABCD2345");
     const expectedPubkey = loadOrCreateMachineIdentity(path.join(path.dirname(s.cfgPath), "machine.key")).identity.pubkey;
@@ -162,6 +164,65 @@ describe("/rp command", () => {
     if (process.platform !== "win32") expect(fs.statSync(s.cfgPath).mode & 0o777).toBe(0o600);
     expect(s.cfg.machineToken).toBe("T0K");
     expect(s.counts()).toEqual({ started: 1, stopped: 1 });
+  });
+  it("pair: omits pubkey and does not create machine.key when e2e is disabled", async () => {
+    relay = await new FakeRelay().start();
+    relay.httpResponses.set("/v1/pair/machine", () => ({ status: 200, body: { machineId: "01M", machineToken: "T0K" } }));
+    const s = setup({ e2e: false });
+    await s.run(`pair ${relay.url} abcd2345 --name "PC Clear" --context personal`);
+    expect(relay.httpLog[0]!.body.pubkey).toBeUndefined();
+    expect(fs.existsSync(path.join(path.dirname(s.cfgPath), "machine.key"))).toBe(false);
+  });
+  it("e2e: toggles e2e persistently in config.json and restarts active runtime", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpe2ecmd-"));
+    deviceTestDirs.push(dir);
+    const cfgPath = path.join(dir, "config.json");
+    const cfg = baseConfig("http://127.0.0.1:1", { e2e: false });
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg));
+    let started = 0;
+    let stopped = 0;
+    const { pi, commands } = makePi();
+    registerCommands(pi, {
+      cfg,
+      cfgPath,
+      getRuntime: () => ({} as never),
+      startRuntime: () => void started++,
+      stopRuntime: async () => void stopped++,
+    });
+    const ctx: any = makeCtx();
+    await commands.get("rp")!.handler("e2e on", ctx);
+    expect(cfg.e2e).toBe(true);
+    expect(JSON.parse(fs.readFileSync(cfgPath, "utf8")).e2e).toBe(true);
+    expect(stopped).toBe(1);
+    expect(started).toBe(1);
+
+    await commands.get("rp")!.handler("e2e off", ctx);
+    expect(cfg.e2e).toBe(false);
+    expect(JSON.parse(fs.readFileSync(cfgPath, "utf8")).e2e).toBe(false);
+    expect(stopped).toBe(2);
+    expect(started).toBe(2);
+
+    await commands.get("rp")!.handler("e2e", ctx);
+    expect(ctx.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining("deshabilitado"), "info");
+    await commands.get("rp")!.handler("e2e bogus", ctx);
+    expect(ctx.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining("Uso: /rp e2e"), "warning");
+  });
+  it("device re-pair: informs when e2e is disabled and no candidate is present", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpdevice-off-"));
+    deviceTestDirs.push(dir);
+    const cfgPath = path.join(dir, "config.json");
+    const cfg = baseConfig("http://127.0.0.1:1", { e2e: false });
+    const { pi, commands } = makePi();
+    registerCommands(pi, {
+      cfg,
+      cfgPath,
+      getRuntime: () => ({ devicePins: () => [], deviceRePairCandidate: () => null } as never),
+      startRuntime: () => {},
+      stopRuntime: async () => {},
+    });
+    const ctx: any = makeCtx();
+    await commands.get("rp")!.handler("device re-pair phone-1", ctx);
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("cifrado E2E está deshabilitado"), "warning");
   });
   it("pair with a bad code reports an error and keeps the config untouched", async () => {
     relay = await new FakeRelay().start();
@@ -311,7 +372,7 @@ describe("serve (modo directo)", () => {
     await commands.get("rp")!.handler("serve --tunnel none --name MiPC", ctx);
 
     expect(startDirect).toHaveBeenCalledOnce();
-    expect((startDirect.mock.calls[0] as unknown[])[0]).toMatchObject({ tunnel: "none", name: "MiPC" });
+    expect((startDirect.mock.calls[0] as unknown[])[0]).toMatchObject({ tunnel: "none", name: "MiPC", e2e: false });
     expect(stopRuntime).toHaveBeenCalled();
     expect(startRuntime).toHaveBeenCalledOnce();
 

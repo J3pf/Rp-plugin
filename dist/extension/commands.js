@@ -19,7 +19,7 @@ export const PLUGIN_PACKAGE = "@j3pf/pi-rp";
 export const PLUGIN_GIT_SOURCE = "git:github.com/J3pf/Rp-plugin";
 /** Flags that take a value; everything else is a boolean switch. */
 const VALUE_FLAGS = ["name", "context", "tunnel", "data-dir", "relay-path", "relay-command", "port", "host", "tunnel-token", "public-url", "tls-cert", "tls-key"];
-const SUBCOMMANDS = ["pair", "serve", "status", "doctor", "on", "off", "gate", "test", "unpair", "device"];
+const SUBCOMMANDS = ["pair", "serve", "status", "doctor", "on", "off", "e2e", "gate", "test", "unpair", "device"];
 const DEVICE_USAGE = [
     "RP device — confianza de dispositivos cifrados.",
     "  /rp device trust                 lista dispositivos fijados y huellas SHA-256 completas",
@@ -49,7 +49,7 @@ export function parseFlags(tokens) {
 }
 export function registerCommands(pi, hooks) {
     pi.registerCommand("rp", {
-        description: "RP: pair|serve|status|doctor|on|off|gate|test|unpair|device trust|device re-pair <deviceId>",
+        description: "RP: pair|serve|status|doctor|on|off|e2e|gate|test|unpair|device trust|device re-pair <deviceId>",
         getArgumentCompletions: (prefix) => {
             const items = SUBCOMMANDS.filter((s) => s.startsWith(prefix.trim())).map((s) => ({ value: s, label: s }));
             return items.length ? items : null;
@@ -71,6 +71,8 @@ export function registerCommands(pi, hooks) {
                         return await cmdOn(hooks, ctx);
                     case "off":
                         return await cmdOff(hooks, tokens, ctx);
+                    case "e2e":
+                        return await cmdE2e(hooks, tokens, ctx);
                     case "gate":
                         return cmdGate(hooks, tokens, ctx);
                     case "test":
@@ -111,7 +113,9 @@ async function cmdDevice(h, tokens, ctx) {
     const runtime = h.getRuntime();
     const candidate = runtime?.deviceRePairCandidate(deviceId);
     if (!runtime || !candidate) {
-        ctx.ui.notify(`RP: no hay una nueva clave anunciada para ${deviceId}; debe estar conectado el dispositivo que se va a re-emparejar.`, "warning");
+        ctx.ui.notify(!h.cfg.e2e
+            ? "RP: el cifrado E2E está deshabilitado (/rp e2e on para activarlo)."
+            : `RP: no hay una nueva clave anunciada para ${deviceId}; debe estar conectado el dispositivo que se va a re-emparejar.`, "warning");
         return;
     }
     if (!ctx.hasUI) {
@@ -153,12 +157,14 @@ async function cmdPair(h, tokens, ctx) {
     if (context === "otro…" && ctx.hasUI)
         context = (await ctx.ui.input("Contexto", "p. ej. cliente-x")) || "personal";
     let pubkey;
-    try {
-        const keyFile = h.cfgPath ? path.join(path.dirname(h.cfgPath), "machine.key") : machineKeyPath();
-        pubkey = loadOrCreateMachineIdentity(keyFile).identity.pubkey;
-    }
-    catch (err) {
-        ctx.ui.notify(`RP: no se pudo cargar la clave E2E (${errMsg(err)}); continuando sin cifrado de extremo a extremo.`, "warning");
+    if (h.cfg.e2e) {
+        try {
+            const keyFile = h.cfgPath ? path.join(path.dirname(h.cfgPath), "machine.key") : machineKeyPath();
+            pubkey = loadOrCreateMachineIdentity(keyFile).identity.pubkey;
+        }
+        catch (err) {
+            ctx.ui.notify(`RP: no se pudo cargar la clave E2E (${errMsg(err)}); continuando sin cifrado de extremo a extremo.`, "warning");
+        }
     }
     const r = await pairMachine(url, code.trim().toUpperCase(), {
         hostname: os.hostname(),
@@ -333,6 +339,7 @@ async function cmdServe(pi, h, tokens, ctx) {
     try {
         run = await runDirect({
             dataDir: settings.dataDir,
+            e2e: Boolean(h.cfg.e2e),
             tunnel: settings.tunnel,
             relayCommand: settings.relayCommand,
             relayPath: settings.relayPath,
@@ -457,8 +464,11 @@ async function cmdServe(pi, h, tokens, ctx) {
         if (run.tunnel === "lan" && !settings.tlsCert) {
             ctx.ui.notify("RP: --tunnel lan sin TLS usa http:// (requiere una compilación debug o red local en la app); pasa --tls-cert y --tls-key para HTTPS en builds release.", "warning");
         }
-        if (run.machinePaired)
-            ctx.ui.notify(`RP: esta PC quedó emparejada con su relay embebido (huella ${run.keyId}).`, "info");
+        if (run.machinePaired) {
+            ctx.ui.notify(run.keyId
+                ? `RP: esta PC quedó emparejada con su relay embebido (huella ${run.keyId}).`
+                : "RP: esta PC quedó emparejada con su relay embebido (sin cifrado E2E).", "info");
+        }
         await pi.sendMessage({
             customType: "rp-direct-qr",
             content: `Modo directo — ${run.publicUrl}\n\n${run.qr}\n\nRP: la app se empareja escaneando este QR; caduca en 10 minutos y es de un solo uso.`,
@@ -490,7 +500,7 @@ export function formatStatus(h, rt) {
     if (h.cfg.direct) {
         lines.push(`Modo directo: ${h.cfg.direct.publicUrl} · túnel ${h.cfg.direct.tunnel} · huella ${h.cfg.direct.keyId || "?"}`);
     }
-    lines.push(`Habilitado: ${h.cfg.enabled ? "sí" : "no"} · redactContent: ${h.cfg.redactContent}`);
+    lines.push(`Habilitado: ${h.cfg.enabled ? "sí" : "no"} · E2E: ${h.cfg.e2e ? "sí" : "no"} · redactContent: ${h.cfg.redactContent}`);
     if (!rt) {
         lines.push("Runtime: inactivo en esta sesión");
         return lines.join("\n");
@@ -685,6 +695,25 @@ async function cmdOff(h, tokens, ctx) {
     if (flags.persist)
         updateConfigFile(h.cfgPath, (c) => void (c.enabled = false));
     ctx.ui.notify(flags.persist ? "RP deshabilitado de forma persistente (/rp on para volver)." : "RP deshabilitado en esta sesión.", "info");
+}
+async function cmdE2e(h, tokens, ctx) {
+    const arg = tokens[0]?.toLowerCase();
+    if (!arg) {
+        ctx.ui.notify(`RP: cifrado E2E (enc1) ${h.cfg.e2e ? "habilitado" : "deshabilitado"}. Uso: /rp e2e <on|off>`, "info");
+        return;
+    }
+    if (arg !== "on" && arg !== "off") {
+        ctx.ui.notify(`Uso: /rp e2e <on|off> (actual: ${h.cfg.e2e ? "on" : "off"})`, "warning");
+        return;
+    }
+    const next = arg === "on";
+    updateConfigFile(h.cfgPath, (c) => void (c.e2e = next));
+    h.cfg.e2e = next;
+    if (h.getRuntime()) {
+        await h.stopRuntime();
+        h.startRuntime(ctx);
+    }
+    ctx.ui.notify(`RP: cifrado E2E ${next ? "habilitado" : "deshabilitado"} de forma persistente (reinicia rp-host si usas sesiones puenteadas).`, "info");
 }
 function cmdGate(h, tokens, ctx) {
     const mode = tokens[0];
