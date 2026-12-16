@@ -5,6 +5,14 @@ All notable changes to `@j3pf/pi-rp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.1] - 2026-12-16
+
+Ejecución determinista del `@j3pf/piquota v0.16.0` embebido y distribución autocontenida en el tarball del release sin requerir `git`.
+
+### Changed
+- **Prioridad determinista en `QuotaCollector`**: cuando `quotaCommand` usa el comando por defecto `piquota`, `rp-host` ahora ejecuta primero el `@j3pf/piquota` embebido de `Rp-plugin` antes que `PI_CODING_AGENT_DIR`, directorios de agente o cualquier versión antigua instalada globalmente en `PATH`. El `PATH` queda como fallback y los comandos con ruta explícita se respetan sin modificaciones.
+- **`@j3pf/piquota` empaquetado con `bundleDependencies`**: el tarball de release (`j3pf-pi-rp-0.10.1.tgz`) incluye `@j3pf/piquota v0.16.0` directamente, permitiendo instalar el paquete sin depender de `git` ni de instalaciones globales previas.
+
 ## [0.10.0] - 2026-12-16
 
 Aislamiento de pines E2E por dispositivo, proyección multi-dispositivo `sealedViews`, diagnóstico visible de fallos de descifrado y actualización a `@j3pf/piquota v0.16.0`.
