@@ -5,6 +5,18 @@ All notable changes to `@j3pf/pi-rp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-16
+
+Aislamiento de pines E2E por dispositivo, proyección multi-dispositivo `sealedViews`, diagnóstico visible de fallos de descifrado y actualización a `@j3pf/piquota v0.16.0`.
+
+### Added
+- **Aislamiento de pines E2E por dispositivo y `sealedViews`**: un dispositivo desconocido, sin clave o reinstalado ya no bloquea a los dispositivos pineados válidos; `prompt.open` emite `sealedViews[]` + `push[]` con cabecera redactada (cero texto plano en el cable) y el tráfico entrante (`user.message`, `prompt.answer` incluidos `confirmed`/`optionIds` y `agent.control`) se valida por `deviceId` confiable.
+- **Negociación explícita y errores visibles**: `agent.hello` emite `caps: []` explícito cuando `e2e: false` y `["enc1"]` cuando está activo; los fallos de descifrado responden `user.message.ack` con `error: "e2e_unseal_failed"`.
+- **`@j3pf/piquota v0.16.0` integrado**: comando por defecto `piquota --json --incidents` con `fetch.lock` single-flight, ventanas secundarias por modelo y mapeo de proyección de ritmo (`pace` déficit), frescura de caché (`staleAgeSec`) e incidentes de proveedores (`providerIncident`).
+
+### Fixed
+- **Cierre de latch y rendimiento en ruta crítica (`Connection`)**: `tryRecoverSealFailure()` exige cambio real de `targetSig` para desbloquear `sealFailure`, evita recargas síncronas de `machine.key` / invalidación de caché ECDH en el streaming de `agent.event` y en mensajes sanos, preserva `openPrompts` sellados al reconectar y descarta `prompt.answer` de peers no confiables sin cerrar el prompt para peers válidos.
+
 ## [0.9.1] - 2026-12-16
 
 Deshabilita el cifrado E2E (`enc1`) por defecto de forma persistente mientras se revisa el flujo extremo a extremo.
