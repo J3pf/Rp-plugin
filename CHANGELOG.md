@@ -5,6 +5,15 @@ All notable changes to `@j3pf/pi-rp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-12-16
+
+Deshabilita el cifrado E2E (`enc1`) por defecto de forma persistente mientras se revisa el flujo extremo a extremo.
+
+### Changed
+- **`RpConfig.e2e` desactivado por defecto (`e2e: false`)**: `DEFAULT_CONFIG.e2e` inicia en `false`, se normaliza en `config.json` y admite override temporal por entorno con `RP_E2E=1|0|true|false` sin sobrescribir disco.
+- **Sesiones nativas y puenteadas**: `Runtime.buildSealer()` y `BridgedAgentSession.buildSealer()` omiten `machine.key` y `caps: ["enc1"]` cuando `e2e` está desactivado, permitiendo tráfico en claro incluso si existen pines previos en disco.
+- **Comandos `/rp` y Modo Directo**: añadido `/rp e2e [on|off]` para alternar de forma persistente y reiniciar el `Runtime` activo; `/rp pair` y `/rp serve` (`startDirectMode` / `buildPairUri`) omiten `pubkey` y `f=` cuando `e2e` es `false`; `/rp status` muestra `E2E: sí|no`; `/rp device re-pair` informa cuando E2E está deshabilitado.
+
 ## [0.8.1] - 2026-12-11
 
 Endurecimiento de seguridad, E2E (`enc1`), bridges externos (AGY/Claude) y portabilidad completa en Windows (CI 7/7 en verde).
