@@ -1,10 +1,15 @@
 name: ci
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   check:
@@ -13,7 +18,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 22 }
+        with:
+          node-version: 22
+          cache: npm
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
@@ -33,7 +40,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 22 }
+        with:
+          node-version: 22
+          cache: npm
       - run: sudo apt-get update && sudo apt-get install -y tmux
       - run: npm ci
       - name: Pin Pi and gentle-pi for this matrix cell
@@ -49,7 +58,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 22 }
+        with:
+          node-version: 22
+          cache: npm
       - uses: actions/setup-go@v5
         with: { go-version: stable }
       - run: git clone --depth 1 https://github.com/Gentleman-Programming/gentle-ai "$RUNNER_TEMP/gentle-ai"
@@ -67,7 +78,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 22 }
+        with:
+          node-version: 22
+          cache: npm
       # gentle-pi builds its Gentle AI binary from source on Windows and refuses to fall back below Go 1.25.10
       # (GENTLE_AI_GO_TOOLCHAIN_TOO_OLD). Pinned exactly, not `stable`: the job must prove itself against the
       # version the dependency declares, and a floating toolchain would make a red run unattributable.
