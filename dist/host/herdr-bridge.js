@@ -244,7 +244,7 @@ export class BridgedAgentSession {
                 this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] e2e: failed to reload device pins from disk (${errMsg(err)})`);
             }
         }
-        if (this.sealer.issues().length > 0 || this.sealer.awaitDirectory()) {
+        if ((this.sealer.issues().length > 0 && this.sealer.devices().length === 0) || this.sealer.awaitDirectory()) {
             this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] e2e: omitting ${open.length} openPrompt(s) from agent.hello until device directory is trusted`);
             return [];
         }
@@ -689,7 +689,7 @@ export class BridgedAgentSession {
             model,
             thinking: null,
             status: this.effectiveStatus(),
-            ...(this.sealer?.caps?.length ? { caps: this.sealer.caps } : {}),
+            caps: this.sealer?.caps ?? [],
             openPrompts: this.buildHelloOpenPrompts(),
             todos: null,
             ...(subagents.length > 0 ? { subagents } : {}),

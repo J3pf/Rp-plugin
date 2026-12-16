@@ -376,11 +376,31 @@ describe("unsealing inbound content (JD-01)", () => {
     }) as Record<string, unknown>;
     expect(out.text).toBe("from trusted phone");
 
-    // Untrusted dev-2 is strictly rejected inbound.
+    // Untrusted dev-2 is strictly rejected inbound (sealed AND structured prompt.answer without text!).
     const rogueBox = sealAs(rogue, "from rogue", "user.message", "msg-rogue");
     expect(() =>
       sealer.unsealInbound("user.message", { clientMsgId: "msg-rogue", deviceId: "dev-2", text: rogueBox }),
     ).toThrow(/unsealing refused/);
+    expect(() =>
+      sealer.unsealInbound("prompt.answer", { promptId: "P1", deviceId: "dev-2", answer: { confirmed: true } }),
+    ).toThrow(/unsealing refused/);
+    expect(() =>
+      sealer.unsealInbound("prompt.answer", { promptId: "P1", deviceId: "dev-2", answer: { optionIds: ["0"] } }),
+    ).toThrow(/unsealing refused/);
+    expect(() =>
+      sealer.unsealInbound("prompt.answer", {
+        promptId: "P1",
+        deviceId: "dev-2",
+        answer: { answers: [{ questionIndex: 0, optionIds: ["0"] }] },
+      }),
+    ).toThrow(/unsealing refused/);
+    expect(() =>
+      sealer.unsealInbound("prompt.answer", { promptId: "P1", answer: { confirmed: true } }),
+    ).toThrow(/unsealing refused/);
+
+    // Valid pinned dev-1 structured prompt.answer succeeds cleanly.
+    const trustedAnswer = { promptId: "P1", deviceId: "dev-1", answer: { confirmed: true } };
+    expect(sealer.unsealInbound("prompt.answer", trustedAnswer)).toEqual(trustedAnswer);
 
     // Outbound prompt emits sealedViews + push ONLY for dev-1 with redacted top-level fields (zero plaintext).
     const promptOut = (await sealer.transform("prompt.open", OPEN_PROMPT)) as Record<string, any>;

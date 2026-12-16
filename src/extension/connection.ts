@@ -51,6 +51,8 @@ export interface ConnectionOptions {
     issues?: () => string[];
     /** Currently trusted pinned enc1 devices in the directory. */
     devices?: () => Array<{ deviceId?: unknown; pubkey?: unknown }>;
+    /** Pinned device keys currently configured on this machine. */
+    pins?: () => Array<{ deviceId?: unknown; pubkey?: unknown }>;
     /** Non-null only when there is a pinned, single, enc1 peer to seal for: the condition for a safe retry. */
     target?: () => unknown;
     /**
@@ -668,9 +670,10 @@ export class Connection {
       return;
     }
     if (env.t === "agent.control") {
-      const blockedReason = this.checkInboundControlAllowed();
+      const d = (env.d ?? {}) as { reqId?: unknown; action?: unknown; deviceId?: unknown };
+      const senderDeviceId = typeof d.deviceId === "string" && d.deviceId ? d.deviceId : undefined;
+      const blockedReason = this.checkInboundControlAllowed(senderDeviceId);
       if (blockedReason) {
-        const d = (env.d ?? {}) as { reqId?: unknown; action?: unknown };
         const reqId = typeof d.reqId === "string" ? d.reqId : "";
         const action = typeof d.action === "string" ? d.action : "unknown";
         this.log(`e2e: rejecting inbound agent.control (${action}): ${blockedReason}`);
@@ -711,15 +714,24 @@ export class Connection {
     return `${t.deviceId}:${t.pubkey}`;
   }
 
-  private checkInboundControlAllowed(): string | null {
+  private checkInboundControlAllowed(senderDeviceId?: string): string | null {
     const sealer = this.o.sealer;
     if (!sealer) return null;
     this.tryRecoverSealFailure();
     if (this.sealFailure) return this.sealFailure;
     const issues = sealer.issues?.() ?? [];
-    const trustedCount = typeof sealer.devices === "function" ? sealer.devices().length : 0;
-    if (issues.length > 0 && trustedCount === 0) return issues.join("; ");
+    const trusted = typeof sealer.devices === "function" ? sealer.devices() : [];
+    const pins = typeof sealer.pins === "function" ? sealer.pins() : [];
+    if (issues.length > 0 && trusted.length === 0) return issues.join("; ");
     if (sealer.awaitDirectory?.()) return "device directory has not settled yet";
+    if (pins.length > 0) {
+      if (!senderDeviceId) {
+        return issues.length > 0 ? issues.join("; ") : "missing deviceId on agent.control while E2E is pinned";
+      }
+      if (!trusted.some((d) => d.deviceId === senderDeviceId)) {
+        return `untrusted or unpinned device ${senderDeviceId}`;
+      }
+    }
     return null;
   }
 

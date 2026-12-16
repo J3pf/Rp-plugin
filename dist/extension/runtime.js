@@ -859,7 +859,7 @@ export class Runtime {
                 this.log(`e2e: failed to reload device pins from disk (${errMsg(err)})`);
             }
         }
-        if (this.sealer.issues().length > 0 || this.sealer.awaitDirectory()) {
+        if ((this.sealer.issues().length > 0 && this.sealer.devices().length === 0) || this.sealer.awaitDirectory()) {
             this.log(`e2e: omitting ${open.length} openPrompt(s) from agent.hello until device directory is trusted`);
             return [];
         }
@@ -900,7 +900,7 @@ export class Runtime {
             model: this.model,
             thinking: this.thinking,
             status: this.statuses.current,
-            caps: this.sealer?.caps,
+            caps: this.sealer?.caps ?? [],
             openPrompts: this.buildHelloOpenPrompts(),
             todos: this.currentTodos.length > 0 ? { tasks: this.cfg.redactContent ? redactTodoTasks(this.currentTodos) : this.currentTodos } : null,
             subagents: subs.length > 0 ? subs : undefined,

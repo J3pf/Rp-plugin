@@ -475,6 +475,26 @@ describe("4R hardening — E2E enc1 fail-closed & recovery", () => {
       expect(sentIsolated.sealedViews.map((v: any) => v.deviceId)).toEqual(["dev-1"]);
       expect(JSON.stringify(sentIsolated)).not.toContain("Isolated Secret");
 
+      // B5 probe: inbound agent.control from rotated/untrusted dev-2 MUST be rejected, while trusted dev-1 is allowed.
+      relay.deliver(
+        envelope("agent.control", { reqId: "ctrl-untrusted", deviceId: "dev-2", action: "set_permission_mode", mode: "super-yolo" }),
+      );
+      await vi.waitFor(() =>
+        expect(relay!.all.some((e) => e.t === "agent.control.result" && (e.d as any).reqId === "ctrl-untrusted")).toBe(true),
+      );
+      const untrustedCtrl = relay.all.find(
+        (e) => e.t === "agent.control.result" && (e.d as any).reqId === "ctrl-untrusted",
+      )!.d as Record<string, any>;
+      expect(untrustedCtrl.ok).toBe(false);
+      expect(String(untrustedCtrl.error)).toMatch(/E2E sealing blocked/);
+
+      relay.deliver(
+        envelope("agent.control", { reqId: "ctrl-trusted", deviceId: "dev-1", action: "get_permissions" }),
+      );
+      // Trusted dev-1 passes checkInboundControlAllowed and is NOT rejected by connection.ts
+      await new Promise((r) => setTimeout(r, 30));
+      expect(relay.all.some((e) => e.t === "agent.control.result" && (e.d as any).reqId === "ctrl-trusted")).toBe(false);
+
       // Path A: in-process rePairDevice restores dev-2 alongside dev-1 (2 pinned enc1 devices -> 2 sealedViews + 2 push).
       expect(sealer.rePairDevice("dev-2", tabletRotated.pubkey)).toBe(true);
       expect(sealer.issues()).toEqual([]);

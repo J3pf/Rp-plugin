@@ -596,9 +596,10 @@ export class Connection {
             return;
         }
         if (env.t === "agent.control") {
-            const blockedReason = this.checkInboundControlAllowed();
+            const d = (env.d ?? {});
+            const senderDeviceId = typeof d.deviceId === "string" && d.deviceId ? d.deviceId : undefined;
+            const blockedReason = this.checkInboundControlAllowed(senderDeviceId);
             if (blockedReason) {
-                const d = (env.d ?? {});
                 const reqId = typeof d.reqId === "string" ? d.reqId : "";
                 const action = typeof d.action === "string" ? d.action : "unknown";
                 this.log(`e2e: rejecting inbound agent.control (${action}): ${blockedReason}`);
@@ -638,7 +639,7 @@ export class Connection {
             return null;
         return `${t.deviceId}:${t.pubkey}`;
     }
-    checkInboundControlAllowed() {
+    checkInboundControlAllowed(senderDeviceId) {
         const sealer = this.o.sealer;
         if (!sealer)
             return null;
@@ -646,11 +647,20 @@ export class Connection {
         if (this.sealFailure)
             return this.sealFailure;
         const issues = sealer.issues?.() ?? [];
-        const trustedCount = typeof sealer.devices === "function" ? sealer.devices().length : 0;
-        if (issues.length > 0 && trustedCount === 0)
+        const trusted = typeof sealer.devices === "function" ? sealer.devices() : [];
+        const pins = typeof sealer.pins === "function" ? sealer.pins() : [];
+        if (issues.length > 0 && trusted.length === 0)
             return issues.join("; ");
         if (sealer.awaitDirectory?.())
             return "device directory has not settled yet";
+        if (pins.length > 0) {
+            if (!senderDeviceId) {
+                return issues.length > 0 ? issues.join("; ") : "missing deviceId on agent.control while E2E is pinned";
+            }
+            if (!trusted.some((d) => d.deviceId === senderDeviceId)) {
+                return `untrusted or unpinned device ${senderDeviceId}`;
+            }
+        }
         return null;
     }
     /**

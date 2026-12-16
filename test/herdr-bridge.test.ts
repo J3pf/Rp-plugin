@@ -4495,7 +4495,7 @@ describe("BridgedAgentSession E2E enc1 sealing", () => {
       const t = tc.instance!;
       t.open();
       const hello = t.sent.find((e) => e.t === "agent.hello")!.d as Record<string, any>;
-      expect(hello.caps).toBeUndefined();
+      expect(hello.caps).toEqual([]);
       t.receive({
         v: 1,
         id: "w-e2e-off",

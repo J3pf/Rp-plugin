@@ -807,7 +807,26 @@ describe("sealed content on the wire", () => {
       expect(open(hp.message, "prompt.open", openPrompt.id)).toBe("cat /etc/secret");
       expect(open(hp.options[0].label, "prompt.open", openPrompt.id)).toBe("Allow secret");
 
-      // Hostile key mismatch on devices update -> issues().length > 0 -> fail closed, omit openPrompts!
+      // Second untrusted device appears alongside pinned dev-1 -> makeHello().openPrompts preserves sealedViews for dev-1 ONLY (zero plaintext).
+      relay.deliver(
+        envelope("agent.devices.update", {
+          devices: [
+            { deviceId: "dev-1", pubkey: phone.pubkey, caps: [CAP_ENC] },
+            { deviceId: "dev-untrusted", pubkey: rogue.pubkey, caps: [CAP_ENC] },
+          ],
+        }),
+      );
+      await waitFor(() => {
+        const hpMulti = rt.makeHello().openPrompts[0] as unknown as Record<string, any> | undefined;
+        return Array.isArray(hpMulti?.sealedViews) && hpMulti.sealedViews.length === 1;
+      });
+      const multiHelloPrompt = rt.makeHello().openPrompts[0] as unknown as Record<string, any>;
+      expect(multiHelloPrompt.sealedFor).toBeUndefined();
+      expect(multiHelloPrompt.sealedViews.map((v: any) => v.deviceId)).toEqual(["dev-1"]);
+      expect(JSON.stringify(multiHelloPrompt)).not.toContain("TOP_SECRET_NATIVE_PROMPT");
+      expect(open(multiHelloPrompt.sealedViews[0].title, "prompt.open", openPrompt.id)).toBe("TOP_SECRET_NATIVE_PROMPT");
+
+      // Hostile key mismatch on the ONLY pinned device -> 0 trusted peers -> fail closed, omit openPrompts!
       relay.deliver(
         envelope("agent.devices.update", {
           devices: [{ deviceId: "dev-1", pubkey: rogue.pubkey, caps: [CAP_ENC] }],
@@ -849,7 +868,7 @@ describe("sealed content on the wire", () => {
         true,
       );
       const hello = rt.makeHello();
-      expect(hello.caps).toBeUndefined();
+      expect(hello.caps).toEqual([]);
       expect(hello.openPrompts).toHaveLength(1);
       expect(hello.openPrompts[0]!.title).toBe("Clear when e2e off");
 

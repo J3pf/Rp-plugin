@@ -387,6 +387,22 @@ export function createSealer(o: SealerOptions): Sealer {
       const body = d as Record<string, unknown>;
       const senderDeviceId = typeof body.deviceId === "string" && body.deviceId ? body.deviceId : undefined;
 
+      const assertTrustedSenderDevice = (kind: string): void => {
+        if (!requireSealed) return;
+        if (!senderDeviceId) {
+          if (issues.length > 0 || devices.length < announced) {
+            throw new Error(`unsealing refused: missing deviceId on ${kind} while untrusted peers exist`);
+          }
+          return;
+        }
+        if (deviceIssues.has(senderDeviceId)) {
+          throw new Error(`unsealing refused: ${deviceIssues.get(senderDeviceId)}`);
+        }
+        if (!devices.some((candidate) => candidate.deviceId === senderDeviceId)) {
+          throw new Error(`unsealing refused: untrusted or unpinned device ${senderDeviceId}`);
+        }
+      };
+
       switch (t) {
         case "user.message": {
           if (isSealed(body.text)) {
@@ -397,6 +413,7 @@ export function createSealer(o: SealerOptions): Sealer {
           if (requireSealed && body.text !== undefined && body.text !== null && (typeof body.text !== "string" || body.text.length > 0)) {
             throw new Error("unsealing refused: unsealed user.message.text rejected while E2E is pinned");
           }
+          assertTrustedSenderDevice("user.message");
           return d;
         }
         case "prompt.answer": {
@@ -464,6 +481,10 @@ export function createSealer(o: SealerOptions): Sealer {
             (typeof body.text !== "string" || body.text.length > 0)
           ) {
             throw new Error("unsealing refused: unsealed prompt.answer body.text rejected while E2E is pinned");
+          }
+
+          if (!changed) {
+            assertTrustedSenderDevice("prompt.answer");
           }
 
           return changed ? nextBody : d;
