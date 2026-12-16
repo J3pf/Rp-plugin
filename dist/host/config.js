@@ -11,7 +11,7 @@ export const DEFAULT_HOST_CONFIG = {
     herdrSession: null,
     rexServer: null,
     quotaEnabled: true,
-    quotaCommand: "piquota --json",
+    quotaCommand: "piquota --json --incidents",
     quotaIntervalSec: 300,
     serve: {
         tunnel: "cloudflared",

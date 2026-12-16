@@ -25,6 +25,44 @@ function parseOptInt(val) {
 function parseOptStr(val) {
     return typeof val === "string" ? val : null;
 }
+function formatCompactDuration(totalSec) {
+    const sec = Math.max(60, Math.round(totalSec));
+    const days = Math.floor(sec / 86400);
+    const hours = Math.floor((sec % 86400) / 3600);
+    const mins = Math.floor((sec % 3600) / 60);
+    if (days > 0)
+        return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+    if (hours > 0)
+        return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+    return `${Math.max(1, mins)}m`;
+}
+function joinNotes(parts) {
+    const filtered = parts.map((p) => (typeof p === "string" ? p.trim() : "")).filter((p) => p.length > 0);
+    return filtered.length > 0 ? filtered.join(" · ") : null;
+}
+function formatPaceNote(pace) {
+    if (!pace || typeof pace !== "object")
+        return null;
+    const p = pace;
+    if (p.status !== "deficit")
+        return null;
+    const runsOutInSec = parseNum(p.runsOutInSec, NaN);
+    if (!Number.isFinite(runsOutInSec) || runsOutInSec <= 0)
+        return null;
+    return `Runs out in ${formatCompactDuration(runsOutInSec)}`;
+}
+function formatIncidentNote(incident) {
+    if (!incident || typeof incident !== "object")
+        return null;
+    const inc = incident;
+    const desc = parseOptStr(inc.description);
+    const indicator = parseOptStr(inc.indicator);
+    if (desc)
+        return `Incident: ${desc}`;
+    if (indicator && indicator !== "none")
+        return `Incident: ${indicator}`;
+    return null;
+}
 /**
  * Maps raw JSON output from `piquota --json` to MachineQuota[].
  * Returns an empty array if raw is malformed or has no valid providers.
@@ -46,6 +84,10 @@ export function mapPiquotaJsonToMachineQuotas(raw) {
     for (const p of providers) {
         if (!p || typeof p !== "object" || typeof p.family !== "string" || !p.family)
             continue;
+        const primaryWindowId = parseOptStr(p.primaryWindowId);
+        const staleAgeSec = parseNum(p.staleAgeSec, NaN);
+        const staleNote = Number.isFinite(staleAgeSec) && staleAgeSec >= 60 ? `Cached ${formatCompactDuration(staleAgeSec)}` : null;
+        const incidentNote = formatIncidentNote(p.providerIncident);
         const windows = [];
         if (Array.isArray(p.windows)) {
             const clampPct = (n) => Math.min(100, Math.max(0, n));
@@ -64,6 +106,8 @@ export function mapPiquotaJsonToMachineQuotas(raw) {
                     : Number.isFinite(rawUsed)
                         ? clampPct(100 - rawUsed)
                         : 100;
+                const baseNote = parseOptStr(w.note);
+                const paceNote = formatPaceNote(w.pace);
                 windows.push({
                     id: String(w.id),
                     label: parseOptStr(w.label),
@@ -71,18 +115,30 @@ export function mapPiquotaJsonToMachineQuotas(raw) {
                     remainingPercent,
                     resetsAt: parseOptStr(w.resetsAt),
                     resetsInSec: parseOptInt(w.resetsInSec),
-                    note: parseOptStr(w.note),
+                    note: joinNotes([baseNote, paceNote]),
                 });
             }
         }
+        if (windows.length > 0 && (staleNote || incidentNote)) {
+            const primaryIdx = primaryWindowId ? windows.findIndex((w) => w.id === primaryWindowId) : -1;
+            const targetIdx = primaryIdx >= 0 ? primaryIdx : 0;
+            const target = windows[targetIdx];
+            windows[targetIdx] = {
+                ...target,
+                note: joinNotes([target.note, staleNote, incidentNote]),
+            };
+        }
+        const ok = typeof p.ok === "boolean" ? p.ok : true;
+        const rawError = parseOptStr(p.error);
+        const error = !ok ? joinNotes([rawError, incidentNote]) : rawError;
         result.push({
             family: String(p.family),
             label: typeof p.label === "string" && p.label ? p.label : String(p.family),
             plan: parseOptStr(p.plan),
-            ok: typeof p.ok === "boolean" ? p.ok : true,
+            ok,
             notConfigured: typeof p.notConfigured === "boolean" ? p.notConfigured : false,
-            error: parseOptStr(p.error),
-            primaryWindowId: parseOptStr(p.primaryWindowId),
+            error,
+            primaryWindowId,
             windows,
             updatedAt: parseOptStr(p.updatedAt) ?? parseOptStr(data.generatedAt) ?? null,
         });
@@ -134,7 +190,7 @@ export class QuotaCollector {
     missingUntil = 0;
     constructor(opts = {}) {
         this.runner = opts.runner ?? realRun;
-        this.command = opts.command ?? "piquota --json";
+        this.command = opts.command ?? "piquota --json --incidents";
         this.timeoutMs = opts.timeoutMs ?? 15_000;
         this.missingBackoffMs = opts.missingBackoffMs ?? DEFAULT_MISSING_BACKOFF_MS;
         this.now = opts.now ?? (() => Date.now());

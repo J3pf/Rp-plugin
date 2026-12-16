@@ -303,7 +303,53 @@ describe("piquota not on PATH (service environment)", () => {
     const c = new QuotaCollector({ runner, fallbackScripts: () => ["/nope/piquota.js", script] });
     const quotas = await c.collect();
     expect(quotas?.map((q) => q.family)).toContain("antigravity");
-    expect(calls[1]).toEqual({ cmd: process.execPath, args: [script, "--json"] });
+    expect(calls[1]).toEqual({ cmd: process.execPath, args: [script, "--json", "--incidents"] });
+  });
+
+  it("maps piquota v0.16 pace deficit, staleAgeSec, and providerIncident into window notes and errors", () => {
+    const quotas = mapPiquotaJsonToMachineQuotas({
+      generatedAt: "2026-12-16T12:00:00Z",
+      providers: [
+        {
+          family: "claude",
+          label: "Claude",
+          ok: true,
+          primaryWindowId: "weekly",
+          staleAgeSec: 720,
+          providerIncident: { indicator: "minor", description: "Elevated API errors" },
+          windows: [
+            {
+              id: "5h",
+              label: "5h",
+              usedPercent: 30,
+              remainingPercent: 70,
+              pace: { status: "on-pace", runsOutInSec: null },
+            },
+            {
+              id: "weekly",
+              label: "Weekly",
+              usedPercent: 54,
+              remainingPercent: 46,
+              pace: { status: "deficit", runsOutInSec: 205200 },
+            },
+          ],
+        },
+        {
+          family: "codex",
+          label: "Codex",
+          ok: false,
+          error: "HTTP 503",
+          providerIncident: { indicator: "major", description: "API outage" },
+          windows: [],
+        },
+      ],
+    });
+    expect(quotas).toHaveLength(2);
+    const claude = quotas[0]!;
+    expect(claude.windows[0]!.note).toBeNull();
+    expect(claude.windows[1]!.note).toBe("Runs out in 2d 9h · Cached 12m · Incident: Elevated API errors");
+    const codex = quotas[1]!;
+    expect(codex.error).toBe("HTTP 503 · Incident: API outage");
   });
 
   it("stays graceful when no fallback script exists", async () => {
@@ -342,6 +388,6 @@ describe("piquota not on PATH (service environment)", () => {
     expect(fs.existsSync(bundled!)).toBe(true);
     const res = await run(process.execPath, [bundled!, "--version"], { timeoutMs: 10_000 });
     expect(res.code).toBe(0);
-    expect(res.stdout.trim()).toMatch(/^piquota 0\.15\./);
+    expect(res.stdout.trim()).toMatch(/^piquota 0\.16\./);
   });
 });

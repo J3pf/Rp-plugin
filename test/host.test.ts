@@ -44,7 +44,7 @@ describe("host config", () => {
     expect(d.launchers).toEqual(DEFAULT_HOST_CONFIG.launchers);
     expect(d.backend).toBe("auto");
     expect(d.quotaEnabled).toBe(true);
-    expect(d.quotaCommand).toBe("piquota --json");
+    expect(d.quotaCommand).toBe("piquota --json --incidents");
     expect(d.quotaIntervalSec).toBe(300);
     expect(normalizeHostConfig({ backend: "zzz" }).backend).toBe("auto");
     const customQuota = normalizeHostConfig({ quotaEnabled: false, quotaCommand: "custom-quota", quotaIntervalSec: 60 });
