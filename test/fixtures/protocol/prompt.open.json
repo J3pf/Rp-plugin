@@ -1,9 +1,9 @@
 {
   "v": 1,
   "t": "prompt.open",
-  "ts": 1796937552306,
+  "ts": 1797434475580,
   "d": {
-    "promptId": "01M9GX64DHT7WBF9P7H7K1K8A7",
+    "promptId": "01M9ZQ311VGQ7X93M6Y8BXMQEJ",
     "agentId": "MACHINE1:sess1",
     "kind": "select",
     "category": "permission",
@@ -41,7 +41,6 @@
       }
     },
     "danger": "high",
-    "expiresAt": null,
-    "push": []
+    "expiresAt": null
   }
 }

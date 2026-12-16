@@ -16,10 +16,13 @@ export function createSealer(o) {
     let devices = [];
     let announced = 0;
     let issues = [];
+    let deviceIssues = new Map();
+    let pinPersistenceFailed = false;
     let cache = null;
     const applyAdvertised = (nextAdvertised) => {
         const next = [];
         const nextIssues = [];
+        const nextDeviceIssues = new Map();
         if (pins.length > 0 && announced > nextAdvertised.length) {
             nextIssues.push(`unpinned or keyless device(s) announced (${announced - nextAdvertised.length}); sealing refused`);
         }
@@ -27,14 +30,20 @@ export function createSealer(o) {
             const pin = pins.find((candidate) => candidate.deviceId === device.deviceId);
             if (!pin) {
                 if (pins.length > 0 || device.caps.includes(CAP_ENC)) {
-                    nextIssues.push(`unknown device, re-pair required: ${device.deviceId} (SHA-256 ${keyFingerprint(device.pubkey)})`);
+                    const msg = `unknown device, re-pair required: ${device.deviceId} (SHA-256 ${keyFingerprint(device.pubkey)})`;
+                    nextIssues.push(msg);
+                    nextDeviceIssues.set(device.deviceId, msg);
                 }
             }
             else if (pin.pubkey !== device.pubkey) {
-                nextIssues.push(`device key changed, re-pair required: ${device.deviceId} (SHA-256 ${keyFingerprint(device.pubkey)})`);
+                const msg = `device key changed, re-pair required: ${device.deviceId} (SHA-256 ${keyFingerprint(device.pubkey)})`;
+                nextIssues.push(msg);
+                nextDeviceIssues.set(device.deviceId, msg);
             }
             else if (!device.caps.includes(CAP_ENC)) {
-                nextIssues.push(`pinned device omitted ${CAP_ENC} capability: ${device.deviceId}`);
+                const msg = `pinned device omitted ${CAP_ENC} capability: ${device.deviceId}`;
+                nextIssues.push(msg);
+                nextDeviceIssues.set(device.deviceId, msg);
             }
             else {
                 next.push(device);
@@ -46,6 +55,7 @@ export function createSealer(o) {
         advertised = nextAdvertised;
         devices = next;
         issues = nextIssues;
+        deviceIssues = nextDeviceIssues;
         cache = null;
     };
     const keyFor = (device) => {
@@ -119,43 +129,86 @@ export function createSealer(o) {
             body: sealJson(keyFor(device), o.identity.keyId, push, aad),
         }));
     };
-    const isMultiPinnedEncFanOut = () => pins.length > 0 &&
-        issues.length === 0 &&
-        announced > 1 &&
-        devices.length === announced &&
-        sealedDevices(devices).length === devices.length;
+    const buildSealedViews = (d, promptId, targets) => targets.map((device) => {
+        const view = {
+            deviceId: device.deviceId,
+            title: sealString(d.title, device, "prompt.open", promptId),
+        };
+        if (d.message !== undefined && d.message !== null) {
+            view.message = sealString(d.message, device, "prompt.open", promptId);
+        }
+        if (Array.isArray(d.options)) {
+            view.options = sealOptions(d.options, device, "prompt.open", promptId);
+        }
+        if (Array.isArray(d.questions)) {
+            view.questions = sealQuestions(d.questions, device, "prompt.open", promptId);
+        }
+        if (d.allowFreeText !== undefined) {
+            view.allowFreeText = d.allowFreeText === true;
+        }
+        return view;
+    });
     const sealPromptOpen = (d) => {
-        if (issues.length > 0) {
+        if (pinPersistenceFailed) {
             throw new Error(`sealing refused: ${issues.join("; ")}`);
         }
         const promptId = String(d.promptId ?? "");
+        const trustedEnc = sealedDevices(devices);
         const target = sealTarget(devices, announced);
-        if (pins.length > 0 && !target && !isMultiPinnedEncFanOut()) {
+        // Single trusted enc1 device and it is the only announced peer -> standard single-device sealedFor shape.
+        if (target) {
+            const out = { ...d };
+            out.push = pushBodies(d, promptId);
+            out.sealedFor = target.deviceId;
+            out.title = sealString(d.title, target, "prompt.open", promptId);
+            if (d.message !== undefined && d.message !== null)
+                out.message = sealString(d.message, target, "prompt.open", promptId);
+            out.options = sealOptions(d.options, target, "prompt.open", promptId);
+            if (Array.isArray(d.questions))
+                out.questions = sealQuestions(d.questions, target, "prompt.open", promptId);
+            return out;
+        }
+        // Multiple trusted enc1 peers, OR trusted enc1 peer(s) alongside unknown/changed/keyless peers:
+        // isolate per device via sealedViews[] + push[] with redacted top-level fields (zero plaintext leak).
+        if (trustedEnc.length > 0) {
+            const out = { ...d };
+            delete out.sealedFor;
+            delete out.tool;
+            delete out.placeholder;
+            out.title = o.ctx().agentLabel;
+            out.message = null;
+            out.options = [];
+            out.questions = null;
+            out.allowFreeText = false;
+            out.push = pushBodies(d, promptId);
+            out.sealedViews = buildSealedViews(d, promptId, trustedEnc);
+            return out;
+        }
+        // Fail closed when pins are active or keyed/pin issues exist and zero trusted enc1 peers remain.
+        if (issues.length > 0) {
+            throw new Error(`sealing refused: ${issues.join("; ")}`);
+        }
+        if (pins.length > 0) {
             throw new Error("sealing refused: no trusted single enc1 peer available");
         }
+        // Pure legacy v1 / keyless pairing with no pins and no issues -> clear passthrough.
         const out = { ...d };
-        out.push = pushBodies(d, promptId);
-        if (!target)
-            return out;
-        // The content key is derived per (machine, device), so the relay can only route the sealed
-        // websocket payload when it knows the intended device. Omitting this is silent: push keeps
-        // working while the app channel quietly degrades to the redacted shape (sealedFor S2).
-        out.sealedFor = target.deviceId;
-        out.title = sealString(d.title, target, "prompt.open", promptId);
-        if (d.message !== undefined && d.message !== null)
-            out.message = sealString(d.message, target, "prompt.open", promptId);
-        out.options = sealOptions(d.options, target, "prompt.open", promptId);
-        if (Array.isArray(d.questions))
-            out.questions = sealQuestions(d.questions, target, "prompt.open", promptId);
+        out.push = [];
         return out;
     };
     const findInboundDevice = (senderKeyId, senderDeviceId) => {
-        if (issues.length > 0) {
+        if (pinPersistenceFailed) {
             throw new Error(`unsealing refused: ${issues.join("; ")}`);
+        }
+        if (senderDeviceId && deviceIssues.has(senderDeviceId)) {
+            throw new Error(`unsealing refused: ${deviceIssues.get(senderDeviceId)}`);
         }
         const device = devices.find((candidate) => keyIdForPubkey(candidate.pubkey) === senderKeyId &&
             (!senderDeviceId || candidate.deviceId === senderDeviceId));
         if (!device) {
+            if (devices.length === 0 && issues.length > 0) {
+                throw new Error(`unsealing refused: ${issues.join("; ")}`);
+            }
             throw new Error(`unknown or unpinned sender key ${senderKeyId}`);
         }
         return device;
@@ -189,11 +242,13 @@ export function createSealer(o) {
                         // clear. Never report a defence that did not engage.
                         applyAdvertised(nextAdvertised);
                         devices = [];
+                        pinPersistenceFailed = true;
                         issues = [`pin persistence failed, sealing refused: ${errMsg(err)}`];
                         return;
                     }
                 }
             }
+            pinPersistenceFailed = false;
             applyAdvertised(nextAdvertised);
         },
         devices: () => devices,
@@ -202,6 +257,7 @@ export function createSealer(o) {
             if (!o.loadPins)
                 return;
             pins = o.loadPins().map((pin) => ({ ...pin }));
+            pinPersistenceFailed = false;
             if (advertised.length > 0) {
                 applyAdvertised(advertised);
             }
@@ -211,7 +267,7 @@ export function createSealer(o) {
         },
         // Sealing is selected (a pin exists) and the directory has announced nothing at all yet, so waiting for
         // the welcome changes the outcome. A keyless v1 pairing returns false here and keeps the clear path.
-        awaitDirectory: () => pins.length > 0 && issues.length === 0 && announced === 0,
+        awaitDirectory: () => pins.length > 0 && !pinPersistenceFailed && issues.length === 0 && announced === 0,
         issues: () => [...issues],
         rePairCandidate(deviceId) {
             const candidate = advertised.find((device) => device.deviceId === deviceId);
@@ -224,6 +280,7 @@ export function createSealer(o) {
             const nextPins = [...pins.filter((pin) => pin.deviceId !== deviceId), { deviceId, pubkey: expectedPubkey }];
             o.savePins(nextPins);
             pins = nextPins;
+            pinPersistenceFailed = false;
             applyAdvertised(advertised);
             return true;
         },
@@ -234,18 +291,14 @@ export function createSealer(o) {
         async transform(t, d, _opts) {
             if (!d || typeof d !== "object")
                 return d;
-            // Fail closed on a pin problem. Returning a null target would take the documented clear path,
-            // which is exactly the downgrade a hostile relay could induce by changing an advertised key.
-            // R1-001, R1-002 and R1-003 are one property: seal only to a pinned, single, enc1 peer; if
-            // sealing was selected and cannot happen, nothing is sent at all.
-            if (issues.length > 0) {
-                throw new Error(`sealing refused: ${issues.join("; ")}`);
-            }
             const body = d;
             switch (t) {
                 case "prompt.open":
                     return sealPromptOpen(body);
                 default:
+                    if (pinPersistenceFailed || (sealedDevices(devices).length === 0 && issues.length > 0)) {
+                        throw new Error(`sealing refused: ${issues.join("; ")}`);
+                    }
                     return d;
             }
         },
@@ -254,13 +307,16 @@ export function createSealer(o) {
                 return d;
             if (t !== "user.message" && t !== "prompt.answer")
                 return d;
-            if (issues.length > 0) {
+            if (pinPersistenceFailed) {
                 throw new Error(`unsealing refused: ${issues.join("; ")}`);
             }
             if (pins.length > 0 && announced === 0) {
                 throw new Error("unsealing refused: device directory has not settled yet");
             }
-            const requireSealed = pins.length > 0 && sealedDevices(devices).length > 0;
+            if (devices.length === 0 && issues.length > 0) {
+                throw new Error(`unsealing refused: ${issues.join("; ")}`);
+            }
+            const requireSealed = pins.length > 0 && (sealedDevices(devices).length > 0 || issues.length > 0);
             const body = d;
             const senderDeviceId = typeof body.deviceId === "string" && body.deviceId ? body.deviceId : undefined;
             switch (t) {

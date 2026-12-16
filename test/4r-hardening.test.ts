@@ -157,7 +157,7 @@ describe("4R hardening — E2E enc1 fail-closed & recovery", () => {
     expect(() => stripped.sealPromptOpen(prompt)).toThrow(/sealing refused/);
     await expect(stripped.transform("prompt.open", prompt)).rejects.toThrow(/sealing refused/);
 
-    // Phantom keyless peer alongside pinned device
+    // Phantom keyless peer alongside pinned device: isolates phantom without leaking plaintext or blocking dev-1
     const phantom = createSealer({
       identity: machine,
       pins: [{ deviceId: "dev-1", pubkey: phone.pubkey }],
@@ -169,7 +169,15 @@ describe("4R hardening — E2E enc1 fail-closed & recovery", () => {
       { deviceId: "phantom", pubkey: "" },
     ]);
     expect(phantom.issues().join(" ")).toContain("unpinned or keyless device");
-    expect(() => phantom.sealPromptOpen(prompt)).toThrow(/sealing refused/);
+    const isolatedOut = phantom.sealPromptOpen(prompt);
+    expect(isolatedOut.sealedFor).toBeUndefined();
+    expect(isolatedOut.title).toBe("pi");
+    expect(isolatedOut.message).toBeNull();
+    expect(isolatedOut.options).toEqual([]);
+    expect((isolatedOut.push as Array<{ deviceId: string }>).map((p) => p.deviceId)).toEqual(["dev-1"]);
+    expect((isolatedOut.sealedViews as Array<{ deviceId: string }>).map((v) => v.deviceId)).toEqual(["dev-1"]);
+    expect(JSON.stringify(isolatedOut)).not.toContain("Secret");
+    expect(JSON.stringify(isolatedOut)).not.toContain("Body");
 
     // Empty directory while pinned -> fail closed even if issues is empty
     const emptyDir = createSealer({
@@ -449,17 +457,25 @@ describe("4R hardening — E2E enc1 fail-closed & recovery", () => {
       expect(sealer.target()).toBeNull();
       expect(sealer.issues().length).toBeGreaterThan(0);
 
-      // Latch outbound sealFailure.
+      // Per-device isolation: dev-1 stays operational via sealedViews/push while rotated dev-2 is excluded.
       conn.send("prompt.open", {
-        promptId: "P-MULTI-LATCH",
+        promptId: "P-MULTI-ISOLATED",
         kind: "confirm",
         category: "permission",
-        title: "Blocked",
+        title: "Isolated Secret",
         options: [{ id: "yes", label: "Yes" }],
       });
-      await vi.waitFor(() => expect(failures.length).toBeGreaterThanOrEqual(1));
+      await vi.waitFor(() =>
+        expect(relay!.all.some((e) => e.t === "prompt.open" && (e.d as any).promptId === "P-MULTI-ISOLATED")).toBe(true),
+      );
+      const sentIsolated = relay.all.find(
+        (e) => e.t === "prompt.open" && (e.d as any).promptId === "P-MULTI-ISOLATED",
+      )!.d as Record<string, any>;
+      expect(sentIsolated.push.map((p: any) => p.deviceId)).toEqual(["dev-1"]);
+      expect(sentIsolated.sealedViews.map((v: any) => v.deviceId)).toEqual(["dev-1"]);
+      expect(JSON.stringify(sentIsolated)).not.toContain("Isolated Secret");
 
-      // Path A: in-process rePairDevice clears issues while target() remains null (2 pinned enc1 devices).
+      // Path A: in-process rePairDevice restores dev-2 alongside dev-1 (2 pinned enc1 devices -> 2 sealedViews + 2 push).
       expect(sealer.rePairDevice("dev-2", tabletRotated.pubkey)).toBe(true);
       expect(sealer.issues()).toEqual([]);
       expect(sealer.target()).toBeNull();
@@ -472,10 +488,15 @@ describe("4R hardening — E2E enc1 fail-closed & recovery", () => {
         title: "Recovered A",
         options: [{ id: "yes", label: "Yes" }],
       });
-      await vi.waitFor(() => expect(relay!.all.some((e) => e.t === "prompt.open")).toBe(true));
-      const sentA = relay.all.find((e) => e.t === "prompt.open")!.d as Record<string, any>;
+      await vi.waitFor(() =>
+        expect(relay!.all.some((e) => e.t === "prompt.open" && (e.d as any).promptId === "P-MULTI-RECOVERED-A")).toBe(true),
+      );
+      const sentA = relay.all.find(
+        (e) => e.t === "prompt.open" && (e.d as any).promptId === "P-MULTI-RECOVERED-A",
+      )!.d as Record<string, any>;
       expect(sentA.promptId).toBe("P-MULTI-RECOVERED-A");
       expect(sentA.push).toHaveLength(2);
+      expect(sentA.sealedViews).toHaveLength(2);
 
       // Path B: cross-process machine.key re-pair via reloadPins() in multi-device session.
       relay.deliver(
@@ -487,15 +508,21 @@ describe("4R hardening — E2E enc1 fail-closed & recovery", () => {
         }),
       );
       await vi.waitFor(() => expect(sealer.issues().length).toBeGreaterThan(0));
-      const failCountBefore = failures.length;
       conn.send("prompt.open", {
-        promptId: "P-MULTI-LATCH-B",
+        promptId: "P-MULTI-ISOLATED-B",
         kind: "confirm",
         category: "permission",
-        title: "Blocked B",
+        title: "Isolated B",
         options: [{ id: "yes", label: "Yes" }],
       });
-      await vi.waitFor(() => expect(failures.length).toBeGreaterThan(failCountBefore));
+      await vi.waitFor(() =>
+        expect(relay!.all.some((e) => e.t === "prompt.open" && (e.d as any).promptId === "P-MULTI-ISOLATED-B")).toBe(true),
+      );
+      const sentIsolatedB = relay.all.find(
+        (e) => e.t === "prompt.open" && (e.d as any).promptId === "P-MULTI-ISOLATED-B",
+      )!.d as Record<string, any>;
+      expect(sentIsolatedB.push.map((p: any) => p.deviceId)).toEqual(["dev-1"]);
+      expect(sentIsolatedB.sealedViews.map((v: any) => v.deviceId)).toEqual(["dev-1"]);
 
       // Simulate another process updating machine.key pins on disk (like `/rp device re-pair dev-2`).
       loadOrCreateMachineIdentity(keyPath).saveDevicePins([
@@ -515,6 +542,7 @@ describe("4R hardening — E2E enc1 fail-closed & recovery", () => {
       );
       const sentB = relay.all.find((e) => e.t === "prompt.open" && (e.d as any).promptId === "P-MULTI-RECOVERED-B")!.d as Record<string, any>;
       expect(sentB.push).toHaveLength(2);
+      expect(sentB.sealedViews).toHaveLength(2);
     } finally {
       conn.stop();
     }

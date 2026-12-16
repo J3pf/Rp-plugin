@@ -358,4 +358,41 @@ describe("unsealing inbound content (JD-01)", () => {
       mismatched.unsealInbound("user.message", { clientMsgId: "msg-m1", deviceId: "dev-1", text: mismatchBox }),
     ).toThrow(/unsealing refused/);
   });
+
+  it("isolates per-device pins: unknown/changed second device never blocks valid pinned peer inbound or outbound", async () => {
+    const rogue = generateMachineIdentity();
+    const { sealer } = makeSealer(
+      { devices: [device(phone, "dev-1"), device(rogue, "dev-2")] },
+      [{ deviceId: "dev-1", pubkey: phone.pubkey }],
+      false,
+    );
+
+    // Valid pinned dev-1 unseals cleanly even though dev-2 is unknown.
+    const validBox = sealAs(phone, "from trusted phone", "user.message", "msg-ok");
+    const out = sealer.unsealInbound("user.message", {
+      clientMsgId: "msg-ok",
+      deviceId: "dev-1",
+      text: validBox,
+    }) as Record<string, unknown>;
+    expect(out.text).toBe("from trusted phone");
+
+    // Untrusted dev-2 is strictly rejected inbound.
+    const rogueBox = sealAs(rogue, "from rogue", "user.message", "msg-rogue");
+    expect(() =>
+      sealer.unsealInbound("user.message", { clientMsgId: "msg-rogue", deviceId: "dev-2", text: rogueBox }),
+    ).toThrow(/unsealing refused/);
+
+    // Outbound prompt emits sealedViews + push ONLY for dev-1 with redacted top-level fields (zero plaintext).
+    const promptOut = (await sealer.transform("prompt.open", OPEN_PROMPT)) as Record<string, any>;
+    expect(promptOut.sealedFor).toBeUndefined();
+    expect(promptOut.title).toBe("pi@pc");
+    expect(promptOut.message).toBeNull();
+    expect(promptOut.options).toEqual([]);
+    expect(promptOut.push.map((p: any) => p.deviceId)).toEqual(["dev-1"]);
+    expect(promptOut.sealedViews.map((v: any) => v.deviceId)).toEqual(["dev-1"]);
+    expect(JSON.stringify(promptOut)).not.toContain(OPEN_PROMPT.title);
+    expect(opener(phone, machine.pubkey, phone.keyId)(promptOut.sealedViews[0].title, "prompt.open", "P1")).toBe(
+      OPEN_PROMPT.title,
+    );
+  });
 });

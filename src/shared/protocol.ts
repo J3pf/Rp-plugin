@@ -230,7 +230,7 @@ export type Disposition =
   | "command"
   | "duplicate"
   | "rejected";
-export type DeliveryError = null | "agent_blocked" | "herdr_unavailable" | "interactive_unavailable";
+export type DeliveryError = null | "agent_blocked" | "herdr_unavailable" | "interactive_unavailable" | "e2e_unseal_failed";
 
 export type TodoStatus = "pending" | "in_progress" | "blocked" | "done" | "dropped";
 
@@ -310,6 +310,8 @@ export interface PromptOpen {
   allowFreeText?: boolean;
   placeholder?: string | null;
   questions?: PromptQuestion[] | null;
+  sealedFor?: string;
+  sealedViews?: Array<Record<string, unknown>>;
   source?: { extension?: string; tool?: string; subagent?: boolean };
   tool?: { name: string; args: unknown };
   danger: Danger;

@@ -4196,7 +4196,7 @@ describe("BridgedAgentSession E2E enc1 sealing", () => {
         tc.instance!.sent.some((e) => e.t === "user.message.ack" && (e.d as any).clientMsgId === "m-bad"),
       );
       const badAck = tc.instance!.sent.find((e) => e.t === "user.message.ack" && (e.d as any).clientMsgId === "m-bad")!.d as any;
-      expect(badAck).toEqual({ clientMsgId: "m-bad", disposition: "rejected", error: null });
+      expect(badAck).toEqual({ clientMsgId: "m-bad", disposition: "rejected", error: "e2e_unseal_failed" });
       expect(delivered).toHaveLength(1);
     } finally {
       session.stop();
@@ -4314,7 +4314,7 @@ describe("BridgedAgentSession E2E enc1 sealing", () => {
       );
       expect(
         initialTransport.sent.find((e) => e.t === "user.message.ack" && (e.d as any).clientMsgId === "m-before-repair")!.d,
-      ).toEqual({ clientMsgId: "m-before-repair", disposition: "rejected", error: null });
+      ).toEqual({ clientMsgId: "m-before-repair", disposition: "rejected", error: "e2e_unseal_failed" });
       expect(delivered).toHaveLength(0);
 
       session.broker.close(refusedPrompt);

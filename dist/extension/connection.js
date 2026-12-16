@@ -621,8 +621,6 @@ export class Connection {
         const sealer = this.o.sealer;
         if (!sealer)
             return null;
-        if ((sealer.issues?.().length ?? 0) > 0)
-            return null;
         if (typeof sealer.devices === "function") {
             const devices = sealer.devices();
             if (!Array.isArray(devices) || devices.length === 0)
@@ -633,6 +631,8 @@ export class Connection {
                 .sort();
             return sigs.length > 0 ? sigs.join("|") : null;
         }
+        if ((sealer.issues?.().length ?? 0) > 0)
+            return null;
         const t = sealer.target?.();
         if (!t || typeof t.deviceId !== "string" || typeof t.pubkey !== "string")
             return null;
@@ -646,7 +646,8 @@ export class Connection {
         if (this.sealFailure)
             return this.sealFailure;
         const issues = sealer.issues?.() ?? [];
-        if (issues.length > 0)
+        const trustedCount = typeof sealer.devices === "function" ? sealer.devices().length : 0;
+        if (issues.length > 0 && trustedCount === 0)
             return issues.join("; ");
         if (sealer.awaitDirectory?.())
             return "device directory has not settled yet";
@@ -656,22 +657,23 @@ export class Connection {
      * Attempts to recover from a latched sealing failure or pin mismatch by reloading device pins from disk
      * (e.g. after `/rp device re-pair <deviceId>` updates `machine.key` without triggering a relay broadcast).
      * Performs zero disk I/O on the healthy hot path and stays strictly fail-closed unless a pinned enc1
-     * target is available with zero remaining issues.
+     * target is available.
      */
     tryRecoverSealFailure() {
         const sealer = this.o.sealer;
         if (!sealer)
             return false;
         const hasIssues = (sealer.issues?.().length ?? 0) > 0;
-        if (!hasIssues) {
-            const targetSig = this.currentTargetSig();
-            if (this.sealFailure !== null && targetSig !== null && targetSig !== this.sealFailureTargetSig) {
+        const targetSigNow = this.currentTargetSig();
+        if (!hasIssues || targetSigNow !== null) {
+            if (this.sealFailure !== null && targetSigNow !== null && targetSigNow !== this.sealFailureTargetSig) {
                 this.sealFailure = null;
                 this.sealFailureTargetSig = null;
                 this.log("e2e: a pinned enc1 peer is available again, re-arming the sealing latch");
                 return true;
             }
-            return false;
+            if (!hasIssues)
+                return false;
         }
         if (!sealer.reloadPins)
             return false;
@@ -682,9 +684,8 @@ export class Connection {
             this.log(`e2e: failed to reload device pins from disk (${errMsg(err)})`);
             return false;
         }
-        const remainingIssues = sealer.issues?.() ?? [];
         const targetSig = this.currentTargetSig();
-        if (remainingIssues.length === 0 && targetSig !== null) {
+        if (targetSig !== null) {
             if (this.sealFailure !== null) {
                 this.sealFailure = null;
                 this.sealFailureTargetSig = null;
@@ -724,11 +725,11 @@ export class Connection {
                 ? env.d.clientMsgId
                 : "";
             if (clientMsgId) {
-                // Send protocol-valid rejection ack directly so the mobile client fails fast instead of timing out.
+                // Send protocol-valid rejection ack directly so the mobile client fails fast with a clear reason.
                 this.sendEnvelope("user.message.ack", {
                     clientMsgId,
                     disposition: "rejected",
-                    error: null,
+                    error: "e2e_unseal_failed",
                 });
             }
         }

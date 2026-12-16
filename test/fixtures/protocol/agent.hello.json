@@ -1,19 +1,19 @@
 {
   "v": 1,
   "t": "agent.hello",
-  "id": "01M9GX64D9RFQBCE21D63T6JPX",
-  "ts": 1796937552297,
+  "id": "01M9ZQ311MW3GHWE4A45FNPKCT",
+  "ts": 1797434475573,
   "d": {
     "agentId": "MACHINE1:sess1",
     "kind": "pi",
-    "instance": "01M9GX64C694YY55MYK7J814HD",
-    "epoch": "01M9GX64C9268PE8QNVYP9J76H",
+    "instance": "01M9ZQ310RJ84DEK9STQQSZG6J",
+    "epoch": "01M9ZQ310S1R4SZE15J7Y5X0F3",
     "pi": {
       "version": "unknown",
       "mode": "tui"
     },
     "plugin": {
-      "version": "0.7.0",
+      "version": "0.9.1",
       "features": [
         "attachments",
         "statuses",
@@ -58,9 +58,6 @@
     },
     "thinking": "off",
     "status": "idle",
-    "caps": [
-      "enc1"
-    ],
     "openPrompts": [],
     "todos": null
   }

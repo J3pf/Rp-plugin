@@ -739,7 +739,7 @@ describe("sealed content on the wire", () => {
       relay.deliver(envelope("user.message", { clientMsgId: "cmsg-bad", deviceId: "dev-1", text: badBox }));
 
       const acks = await received(relay, "user.message.ack");
-      expect(acks[0]!.d).toEqual({ clientMsgId: "cmsg-bad", disposition: "rejected", error: null });
+      expect(acks[0]!.d).toEqual({ clientMsgId: "cmsg-bad", disposition: "rejected", error: "e2e_unseal_failed" });
       expect(receivedInbound).toHaveLength(0);
       expect(failures.some((m) => m.includes("user.message"))).toBe(true);
     } finally {
