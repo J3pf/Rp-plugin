@@ -39,7 +39,7 @@
     "prepublishOnly": "npm run typecheck && npm run build"
   },
   "dependencies": {
-    "@j3pf/piquota": "github:J3pf/piQuota#v0.14.0",
+    "@j3pf/piquota": "github:J3pf/piQuota#v0.15.0",
     "proxy-agent": "^8.0.2",
     "ulid": "^3.0.2",
     "ws": "^8.22.0"

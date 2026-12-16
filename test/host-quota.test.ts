@@ -342,6 +342,6 @@ describe("piquota not on PATH (service environment)", () => {
     expect(fs.existsSync(bundled!)).toBe(true);
     const res = await run(process.execPath, [bundled!, "--version"], { timeoutMs: 10_000 });
     expect(res.code).toBe(0);
-    expect(res.stdout.trim()).toMatch(/^piquota 0\.14\./);
+    expect(res.stdout.trim()).toMatch(/^piquota 0\.15\./);
   });
 });
