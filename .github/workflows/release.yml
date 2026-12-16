@@ -36,7 +36,7 @@ jobs:
           set -euo pipefail
           mkdir -p release-artifacts
           npm pack --pack-destination release-artifacts
-          tgz="$(ls release-artifacts/*.tgz | head -n 1)"
+          tgz="$PWD/$(ls release-artifacts/*.tgz | head -n 1)"
           npm install -g --prefix "$RUNNER_TEMP/rp-plugin-install" "$tgz"
           "$RUNNER_TEMP/rp-plugin-install/bin/rp-host" --help >/dev/null
       - uses: actions/upload-artifact@v4
