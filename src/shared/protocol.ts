@@ -363,6 +363,7 @@ export interface AgentControlResultBody {
   updateStatus?: GentleUpdateStatus;
   models?: AgentModelsState;
   queue?: AgentQueueState;
+  desktopRpcAvailable?: boolean;
   error?: string;
 }
 export type PromptKind = "confirm" | "select" | "input" | "questionnaire";

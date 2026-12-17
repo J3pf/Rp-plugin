@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { hasDesktopRpcCommand } from "./desktop-rpc.js";
 import { isBlockedSecretPath } from "../shared/path-guard.js";
 const MAX_CHANGE_PATH_CHARS = 1024;
 const MAX_SUBAGENT_THREAD_BYTES = 512 * 1024;
@@ -554,7 +555,8 @@ export async function handleGentleControl(pi, context, req, opts) {
                     active: savedProfiles.active,
                     items: savedProfiles.items,
                 };
-                return { reqId, ok: true, action, permissions, review, subagents, profiles, sessions };
+                const desktopRpcAvailable = !!opts.desktopRpc && hasDesktopRpcCommand(pi);
+                return { reqId, ok: true, action, permissions, review, subagents, profiles, sessions, desktopRpcAvailable };
             }
             finally {
                 safeDispose(yoloAdapter);

@@ -235,6 +235,24 @@ describe("gentle-control v0.37 desktop-rpc & model registry", () => {
     expect(resA.jobs).toEqual({ available: false, running: [], recent: [] });
     expect(sendUserMessageA).not.toHaveBeenCalled();
 
+    const stateWithoutRpc = await handleGentleControl(
+      piEmpty as any,
+      {},
+      { reqId: "compat-state-0", deviceId: "d1", action: "get_state" },
+      { redactContent: false, desktopRpc: bridge },
+    );
+    expect(stateWithoutRpc.desktopRpcAvailable).toBe(false);
+
+    const { bridge: bridgeReady, pi: piReady } = makeRpcHarness(() => ({ ok: true, data: {} }));
+    const stateWithRpc = await handleGentleControl(
+      piReady as any,
+      {},
+      { reqId: "compat-state-1", deviceId: "d1", action: "get_state" },
+      { redactContent: false, desktopRpc: bridgeReady },
+    );
+    expect(stateWithRpc.desktopRpcAvailable).toBe(true);
+    bridgeReady.dispose();
+
     const sendUserMessageB = vi.fn();
     const piNoGetCommands = {
       events: { emit: () => {}, on: () => () => {} },

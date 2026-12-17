@@ -31,7 +31,7 @@ import type {
   GentleSubagentsState,
   GentleUpdateStatus,
 } from "../shared/protocol.ts";
-import type { DesktopRpcBridge } from "./desktop-rpc.ts";
+import { hasDesktopRpcCommand, type DesktopRpcBridge } from "./desktop-rpc.ts";
 import { isBlockedSecretPath } from "../shared/path-guard.ts";
 
 const MAX_CHANGE_PATH_CHARS = 1024;
@@ -666,7 +666,8 @@ export async function handleGentleControl(
           items: savedProfiles.items,
         };
 
-        return { reqId, ok: true, action, permissions, review, subagents, profiles, sessions };
+        const desktopRpcAvailable = !!opts.desktopRpc && hasDesktopRpcCommand(pi as any);
+        return { reqId, ok: true, action, permissions, review, subagents, profiles, sessions, desktopRpcAvailable };
       } finally {
         safeDispose(yoloAdapter);
         safeDispose(reviewService);
