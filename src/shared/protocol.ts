@@ -82,6 +82,8 @@ export type GentleReviewScope = "clone" | "global";
 export type GentleReviewWireScope = "enabled" | "disabled" | "unset" | "unknown";
 export type GentleProfileMode = "session" | "default";
 export type GentleSessionsScope = "project" | "all";
+export type GentleBackgroundPolicy = "on" | "off";
+export type AgentQueueKind = "steer" | "followUp";
 export type AgentControlAction =
   | "get_state"
   | "set_permission_mode"
@@ -90,7 +92,21 @@ export type AgentControlAction =
   | "apply_profile"
   | "clear_profile"
   | "list_sessions"
-  | "switch_session";
+  | "switch_session"
+  | "list_jobs"
+  | "get_job_output"
+  | "cancel_job"
+  | "get_changes"
+  | "get_change_diff"
+  | "get_subagent_thread"
+  | "get_background_subagents"
+  | "set_background_subagents"
+  | "get_update_status"
+  | "list_models"
+  | "set_model"
+  | "get_queue"
+  | "edit_queued"
+  | "send_queued_now";
 
 export interface AgentControlRequestBody {
   reqId: string;
@@ -105,6 +121,15 @@ export interface AgentControlRequestBody {
   confirmation?: string;
   sessionScope?: GentleSessionsScope;
   sessionId?: string;
+  jobId?: string;
+  rootId?: string;
+  filePath?: string;
+  sinceVersion?: number;
+  policy?: GentleBackgroundPolicy;
+  provider?: string;
+  modelId?: string;
+  queueKind?: AgentQueueKind;
+  queueIndex?: number;
 }
 
 export interface GentlePermissionsState {
@@ -203,6 +228,120 @@ export interface GentleSessionsState {
   items: GentleSessionItem[];
 }
 
+export interface GentleJobItem {
+  id: string;
+  label: string;
+  status: string;
+  startedAt?: number;
+  elapsedMs?: number;
+  finishedAt?: number;
+  exitCode?: number | null;
+}
+
+export interface GentleJobsState {
+  available: boolean;
+  running: GentleJobItem[];
+  recent: GentleJobItem[];
+}
+
+export interface GentleJobOutput {
+  id: string;
+  label?: string;
+  status?: string;
+  output: string;
+  truncated: boolean;
+}
+
+export interface GentleChangeRoot {
+  id: string;
+  label: string;
+}
+
+export interface GentleChangeFile {
+  root: string;
+  path: string;
+  status: string;
+  added?: number;
+  deleted?: number;
+}
+
+export interface GentleChangesState {
+  available: boolean;
+  roots: GentleChangeRoot[];
+  files: GentleChangeFile[];
+  truncated: boolean;
+}
+
+export interface GentleChangeDiff {
+  root: string;
+  path: string;
+  diff: string;
+  truncated: boolean;
+}
+
+export interface GentleSubagentThreadItem {
+  kind: string;
+  text?: string;
+  name?: string;
+  args?: string;
+  running?: boolean;
+  isError?: boolean;
+  output?: string;
+}
+
+export interface GentleSubagentThread {
+  id: string;
+  version: number;
+  items: GentleSubagentThreadItem[];
+  dropped?: number;
+  truncated: boolean;
+}
+
+export interface GentleBackgroundSubagentsState {
+  available: boolean;
+  effective: boolean;
+  source?: string;
+  capability?: string;
+  status?: string;
+  confirmation?: string;
+  message?: string;
+}
+
+export interface GentleUpdateStatus {
+  available: boolean;
+  current?: string;
+  latest?: string;
+  updateAvailable?: boolean;
+  notes?: string;
+}
+
+export interface AgentModelInfo {
+  provider: string;
+  id: string;
+  name: string;
+  reasoning?: boolean;
+  inputCost?: number;
+  outputCost?: number;
+  cacheReadCost?: number;
+  cacheWriteCost?: number;
+  active?: boolean;
+}
+
+export interface AgentModelsState {
+  available: boolean;
+  activeProvider?: string | null;
+  activeModelId?: string | null;
+  items: AgentModelInfo[];
+}
+
+export interface AgentQueueState {
+  available: boolean;
+  canEdit: boolean;
+  steering: string[];
+  followUp: string[];
+  poppedText?: string | null;
+}
+
 export interface AgentControlResultBody {
   reqId: string;
   agentId?: string;
@@ -215,6 +354,15 @@ export interface AgentControlResultBody {
   profiles?: GentleProfilesState;
   profileResult?: GentleProfileApplyResult;
   sessions?: GentleSessionsState;
+  jobs?: GentleJobsState;
+  jobOutput?: GentleJobOutput;
+  changes?: GentleChangesState;
+  changeDiff?: GentleChangeDiff;
+  subagentThread?: GentleSubagentThread;
+  backgroundSubagents?: GentleBackgroundSubagentsState;
+  updateStatus?: GentleUpdateStatus;
+  models?: AgentModelsState;
+  queue?: AgentQueueState;
   error?: string;
 }
 export type PromptKind = "confirm" | "select" | "input" | "questionnaire";
@@ -553,6 +701,109 @@ export interface HostFileExportResult {
   mime: string;
   size: number;
   sha256: string;
+}
+
+export type HostGentleSessionsAction = "list" | "wake" | "hibernate" | "close";
+
+export interface HostGentleSessionsRequest {
+  machineId: string;
+  action: HostGentleSessionsAction;
+  sessionId?: string;
+  undoSeconds?: number;
+}
+
+export interface HostGentleSessionItem {
+  id: string;
+  title: string;
+  cwd?: string | null;
+  state?: string | null;
+  since?: number;
+  error?: string | null;
+  hibernated?: boolean;
+  restored?: boolean;
+  sessionFile?: string | null;
+}
+
+export interface HostGentleSessionsResult {
+  available: boolean;
+  ok: boolean;
+  action: HostGentleSessionsAction;
+  sessions?: HostGentleSessionItem[];
+  sessionId?: string;
+  error?: string;
+}
+
+export type HostGentleBotsAction =
+  | "list"
+  | "create"
+  | "delete"
+  | "list_assignments"
+  | "submit_assignment"
+  | "start_assignment"
+  | "list_replies"
+  | "append_reply"
+  | "get_daily"
+  | "set_daily";
+
+export interface HostGentleBotsRequest {
+  machineId: string;
+  action: HostGentleBotsAction;
+  botId?: string;
+  name?: string;
+  instructions?: string;
+  cwd?: string;
+  assignmentId?: string;
+  text?: string;
+  workKey?: string;
+  time?: string;
+  days?: number[];
+  enabled?: boolean;
+}
+
+export interface HostGentleBot {
+  id: string;
+  name: string;
+  instructions: string;
+  cwd: string;
+}
+
+export interface HostGentleBotAssignment {
+  id: string;
+  botId: string;
+  text: string;
+  state: string;
+  runState?: string | null;
+  sessionId?: string | null;
+  sessionAvailable?: boolean;
+  reason?: string | null;
+}
+
+export interface HostGentleBotReply {
+  id: string;
+  text: string;
+  createdAt?: number;
+}
+
+export interface HostGentleBotDaily {
+  enabled: boolean;
+  workKey?: string;
+  text?: string;
+  time?: string;
+  days?: number[];
+  clockTime?: string;
+}
+
+export interface HostGentleBotsResult {
+  available: boolean;
+  ok: boolean;
+  action: HostGentleBotsAction;
+  bots?: HostGentleBot[];
+  bot?: HostGentleBot | null;
+  assignments?: HostGentleBotAssignment[];
+  assignment?: HostGentleBotAssignment | null;
+  replies?: HostGentleBotReply[];
+  daily?: HostGentleBotDaily | null;
+  error?: string;
 }
 
 /** Message types the plugin sends that must never be dropped from the outbound queue. */
