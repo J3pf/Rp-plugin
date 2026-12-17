@@ -30,7 +30,37 @@ export interface SpawnParams {
   backend?: BackendName;
   herdrTarget?: HerdrTarget;
   sessionId?: string;
+  continueLast?: boolean;
   worktree?: GitWorktreeSpec;
+}
+
+/**
+ * Builds the launcher command for a spawned session.
+ * Only appends hardcoded flags (`--session <validatedId>`, `--continue`, or `resume --last`) — never raw user input.
+ */
+export function buildLauncherCommand(
+  baseCommand: string,
+  opts: { sessionId?: string; continueLast?: boolean; hasWorktree?: boolean } = {},
+): string {
+  const parts = splitCommand(baseCommand);
+  const bin = path.basename(parts[0] ?? "").replace(/\.(?:exe|cmd|bat)$/i, "").toLowerCase();
+  const isExternalCli = isExternalCliLauncher(parts);
+  if (opts.sessionId && !isExternalCli) {
+    return `${baseCommand} --session ${opts.sessionId}`;
+  }
+  if (!opts.continueLast || opts.hasWorktree) {
+    return baseCommand;
+  }
+  if (parts.includes("--continue") || parts.includes("-c") || parts.includes("resume")) {
+    return baseCommand;
+  }
+  if (bin === "codex") {
+    return parts.slice(1).every((arg) => arg.startsWith("-")) ? `${baseCommand} resume --last` : baseCommand;
+  }
+  if (bin === "agy") {
+    return baseCommand;
+  }
+  return `${baseCommand} --continue`;
 }
 
 export class HostManager {
@@ -170,8 +200,11 @@ export class HostManager {
     }
     const name = sanitizeLabel(p.name, worktreeBranch ? `${path.basename(p.cwd)}@${worktreeBranch}` : path.basename(cwd) || "agent");
     const spawnId = newId();
-    const isExternalCli = isExternalCliLauncher(splitCommand(launcher.command));
-    const launcherCommand = sessionId && !isExternalCli ? `${launcher.command} --session ${sessionId}` : launcher.command;
+    const launcherCommand = buildLauncherCommand(launcher.command, {
+      sessionId,
+      continueLast: p.continueLast === true,
+      hasWorktree: !!p.worktree,
+    });
     let spawned: SpawnRecord;
     try {
       spawned = await this.backends[backendName].spawn({ cwd, name, launcherCommand, spawnId, herdrTarget: p.herdrTarget, sessionId });

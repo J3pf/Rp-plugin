@@ -519,6 +519,7 @@ export class HostConnection {
                         backend: ["herdr", "rex", "tmux", "wt", "console"].includes(d.backend) ? d.backend : undefined,
                         herdrTarget: parseTarget(d.herdrTarget),
                         sessionId: typeof d.sessionId === "string" && d.sessionId.trim() ? d.sessionId.trim() : undefined,
+                        ...(d.continueLast === true ? { continueLast: true } : {}),
                         ...(wt ? { worktree: wt } : {}),
                     });
                     return reply("host.spawned", {
