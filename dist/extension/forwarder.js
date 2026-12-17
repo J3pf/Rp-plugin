@@ -386,7 +386,8 @@ export class Forwarder {
         }
     }
     emitUpdate(ev) {
-        const { result, truncated } = normalizeToolResult(ev.partialResult, LIMITS.updateMaxBytes, this.d.resolveImageBlock);
+        const detailsMaxBytes = ev?.toolName === "gentle_ui" ? LIMITS.gentleUiDetailsMaxBytes : LIMITS.updateMaxBytes;
+        const { result, truncated } = normalizeToolResult(ev.partialResult, LIMITS.updateMaxBytes, this.d.resolveImageBlock, detailsMaxBytes);
         this.lastUpdateAt.set(ev.toolCallId, this.now());
         this.d.send({
             type: "tool_execution_update",

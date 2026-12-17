@@ -30,6 +30,27 @@ describe("Forwarder", () => {
     vi.advanceTimersByTime(200);
     expect(sent).toHaveLength(0);
   });
+  it("preserves large gentle_ui partialResult.details on tool_execution_update up to gentleUiDetailsMaxBytes", () => {
+    const bigLines = Array.from({ length: 220 }, (_, i) => `+const line_${i} = "${"x".repeat(48)}";`);
+    const details = {
+      id: "rev-big",
+      version: 1,
+      kind: "review",
+      title: "Big review",
+      spec: { files: [{ path: "src/a.ts", hunks: [{ id: "h1", lines: bigLines }] }] },
+    };
+    expect(Buffer.byteLength(JSON.stringify(details), "utf8")).toBeGreaterThan(LIMITS.updateMaxBytes);
+    fw.handle("tool_execution_update", {
+      toolCallId: "tc-rev",
+      toolName: "gentle_ui",
+      args: {},
+      partialResult: { content: [{ type: "text", text: "Waiting" }], details },
+    });
+    expect(sent).toHaveLength(1);
+    expect(sent[0].truncated).toBeUndefined();
+    expect(sent[0].partialResult.details.id).toBe("rev-big");
+    expect(sent[0].partialResult.details.spec.files[0].hunks[0].lines).toHaveLength(220);
+  });
   it("flushes pending deltas before message_end and keeps order", () => {
     fw.handle("message_update", delta(0, "text", "abc"));
     fw.handle("message_end", { message: { role: "assistant", content: [{ type: "text", text: "abc" }] } });
