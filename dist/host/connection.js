@@ -7,6 +7,7 @@ import { backoffDelay, errMsg } from "../shared/util.js";
 import { HostError, listDirs, validateSessionId } from "./validate.js";
 import { exportHostFile } from "./file-export.js";
 import { listHostFiles, readHostFile } from "./files.js";
+import { handleHostGentleBots, handleHostGentleSessions } from "./gentle-shell-server.js";
 import { queryHostMemory } from "./memory.js";
 import { createWorkspaceDiscoverer } from "./workspaces.js";
 import { cleanupHostWorktree, gitDiff, gitDiscard } from "./git.js";
@@ -539,6 +540,20 @@ export class HostConnection {
                         force: d.force === true,
                     });
                     return reply("host.worktree.remove.result", res);
+                }
+                case "host.gentle_sessions": {
+                    const res = await handleHostGentleSessions(d, {
+                        cfg: this.o.cfg,
+                        redactContent: !!this.o.redactContent,
+                    });
+                    return reply("host.gentle_sessions.result", res);
+                }
+                case "host.gentle_bots": {
+                    const res = await handleHostGentleBots(d, {
+                        cfg: this.o.cfg,
+                        redactContent: !!this.o.redactContent,
+                    });
+                    return reply("host.gentle_bots.result", res);
                 }
                 default:
                     return;

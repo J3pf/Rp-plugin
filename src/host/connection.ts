@@ -9,6 +9,7 @@ import type { HostManager } from "./manager.ts";
 import { HostError, listDirs, validateSessionId } from "./validate.ts";
 import { exportHostFile, type ExportHostFileOptions, type HostFileExportResult } from "./file-export.ts";
 import { listHostFiles, readHostFile } from "./files.ts";
+import { handleHostGentleBots, handleHostGentleSessions } from "./gentle-shell-server.ts";
 import { queryHostMemory } from "./memory.ts";
 import { createWorkspaceDiscoverer } from "./workspaces.ts";
 import { cleanupHostWorktree, gitDiff, gitDiscard } from "./git.ts";
@@ -574,6 +575,20 @@ export class HostConnection {
             force: d.force === true,
           });
           return reply("host.worktree.remove.result", res);
+        }
+        case "host.gentle_sessions": {
+          const res = await handleHostGentleSessions(d, {
+            cfg: this.o.cfg,
+            redactContent: !!this.o.redactContent,
+          });
+          return reply("host.gentle_sessions.result", res);
+        }
+        case "host.gentle_bots": {
+          const res = await handleHostGentleBots(d, {
+            cfg: this.o.cfg,
+            redactContent: !!this.o.redactContent,
+          });
+          return reply("host.gentle_bots.result", res);
         }
         default:
           return;
