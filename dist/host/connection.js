@@ -21,7 +21,7 @@ const TUNNEL_WS_HIGH_WATER_BYTES = 1 * 1024 * 1024;
 const TUNNEL_BACKPRESSURE_POLL_MS = 15;
 const TUNNEL_BACKPRESSURE_MAX_WAIT_MS = 5_000;
 const STOP_TERMINATE_FALLBACK_MS = 500;
-function quotaSemanticSignature(quotas) {
+export function quotaSemanticSignature(quotas) {
     return JSON.stringify(quotas.map((q) => ({
         family: q.family,
         label: q.label,
@@ -30,6 +30,12 @@ function quotaSemanticSignature(quotas) {
         notConfigured: q.notConfigured ?? false,
         error: q.error ?? null,
         primaryWindowId: q.primaryWindowId ?? null,
+        recommended: q.recommended ?? false,
+        recommendedReason: q.recommendedReason ?? null,
+        resetCredits: q.resetCredits ?? null,
+        incident: q.incident ?? null,
+        provenance: q.provenance ?? null,
+        spend: q.spend ? { used: q.spend.used, limit: q.spend.limit ?? null, currency: q.spend.currency ?? null } : null,
         windows: (q.windows ?? []).map((w) => ({
             id: w.id,
             label: w.label ?? null,
@@ -37,6 +43,10 @@ function quotaSemanticSignature(quotas) {
             remainingPercent: Math.round(w.remainingPercent * 10) / 10,
             resetsAt: w.resetsAt ?? null,
             note: w.note ?? null,
+            sparkline: w.sparkline ?? null,
+            burnPctPerHour: w.burnPctPerHour ?? null,
+            paceStatus: w.paceStatus ?? null,
+            runsOutInSec: w.runsOutInSec ?? null,
         })),
     })));
 }

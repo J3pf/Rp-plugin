@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import type { MachineQuota, QuotaWindow } from "../shared/protocol.ts";
+import type { MachineQuota, QuotaPaceStatus, QuotaProvenance, QuotaSpend, QuotaWindow } from "../shared/protocol.ts";
 import { errMsg } from "../shared/util.ts";
 import { run as realRun, type Runner } from "./runner.ts";
 import { splitCommand } from "./validate.ts";
@@ -39,37 +39,64 @@ function parseOptStr(val: unknown): string | null {
   return typeof val === "string" ? val : null;
 }
 
-function formatCompactDuration(totalSec: number): string {
-  const sec = Math.max(60, Math.round(totalSec));
-  const days = Math.floor(sec / 86400);
-  const hours = Math.floor((sec % 86400) / 3600);
-  const mins = Math.floor((sec % 3600) / 60);
-  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
-  if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
-  return `${Math.max(1, mins)}m`;
-}
-
-function joinNotes(parts: Array<string | null | undefined>): string | null {
-  const filtered = parts.map((p) => (typeof p === "string" ? p.trim() : "")).filter((p) => p.length > 0);
-  return filtered.length > 0 ? filtered.join(" · ") : null;
-}
-
-function formatPaceNote(pace: unknown): string | null {
+function parsePaceStatus(pace: unknown): QuotaPaceStatus | null {
   if (!pace || typeof pace !== "object") return null;
-  const p = pace as Record<string, unknown>;
-  if (p.status !== "deficit") return null;
-  const runsOutInSec = parseNum(p.runsOutInSec, NaN);
-  if (!Number.isFinite(runsOutInSec) || runsOutInSec <= 0) return null;
-  return `Runs out in ${formatCompactDuration(runsOutInSec)}`;
+  const status = (pace as Record<string, unknown>).status;
+  if (status === "reserve" || status === "on-pace" || status === "deficit") return status;
+  return null;
 }
 
-function formatIncidentNote(incident: unknown): string | null {
+function parseProvenance(val: unknown): QuotaProvenance | null {
+  if (val === "live-api" || val === "cli-usage" || val === "statusline" || val === "sticky-cache") return val;
+  return null;
+}
+
+function parseQuotaSpend(extraUsage: unknown, spend: unknown): QuotaSpend | null {
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  const fromShape = (raw: unknown, usedKey: string, limitKey: string): QuotaSpend | null => {
+    if (!raw || typeof raw !== "object") return null;
+    const obj = raw as Record<string, unknown>;
+    const used = parseNum(obj[usedKey], NaN);
+    const limitRaw = parseNum(obj[limitKey], NaN);
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? round2(limitRaw) : null;
+    if (!Number.isFinite(used) || used < 0) return null;
+    if (used === 0 && limit === null) return null;
+    const currency = parseOptStr(obj.currency)?.trim() || null;
+    const out: QuotaSpend = { used: round2(used) };
+    if (limit !== null) out.limit = limit;
+    if (currency !== null) out.currency = currency;
+    return out;
+  };
+  return fromShape(extraUsage, "used", "limit") ?? fromShape(spend, "amount", "cap");
+}
+
+function parseRunsOutInSec(pace: unknown): number | null {
+  if (!pace || typeof pace !== "object") return null;
+  const runsOutInSec = parseOptInt((pace as Record<string, unknown>).runsOutInSec);
+  return runsOutInSec !== null && runsOutInSec > 0 ? runsOutInSec : null;
+}
+
+function parseOptFinitePositive(val: unknown): number | null {
+  if (val === null || val === undefined) return null;
+  const n = parseNum(val, NaN);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const rounded = Math.round(n * 10) / 10;
+  return rounded > 0 ? rounded : null;
+}
+
+function parseResetCreditsAvailable(raw: unknown): number | null {
+  if (!raw || typeof raw !== "object") return null;
+  const available = parseNum((raw as Record<string, unknown>).available, NaN);
+  return Number.isFinite(available) && available > 0 ? available : null;
+}
+
+function parseIncidentText(incident: unknown): string | null {
   if (!incident || typeof incident !== "object") return null;
   const inc = incident as Record<string, unknown>;
-  const desc = parseOptStr(inc.description);
-  const indicator = parseOptStr(inc.indicator);
-  if (desc) return `Incident: ${desc}`;
-  if (indicator && indicator !== "none") return `Incident: ${indicator}`;
+  const desc = parseOptStr(inc.description)?.trim();
+  if (desc) return desc;
+  const indicator = parseOptStr(inc.indicator)?.trim();
+  if (indicator && indicator !== "none") return indicator;
   return null;
 }
 
@@ -89,15 +116,44 @@ export function mapPiquotaJsonToMachineQuotas(raw: unknown): MachineQuota[] {
   if (!data || typeof data !== "object") return [];
 
   const providers = Array.isArray(data.providers) ? data.providers : [];
+  const recommendedBest =
+    data.recommended && typeof data.recommended === "object" && data.recommended.best && typeof data.recommended.best === "object"
+      ? (data.recommended.best as Record<string, unknown>)
+      : null;
+  const recFamily = parseOptStr(recommendedBest?.family);
+  const recLabel = parseOptStr(recommendedBest?.label);
+  const recSourceKind = parseOptStr(recommendedBest?.sourceKind);
+  const recReason = parseOptStr(recommendedBest?.reason)?.trim() || null;
+  let recommendedAssigned = false;
+
   const result: MachineQuota[] = [];
 
   for (const p of providers) {
     if (!p || typeof p !== "object" || typeof p.family !== "string" || !p.family) continue;
 
+    const ok = typeof p.ok === "boolean" ? p.ok : true;
+    const notConfigured = typeof p.notConfigured === "boolean" ? p.notConfigured : false;
     const primaryWindowId = parseOptStr(p.primaryWindowId);
-    const staleAgeSec = parseNum(p.staleAgeSec, NaN);
-    const staleNote = Number.isFinite(staleAgeSec) && staleAgeSec >= 60 ? `Cached ${formatCompactDuration(staleAgeSec)}` : null;
-    const incidentNote = formatIncidentNote(p.providerIncident);
+    const staleAgeRaw = parseOptInt(p.staleAgeSec);
+    const staleAgeSec = staleAgeRaw !== null && staleAgeRaw >= 60 ? staleAgeRaw : null;
+    const incidentText = parseIncidentText(p.providerIncident);
+    const resetCredits = parseResetCreditsAvailable(p.resetCredits);
+    const provenance = parseProvenance(p.provenance);
+    const spend = parseQuotaSpend(p.extraUsage, p.spend);
+
+    const providerLabel = typeof p.label === "string" && p.label ? p.label : String(p.family);
+    const providerSourceKind = parseOptStr(p.sourceKind);
+    const matchesRecommended =
+      !recommendedAssigned &&
+      ok &&
+      !notConfigured &&
+      recFamily !== null &&
+      String(p.family) === recFamily &&
+      (recSourceKind === null || providerSourceKind === recSourceKind) &&
+      (recLabel === null || providerLabel === recLabel);
+    if (matchesRecommended) {
+      recommendedAssigned = true;
+    }
 
     const windows: QuotaWindow[] = [];
     if (Array.isArray(p.windows)) {
@@ -116,45 +172,60 @@ export function mapPiquotaJsonToMachineQuotas(raw: unknown): MachineQuota[] {
           : Number.isFinite(rawUsed)
             ? clampPct(100 - rawUsed)
             : 100;
-        const baseNote = parseOptStr(w.note);
-        const paceNote = formatPaceNote(w.pace);
-        windows.push({
+        const sparkline = parseOptStr(w.sparkline)?.trim() || null;
+        const burnPctPerHour = parseOptFinitePositive(w.recentBurnPctPerHour);
+        const paceStatus = parsePaceStatus(w.pace);
+        const runsOutInSec = parseRunsOutInSec(w.pace);
+        const win: QuotaWindow = {
           id: String(w.id),
           label: parseOptStr(w.label),
           usedPercent,
           remainingPercent,
           resetsAt: parseOptStr(w.resetsAt),
           resetsInSec: parseOptInt(w.resetsInSec),
-          note: joinNotes([baseNote, paceNote]),
-        });
+          note: parseOptStr(w.note),
+        };
+        if (sparkline !== null) win.sparkline = sparkline;
+        if (burnPctPerHour !== null) win.burnPctPerHour = burnPctPerHour;
+        if (paceStatus !== null) win.paceStatus = paceStatus;
+        if (runsOutInSec !== null) win.runsOutInSec = runsOutInSec;
+        windows.push(win);
       }
     }
 
-    if (windows.length > 0 && (staleNote || incidentNote)) {
-      const primaryIdx = primaryWindowId ? windows.findIndex((w) => w.id === primaryWindowId) : -1;
-      const targetIdx = primaryIdx >= 0 ? primaryIdx : 0;
-      const target = windows[targetIdx]!;
-      windows[targetIdx] = {
-        ...target,
-        note: joinNotes([target.note, staleNote, incidentNote]),
-      };
-    }
-
-    const ok = typeof p.ok === "boolean" ? p.ok : true;
     const rawError = parseOptStr(p.error);
-    const error = !ok ? joinNotes([rawError, incidentNote]) : rawError;
+    const error = !ok ? rawError ?? incidentText : rawError;
 
-    result.push({
+    const entry: MachineQuota = {
       family: String(p.family),
-      label: typeof p.label === "string" && p.label ? p.label : String(p.family),
+      label: providerLabel,
       plan: parseOptStr(p.plan),
       ok,
-      notConfigured: typeof p.notConfigured === "boolean" ? p.notConfigured : false,
+      notConfigured,
       error,
       primaryWindowId,
       windows,
       updatedAt: parseOptStr(p.updatedAt) ?? parseOptStr(data.generatedAt) ?? null,
-    });
+    };
+    if (matchesRecommended) {
+      entry.recommended = true;
+      if (recReason) entry.recommendedReason = recReason;
+    }
+    if (resetCredits !== null) entry.resetCredits = resetCredits;
+    if (staleAgeSec !== null) entry.staleAgeSec = staleAgeSec;
+    if (incidentText !== null) entry.incident = incidentText;
+    if (provenance !== null) entry.provenance = provenance;
+    if (spend !== null) entry.spend = spend;
+    result.push(entry);
+  }
+
+  // Fallback if recommended.best didn't match label/sourceKind exactly: match first healthy provider of recFamily.
+  if (!recommendedAssigned && recFamily !== null) {
+    const fallback = result.find((entry) => entry.family === recFamily && entry.ok && !entry.notConfigured);
+    if (fallback) {
+      fallback.recommended = true;
+      if (recReason) fallback.recommendedReason = recReason;
+    }
   }
 
   return result;

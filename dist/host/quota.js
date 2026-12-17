@@ -25,42 +25,73 @@ function parseOptInt(val) {
 function parseOptStr(val) {
     return typeof val === "string" ? val : null;
 }
-function formatCompactDuration(totalSec) {
-    const sec = Math.max(60, Math.round(totalSec));
-    const days = Math.floor(sec / 86400);
-    const hours = Math.floor((sec % 86400) / 3600);
-    const mins = Math.floor((sec % 3600) / 60);
-    if (days > 0)
-        return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
-    if (hours > 0)
-        return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
-    return `${Math.max(1, mins)}m`;
-}
-function joinNotes(parts) {
-    const filtered = parts.map((p) => (typeof p === "string" ? p.trim() : "")).filter((p) => p.length > 0);
-    return filtered.length > 0 ? filtered.join(" · ") : null;
-}
-function formatPaceNote(pace) {
+function parsePaceStatus(pace) {
     if (!pace || typeof pace !== "object")
         return null;
-    const p = pace;
-    if (p.status !== "deficit")
-        return null;
-    const runsOutInSec = parseNum(p.runsOutInSec, NaN);
-    if (!Number.isFinite(runsOutInSec) || runsOutInSec <= 0)
-        return null;
-    return `Runs out in ${formatCompactDuration(runsOutInSec)}`;
+    const status = pace.status;
+    if (status === "reserve" || status === "on-pace" || status === "deficit")
+        return status;
+    return null;
 }
-function formatIncidentNote(incident) {
+function parseProvenance(val) {
+    if (val === "live-api" || val === "cli-usage" || val === "statusline" || val === "sticky-cache")
+        return val;
+    return null;
+}
+function parseQuotaSpend(extraUsage, spend) {
+    const round2 = (n) => Math.round(n * 100) / 100;
+    const fromShape = (raw, usedKey, limitKey) => {
+        if (!raw || typeof raw !== "object")
+            return null;
+        const obj = raw;
+        const used = parseNum(obj[usedKey], NaN);
+        const limitRaw = parseNum(obj[limitKey], NaN);
+        const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? round2(limitRaw) : null;
+        if (!Number.isFinite(used) || used < 0)
+            return null;
+        if (used === 0 && limit === null)
+            return null;
+        const currency = parseOptStr(obj.currency)?.trim() || null;
+        const out = { used: round2(used) };
+        if (limit !== null)
+            out.limit = limit;
+        if (currency !== null)
+            out.currency = currency;
+        return out;
+    };
+    return fromShape(extraUsage, "used", "limit") ?? fromShape(spend, "amount", "cap");
+}
+function parseRunsOutInSec(pace) {
+    if (!pace || typeof pace !== "object")
+        return null;
+    const runsOutInSec = parseOptInt(pace.runsOutInSec);
+    return runsOutInSec !== null && runsOutInSec > 0 ? runsOutInSec : null;
+}
+function parseOptFinitePositive(val) {
+    if (val === null || val === undefined)
+        return null;
+    const n = parseNum(val, NaN);
+    if (!Number.isFinite(n) || n <= 0)
+        return null;
+    const rounded = Math.round(n * 10) / 10;
+    return rounded > 0 ? rounded : null;
+}
+function parseResetCreditsAvailable(raw) {
+    if (!raw || typeof raw !== "object")
+        return null;
+    const available = parseNum(raw.available, NaN);
+    return Number.isFinite(available) && available > 0 ? available : null;
+}
+function parseIncidentText(incident) {
     if (!incident || typeof incident !== "object")
         return null;
     const inc = incident;
-    const desc = parseOptStr(inc.description);
-    const indicator = parseOptStr(inc.indicator);
+    const desc = parseOptStr(inc.description)?.trim();
     if (desc)
-        return `Incident: ${desc}`;
+        return desc;
+    const indicator = parseOptStr(inc.indicator)?.trim();
     if (indicator && indicator !== "none")
-        return `Incident: ${indicator}`;
+        return indicator;
     return null;
 }
 /**
@@ -80,14 +111,39 @@ export function mapPiquotaJsonToMachineQuotas(raw) {
     if (!data || typeof data !== "object")
         return [];
     const providers = Array.isArray(data.providers) ? data.providers : [];
+    const recommendedBest = data.recommended && typeof data.recommended === "object" && data.recommended.best && typeof data.recommended.best === "object"
+        ? data.recommended.best
+        : null;
+    const recFamily = parseOptStr(recommendedBest?.family);
+    const recLabel = parseOptStr(recommendedBest?.label);
+    const recSourceKind = parseOptStr(recommendedBest?.sourceKind);
+    const recReason = parseOptStr(recommendedBest?.reason)?.trim() || null;
+    let recommendedAssigned = false;
     const result = [];
     for (const p of providers) {
         if (!p || typeof p !== "object" || typeof p.family !== "string" || !p.family)
             continue;
+        const ok = typeof p.ok === "boolean" ? p.ok : true;
+        const notConfigured = typeof p.notConfigured === "boolean" ? p.notConfigured : false;
         const primaryWindowId = parseOptStr(p.primaryWindowId);
-        const staleAgeSec = parseNum(p.staleAgeSec, NaN);
-        const staleNote = Number.isFinite(staleAgeSec) && staleAgeSec >= 60 ? `Cached ${formatCompactDuration(staleAgeSec)}` : null;
-        const incidentNote = formatIncidentNote(p.providerIncident);
+        const staleAgeRaw = parseOptInt(p.staleAgeSec);
+        const staleAgeSec = staleAgeRaw !== null && staleAgeRaw >= 60 ? staleAgeRaw : null;
+        const incidentText = parseIncidentText(p.providerIncident);
+        const resetCredits = parseResetCreditsAvailable(p.resetCredits);
+        const provenance = parseProvenance(p.provenance);
+        const spend = parseQuotaSpend(p.extraUsage, p.spend);
+        const providerLabel = typeof p.label === "string" && p.label ? p.label : String(p.family);
+        const providerSourceKind = parseOptStr(p.sourceKind);
+        const matchesRecommended = !recommendedAssigned &&
+            ok &&
+            !notConfigured &&
+            recFamily !== null &&
+            String(p.family) === recFamily &&
+            (recSourceKind === null || providerSourceKind === recSourceKind) &&
+            (recLabel === null || providerLabel === recLabel);
+        if (matchesRecommended) {
+            recommendedAssigned = true;
+        }
         const windows = [];
         if (Array.isArray(p.windows)) {
             const clampPct = (n) => Math.min(100, Math.max(0, n));
@@ -106,42 +162,68 @@ export function mapPiquotaJsonToMachineQuotas(raw) {
                     : Number.isFinite(rawUsed)
                         ? clampPct(100 - rawUsed)
                         : 100;
-                const baseNote = parseOptStr(w.note);
-                const paceNote = formatPaceNote(w.pace);
-                windows.push({
+                const sparkline = parseOptStr(w.sparkline)?.trim() || null;
+                const burnPctPerHour = parseOptFinitePositive(w.recentBurnPctPerHour);
+                const paceStatus = parsePaceStatus(w.pace);
+                const runsOutInSec = parseRunsOutInSec(w.pace);
+                const win = {
                     id: String(w.id),
                     label: parseOptStr(w.label),
                     usedPercent,
                     remainingPercent,
                     resetsAt: parseOptStr(w.resetsAt),
                     resetsInSec: parseOptInt(w.resetsInSec),
-                    note: joinNotes([baseNote, paceNote]),
-                });
+                    note: parseOptStr(w.note),
+                };
+                if (sparkline !== null)
+                    win.sparkline = sparkline;
+                if (burnPctPerHour !== null)
+                    win.burnPctPerHour = burnPctPerHour;
+                if (paceStatus !== null)
+                    win.paceStatus = paceStatus;
+                if (runsOutInSec !== null)
+                    win.runsOutInSec = runsOutInSec;
+                windows.push(win);
             }
         }
-        if (windows.length > 0 && (staleNote || incidentNote)) {
-            const primaryIdx = primaryWindowId ? windows.findIndex((w) => w.id === primaryWindowId) : -1;
-            const targetIdx = primaryIdx >= 0 ? primaryIdx : 0;
-            const target = windows[targetIdx];
-            windows[targetIdx] = {
-                ...target,
-                note: joinNotes([target.note, staleNote, incidentNote]),
-            };
-        }
-        const ok = typeof p.ok === "boolean" ? p.ok : true;
         const rawError = parseOptStr(p.error);
-        const error = !ok ? joinNotes([rawError, incidentNote]) : rawError;
-        result.push({
+        const error = !ok ? rawError ?? incidentText : rawError;
+        const entry = {
             family: String(p.family),
-            label: typeof p.label === "string" && p.label ? p.label : String(p.family),
+            label: providerLabel,
             plan: parseOptStr(p.plan),
             ok,
-            notConfigured: typeof p.notConfigured === "boolean" ? p.notConfigured : false,
+            notConfigured,
             error,
             primaryWindowId,
             windows,
             updatedAt: parseOptStr(p.updatedAt) ?? parseOptStr(data.generatedAt) ?? null,
-        });
+        };
+        if (matchesRecommended) {
+            entry.recommended = true;
+            if (recReason)
+                entry.recommendedReason = recReason;
+        }
+        if (resetCredits !== null)
+            entry.resetCredits = resetCredits;
+        if (staleAgeSec !== null)
+            entry.staleAgeSec = staleAgeSec;
+        if (incidentText !== null)
+            entry.incident = incidentText;
+        if (provenance !== null)
+            entry.provenance = provenance;
+        if (spend !== null)
+            entry.spend = spend;
+        result.push(entry);
+    }
+    // Fallback if recommended.best didn't match label/sourceKind exactly: match first healthy provider of recFamily.
+    if (!recommendedAssigned && recFamily !== null) {
+        const fallback = result.find((entry) => entry.family === recFamily && entry.ok && !entry.notConfigured);
+        if (fallback) {
+            fallback.recommended = true;
+            if (recReason)
+                fallback.recommendedReason = recReason;
+        }
     }
     return result;
 }

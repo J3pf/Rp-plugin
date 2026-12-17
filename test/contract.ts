@@ -29,6 +29,16 @@ const promptKind = oneOf("confirm", "select", "input", "questionnaire");
 const category = oneOf("permission", "question", "dialog");
 const danger = oneOf("low", "medium", "high");
 
+const paceStatus = oneOf("reserve", "on-pace", "deficit");
+const quotaProvenance = oneOf("live-api", "cli-usage", "statusline", "sticky-cache");
+const optNullable = (rule: Rule): Rule => (v) => v === undefined || v === null || rule(v);
+const isQuotaSpend = (s: unknown) =>
+  isObj(s) &&
+  typeof s.used === "number" &&
+  Number.isFinite(s.used) &&
+  optNullable((v) => typeof v === "number" && Number.isFinite(v))(s.limit) &&
+  optNullable((v) => typeof v === "string")(s.currency);
+
 export const isQuotaWindow = (w: unknown) =>
   isObj(w) &&
   isStr(w.id) &&
@@ -37,7 +47,11 @@ export const isQuotaWindow = (w: unknown) =>
   isNum(w.remainingPercent) &&
   nullable((v) => typeof v === "string")(w.resetsAt) &&
   nullable((v) => typeof v === "number")(w.resetsInSec) &&
-  nullable((v) => typeof v === "string")(w.note);
+  nullable((v) => typeof v === "string")(w.note) &&
+  optNullable((v) => typeof v === "string")(w.sparkline) &&
+  optNullable((v) => typeof v === "number" && Number.isFinite(v))(w.burnPctPerHour) &&
+  optNullable(paceStatus)(w.paceStatus) &&
+  optNullable((v) => typeof v === "number" && Number.isInteger(v))(w.runsOutInSec);
 
 export const isMachineQuota = (q: unknown) =>
   isObj(q) &&
@@ -49,7 +63,14 @@ export const isMachineQuota = (q: unknown) =>
   nullable((v) => typeof v === "string")(q.primaryWindowId) &&
   Array.isArray(q.windows) &&
   q.windows.every(isQuotaWindow) &&
-  nullable((v) => typeof v === "string")(q.updatedAt);
+  nullable((v) => typeof v === "string")(q.updatedAt) &&
+  (q.recommended === undefined || isBool(q.recommended)) &&
+  optNullable((v) => typeof v === "string")(q.recommendedReason) &&
+  optNullable((v) => typeof v === "number" && Number.isFinite(v))(q.resetCredits) &&
+  optNullable((v) => typeof v === "number" && Number.isInteger(v))(q.staleAgeSec) &&
+  optNullable((v) => typeof v === "string")(q.incident) &&
+  optNullable(quotaProvenance)(q.provenance) &&
+  optNullable(isQuotaSpend)(q.spend);
 
 export const isCommEvent = (v: unknown) =>
   isObj(v) &&

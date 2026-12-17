@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { quotaSemanticSignature } from "../src/host/connection.ts";
 import { bundledPiquotaScript, mapPiquotaJsonToMachineQuotas, piquotaScriptCandidates, QuotaCollector } from "../src/host/quota.ts";
 import { run } from "../src/host/runner.ts";
 import type { Runner } from "../src/host/runner.ts";
@@ -343,13 +344,24 @@ describe("piquota not on PATH (service environment)", () => {
     ]);
   });
 
-  it("maps piquota v0.16 pace deficit, staleAgeSec, and providerIncident into window notes and errors", () => {
+  it("maps piquota v0.17 telemetry (sparkline, burn rate, pace, recommended, resetCredits, staleAgeSec, incident)", () => {
     const quotas = mapPiquotaJsonToMachineQuotas({
       generatedAt: "2026-12-16T12:00:00Z",
+      recommended: {
+        best: {
+          family: "claude",
+          label: "Claude",
+          sourceKind: "pi",
+          reason: "70% left · on-pace",
+        },
+      },
       providers: [
         {
           family: "claude",
           label: "Claude",
+          sourceKind: "pi",
+          provenance: "live-api",
+          extraUsage: { used: 4.236, limit: 20, currency: "USD" },
           ok: true,
           primaryWindowId: "weekly",
           staleAgeSec: 720,
@@ -360,6 +372,8 @@ describe("piquota not on PATH (service environment)", () => {
               label: "5h",
               usedPercent: 30,
               remainingPercent: 70,
+              sparkline: "▁▂▃▄",
+              recentBurnPctPerHour: 12.44,
               pace: { status: "on-pace", runsOutInSec: null },
             },
             {
@@ -367,6 +381,8 @@ describe("piquota not on PATH (service environment)", () => {
               label: "Weekly",
               usedPercent: 54,
               remainingPercent: 46,
+              sparkline: "▂▃▄▅▆",
+              recentBurnPctPerHour: 2.1,
               pace: { status: "deficit", runsOutInSec: 205200 },
             },
           ],
@@ -374,8 +390,11 @@ describe("piquota not on PATH (service environment)", () => {
         {
           family: "codex",
           label: "Codex",
+          provenance: "sticky-cache",
+          spend: { amount: 12.5, cap: 50, currency: "USD" },
           ok: false,
           error: "HTTP 503",
+          resetCredits: { available: 2, nextExpiresAt: "2026-12-20T00:00:00Z" },
           providerIncident: { indicator: "major", description: "API outage" },
           windows: [],
         },
@@ -383,10 +402,104 @@ describe("piquota not on PATH (service environment)", () => {
     });
     expect(quotas).toHaveLength(2);
     const claude = quotas[0]!;
+    expect(claude.recommended).toBe(true);
+    expect(claude.recommendedReason).toBe("70% left · on-pace");
+    expect(claude.staleAgeSec).toBe(720);
+    expect(claude.incident).toBe("Elevated API errors");
+    expect(claude.provenance).toBe("live-api");
+    expect(claude.spend).toEqual({ used: 4.24, limit: 20, currency: "USD" });
     expect(claude.windows[0]!.note).toBeNull();
-    expect(claude.windows[1]!.note).toBe("Runs out in 2d 9h · Cached 12m · Incident: Elevated API errors");
+    expect(claude.windows[0]!.sparkline).toBe("▁▂▃▄");
+    expect(claude.windows[0]!.burnPctPerHour).toBe(12.4);
+    expect(claude.windows[0]!.paceStatus).toBe("on-pace");
+    expect(claude.windows[0]!.runsOutInSec).toBeUndefined();
+    // Window note stays pure (no concatenated legacy telemetry strings)
+    expect(claude.windows[1]!.note).toBeNull();
+    expect(claude.windows[1]!.sparkline).toBe("▂▃▄▅▆");
+    expect(claude.windows[1]!.burnPctPerHour).toBe(2.1);
+    expect(claude.windows[1]!.paceStatus).toBe("deficit");
+    expect(claude.windows[1]!.runsOutInSec).toBe(205200);
     const codex = quotas[1]!;
-    expect(codex.error).toBe("HTTP 503 · Incident: API outage");
+    expect(codex.recommended).toBeUndefined();
+    expect(codex.resetCredits).toBe(2);
+    expect(codex.incident).toBe("API outage");
+    expect(codex.provenance).toBe("sticky-cache");
+    expect(codex.spend).toEqual({ used: 12.5, limit: 50, currency: "USD" });
+    expect(codex.error).toBe("HTTP 503");
+  });
+
+  it("tie-breaks multi-source recommended.best strictly by sourceKind + label + healthy status and filters edge values", () => {
+    const quotas = mapPiquotaJsonToMachineQuotas({
+      generatedAt: "2026-12-16T12:00:00Z",
+      recommended: {
+        best: {
+          family: "claude",
+          label: "Claude (Pi)",
+          sourceKind: "pi",
+          reason: "88% left · reserve pace",
+        },
+      },
+      providers: [
+        {
+          family: "claude",
+          label: "Claude (Pi)",
+          sourceKind: "claude-code",
+          ok: false,
+          error: "token expired",
+          staleAgeSec: 30,
+          resetCredits: { available: 0 },
+          windows: [],
+        },
+        {
+          family: "claude",
+          label: "Claude (Pi)",
+          sourceKind: "pi",
+          ok: true,
+          primaryWindowId: "5h",
+          windows: [
+            {
+              id: "5h",
+              label: "5h",
+              usedPercent: 12,
+              remainingPercent: 88,
+              sparkline: "   ",
+              recentBurnPctPerHour: 0.01,
+              pace: { status: "bogus", runsOutInSec: -5 },
+            },
+          ],
+        },
+      ],
+    });
+    expect(quotas).toHaveLength(2);
+    expect(quotas[0]!.recommended).toBeUndefined();
+    expect(quotas[0]!.staleAgeSec).toBeUndefined();
+    expect(quotas[0]!.resetCredits).toBeUndefined();
+    expect(quotas[1]!.recommended).toBe(true);
+    expect(quotas[1]!.recommendedReason).toBe("88% left · reserve pace");
+    expect(quotas[1]!.windows[0]!.sparkline).toBeUndefined();
+    expect(quotas[1]!.windows[0]!.burnPctPerHour).toBeUndefined();
+    expect(quotas[1]!.windows[0]!.paceStatus).toBeUndefined();
+    expect(quotas[1]!.windows[0]!.runsOutInSec).toBeUndefined();
+  });
+
+  it("quotaSemanticSignature detects v0.17 telemetry-only changes (recommended, sparkline, burn rate, credits, pace)", () => {
+    const base = mapPiquotaJsonToMachineQuotas({
+      providers: [
+        {
+          family: "codex",
+          label: "Codex",
+          ok: true,
+          primaryWindowId: "5h",
+          windows: [{ id: "5h", label: "5h", usedPercent: 30, remainingPercent: 70, sparkline: "▁▂", recentBurnPctPerHour: 4.0, pace: { status: "on-pace" } }],
+        },
+      ],
+    });
+    const withRec = [{ ...base[0]!, recommended: true, recommendedReason: "70% left" }];
+    const withCredits = [{ ...base[0]!, resetCredits: 2 }];
+    const withSpark = [{ ...base[0]!, windows: [{ ...base[0]!.windows[0]!, sparkline: "▁▂▃▄", burnPctPerHour: 8.5, paceStatus: "reserve" as const }] }];
+    expect(quotaSemanticSignature(withRec)).not.toBe(quotaSemanticSignature(base));
+    expect(quotaSemanticSignature(withCredits)).not.toBe(quotaSemanticSignature(base));
+    expect(quotaSemanticSignature(withSpark)).not.toBe(quotaSemanticSignature(base));
   });
 
   it("stays graceful when no fallback script exists", async () => {
@@ -425,6 +538,6 @@ describe("piquota not on PATH (service environment)", () => {
     expect(fs.existsSync(bundled!)).toBe(true);
     const res = await run(process.execPath, [bundled!, "--version"], { timeoutMs: 10_000 });
     expect(res.code).toBe(0);
-    expect(res.stdout.trim()).toMatch(/^piquota 0\.16\./);
+    expect(res.stdout.trim()).toMatch(/^piquota 0\.17\./);
   });
 });

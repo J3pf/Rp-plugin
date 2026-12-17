@@ -454,6 +454,15 @@ export interface AgentDevicesUpdateBody {
   devices: AgentDeviceEntry[];
 }
 
+export type QuotaPaceStatus = "reserve" | "on-pace" | "deficit";
+export type QuotaProvenance = "live-api" | "cli-usage" | "statusline" | "sticky-cache";
+
+export interface QuotaSpend {
+  used: number;
+  limit?: number | null;
+  currency?: string | null;
+}
+
 export interface QuotaWindow {
   id: string;
   label: string | null;
@@ -462,6 +471,10 @@ export interface QuotaWindow {
   resetsAt: string | null;
   resetsInSec: number | null;
   note: string | null;
+  sparkline?: string | null;
+  burnPctPerHour?: number | null;
+  paceStatus?: QuotaPaceStatus | null;
+  runsOutInSec?: number | null;
 }
 
 export interface MachineQuota {
@@ -474,6 +487,13 @@ export interface MachineQuota {
   primaryWindowId: string | null;
   windows: QuotaWindow[];
   updatedAt: string | null;
+  recommended?: boolean;
+  recommendedReason?: string | null;
+  resetCredits?: number | null;
+  staleAgeSec?: number | null;
+  incident?: string | null;
+  provenance?: QuotaProvenance | null;
+  spend?: QuotaSpend | null;
 }
 
 export interface HostHelloBody {
