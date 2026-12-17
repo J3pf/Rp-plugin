@@ -89,20 +89,38 @@ async function sendGentleServerFrame(
 
   return new Promise((resolve, reject) => {
     let settled = false;
+    let exited = false;
     let buf = "";
     let stderrTail = "";
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
 
     const cleanup = () => {
       clearTimeout(timer);
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
       try {
         child.stdin?.end();
       } catch {
         /* ignore */
       }
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        /* ignore */
+      if (!exited) {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          /* ignore */
+        }
+        killTimer = setTimeout(() => {
+          if (!exited) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              /* ignore */
+            }
+          }
+        }, 500);
+        killTimer.unref?.();
       }
     };
 
@@ -121,11 +139,20 @@ async function sendGentleServerFrame(
 
     child.on("error", (err: Error) => done(err));
     child.on("exit", (code) => {
+      exited = true;
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
       if (!settled) {
         const detail = stderrTail.trim();
         done(new Error(detail || `gentle-shell-server exited (${code ?? "unknown"})`));
       }
     });
+
+    child.stdin?.on("error", (err: Error) => done(err));
+    child.stdout?.on("error", (err: Error) => done(err));
+    child.stderr?.on("error", (err: Error) => done(err));
 
     child.stderr?.on("data", (chunk: Buffer | string) => {
       stderrTail = (stderrTail + String(chunk)).slice(-512);
@@ -181,7 +208,7 @@ function mapSessionItem(raw: Record<string, any>, redact: boolean): HostGentleSe
   return {
     id: raw.id.slice(0, 256),
     title: redact ? "Redacted session" : String(raw.title ?? raw.id).slice(0, 256),
-    cwd: typeof raw.cwd === "string" ? raw.cwd.slice(0, 1024) : null,
+    cwd: !redact && typeof raw.cwd === "string" ? raw.cwd.slice(0, 1024) : null,
     state: typeof raw.state === "string" ? raw.state.slice(0, 32) : null,
     ...(typeof raw.since === "number" && Number.isFinite(raw.since) ? { since: raw.since } : {}),
     error: !redact && typeof raw.error === "string" ? raw.error.slice(0, 500) : null,
@@ -205,6 +232,7 @@ export async function handleHostGentleSessions(
           ? res.sessions
               .map((item: unknown) => mapSessionItem(item as Record<string, any>, redact))
               .filter((s: HostGentleSessionItem | null): s is HostGentleSessionItem => s !== null)
+              .slice(0, 200)
           : [];
         return { available: true, ok: true, action, sessions };
       }
@@ -228,6 +256,7 @@ export async function handleHostGentleSessions(
           ? res.sessions
               .map((item: unknown) => mapSessionItem(item as Record<string, any>, redact))
               .filter((s: HostGentleSessionItem | null): s is HostGentleSessionItem => s !== null)
+              .slice(0, 200)
           : undefined;
         return { available: true, ok: true, action, sessionId, ...(sessions ? { sessions } : {}) };
       }
@@ -261,7 +290,11 @@ export async function handleHostGentleSessions(
       available: true,
       ok: false,
       action,
-      error: err instanceof Error ? err.message.slice(0, 500) : "error comunicando con gentle-shell-server",
+      error: opts.redactContent
+        ? "error comunicando con gentle-shell-server"
+        : err instanceof Error
+          ? err.message.slice(0, 500)
+          : "error comunicando con gentle-shell-server",
     };
   }
 }
@@ -328,7 +361,10 @@ export async function handleHostGentleBots(
       case "list": {
         const res = await sendGentleServerFrame({ type: "bot_list", id: reqId }, (m) => m.type === "bots" && m.id === reqId, opts);
         const bots = Array.isArray(res.bots)
-          ? res.bots.map((b: unknown) => mapBot(b as Record<string, any>)).filter((b: HostGentleBot | null): b is HostGentleBot => b !== null)
+          ? res.bots
+              .map((b: unknown) => mapBot(b as Record<string, any>))
+              .filter((b: HostGentleBot | null): b is HostGentleBot => b !== null)
+              .slice(0, 100)
           : [];
         return { available: true, ok: true, action, bots };
       }
@@ -371,6 +407,7 @@ export async function handleHostGentleBots(
                 return mapAssignment(obj, typeof obj?.id === "string" ? runs[obj.id] : undefined);
               })
               .filter((a: HostGentleBotAssignment | null): a is HostGentleBotAssignment => a !== null)
+              .slice(0, 100)
           : [];
         return { available: true, ok: true, action, assignments };
       }
@@ -402,11 +439,16 @@ export async function handleHostGentleBots(
             id: assignmentId,
             botId,
             text: "",
-            state: String(res.state ?? "running"),
-            runState: typeof res.state === "string" ? res.state : null,
-            sessionId: typeof res.sessionId === "string" ? res.sessionId : null,
+            state: String(res.state ?? "running").slice(0, 32),
+            runState: typeof res.state === "string" ? res.state.slice(0, 32) : null,
+            sessionId: typeof res.sessionId === "string" ? res.sessionId.slice(0, 256) : null,
             sessionAvailable: res.sessionAvailable === true,
-            reason: typeof res.reason === "string" ? res.reason : typeof res.unavailableReason === "string" ? res.unavailableReason : null,
+            reason:
+              typeof res.reason === "string"
+                ? res.reason.slice(0, 500)
+                : typeof res.unavailableReason === "string"
+                  ? res.unavailableReason.slice(0, 500)
+                  : null,
           },
         };
       }
@@ -421,10 +463,11 @@ export async function handleHostGentleBots(
         const replies: HostGentleBotReply[] = Array.isArray(res.replies)
           ? res.replies
               .filter((r: unknown): r is Record<string, any> => !!r && typeof r === "object")
+              .slice(0, 200)
               .map((r: Record<string, any>) => ({
                 id: String(r.id ?? r.replyId ?? "").slice(0, 64),
                 text: String(r.text ?? "").slice(0, 8000),
-                ...(typeof r.createdAt === "number" ? { createdAt: r.createdAt } : {}),
+                ...(typeof r.createdAt === "number" && Number.isFinite(r.createdAt) && r.createdAt >= 0 ? { createdAt: r.createdAt } : {}),
               }))
           : [];
         return { available: true, ok: true, action, replies };
@@ -501,7 +544,11 @@ export async function handleHostGentleBots(
       available: true,
       ok: false,
       action,
-      error: err instanceof Error ? err.message.slice(0, 500) : "error comunicando con gentle-shell-server",
+      error: opts.redactContent
+        ? "error comunicando con gentle-shell-server"
+        : err instanceof Error
+          ? err.message.slice(0, 500)
+          : "error comunicando con gentle-shell-server",
     };
   }
 }

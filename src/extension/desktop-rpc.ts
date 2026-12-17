@@ -20,6 +20,21 @@ interface PendingRpc {
 
 export interface DesktopRpcSender {
   sendUserMessage?: (content: string, opts?: { expandPromptTemplates?: boolean }) => unknown;
+  getCommands?: () => ReadonlyArray<{ name?: string; source?: string }>;
+}
+
+/**
+ * Verifies that the active Pi session actually registered the `/gentle:desktop` extension command.
+ * Prevents leaking raw JSON RPC frames to the LLM on pre-v0.1.37 or plain Pi sessions.
+ */
+export function hasDesktopRpcCommand(pi: DesktopRpcSender | null | undefined): boolean {
+  if (!pi || typeof pi.getCommands !== "function") return false;
+  try {
+    const cmds = pi.getCommands();
+    return Array.isArray(cmds) && cmds.some((c) => c && c.source === "extension" && c.name === "gentle:desktop");
+  } catch {
+    return false;
+  }
 }
 
 export class DesktopRpcBridge {
@@ -66,7 +81,7 @@ export class DesktopRpcBridge {
     params: Record<string, unknown> = {},
     timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
   ): Promise<DesktopRpcResponse | null> {
-    if (this.disposed || typeof pi?.sendUserMessage !== "function") return null;
+    if (this.disposed || typeof pi?.sendUserMessage !== "function" || !hasDesktopRpcCommand(pi)) return null;
     if (this.pending.size >= MAX_PENDING_RPCS) {
       return { ok: false, error: { code: "busy", message: "too many concurrent desktop-rpc requests" } };
     }

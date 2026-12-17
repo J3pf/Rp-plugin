@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { DESKTOP_RPC_COMMAND, DESKTOP_RPC_SCHEMA, DesktopRpcBridge } from "../src/extension/desktop-rpc.ts";
 import { handleGentleControl } from "../src/extension/gentle-control.ts";
 
@@ -6,6 +6,7 @@ function makeRpcHarness(responder: (method: string, params: Record<string, any>)
   const bridge = new DesktopRpcBridge();
   const pi = {
     events: { emit: () => {}, on: () => () => {} },
+    getCommands: () => [{ name: "gentle:desktop", source: "extension" }],
     sendUserMessage: (content: string) => {
       if (!content.startsWith(`${DESKTOP_RPC_COMMAND} `)) return;
       const req = JSON.parse(content.slice(DESKTOP_RPC_COMMAND.length + 1));
@@ -169,5 +170,78 @@ describe("gentle-control v0.37 desktop-rpc & model registry", () => {
     expect(switched.ok).toBe(true);
     expect(switched.models?.activeModelId).toBe("gpt-5.4");
     expect(switched.models?.items.find((i) => i.id === "gpt-5.4")?.active).toBe(true);
+  });
+
+  it("blocks secret paths and traversal in get_changes and get_change_diff without invoking desktopRpc", async () => {
+    const responder = vi.fn((method: string, params: Record<string, any>) => {
+      if (method === "get_changes") {
+        return {
+          ok: true,
+          data: {
+            roots: [{ id: "main", label: "RemotePi" }],
+            files: [
+              { root: "main", path: ".env", status: "modified", added: 1, deleted: 0 },
+              { root: "main", path: "app/google-services.json", status: "modified" },
+              { root: "main", path: "../.ssh/id_rsa", status: "modified" },
+              { root: "main", path: "src/app.ts", status: "modified", added: 4, deleted: 1 },
+            ],
+            truncated: false,
+          },
+        };
+      }
+      return { ok: true, data: { root: params.root, path: params.path, diff: "secret", truncated: false } };
+    });
+    const { bridge, pi } = makeRpcHarness(responder);
+
+    const changes = await handleGentleControl(
+      pi as any,
+      {},
+      { reqId: "sec-1", deviceId: "d1", action: "get_changes" },
+      { redactContent: false, desktopRpc: bridge },
+    );
+    expect(changes.ok).toBe(true);
+    expect(changes.changes?.files.map((f) => f.path)).toEqual(["src/app.ts"]);
+
+    responder.mockClear();
+    for (const badPath of [".env", "app/google-services.json", "../.ssh/id_rsa", "/etc/passwd", "a\0b"]) {
+      const blocked = await handleGentleControl(
+        pi as any,
+        {},
+        { reqId: "sec-2", deviceId: "d1", action: "get_change_diff", rootId: "main", filePath: badPath },
+        { redactContent: false, desktopRpc: bridge },
+      );
+      expect(blocked.ok).toBe(false);
+    }
+    expect(responder).not.toHaveBeenCalled();
+    bridge.dispose();
+  });
+
+  it("fails closed without sending /gentle:desktop user messages when extension command is unregistered", async () => {
+    const bridge = new DesktopRpcBridge();
+    const sendUserMessageA = vi.fn();
+    const piEmpty = {
+      events: { emit: () => {}, on: () => () => {} },
+      getCommands: () => [],
+      sendUserMessage: sendUserMessageA,
+    };
+    expect(await bridge.call(piEmpty, "list_jobs", {})).toBeNull();
+    const resA = await handleGentleControl(
+      piEmpty as any,
+      {},
+      { reqId: "compat-1", deviceId: "d1", action: "list_jobs" },
+      { redactContent: false, desktopRpc: bridge },
+    );
+    expect(resA.ok).toBe(true);
+    expect(resA.jobs).toEqual({ available: false, running: [], recent: [] });
+    expect(sendUserMessageA).not.toHaveBeenCalled();
+
+    const sendUserMessageB = vi.fn();
+    const piNoGetCommands = {
+      events: { emit: () => {}, on: () => () => {} },
+      sendUserMessage: sendUserMessageB,
+    };
+    expect(await bridge.call(piNoGetCommands, "list_jobs", {})).toBeNull();
+    expect(sendUserMessageB).not.toHaveBeenCalled();
+    bridge.dispose();
   });
 });

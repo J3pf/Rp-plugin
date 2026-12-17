@@ -188,4 +188,34 @@ describe("gentle-shell-server host bridge", () => {
     expect(daily.ok).toBe(true);
     expect(daily.daily).toMatchObject({ enabled: true, time: "09:00", days: [1, 2, 3, 4, 5] });
   });
+
+  it("handles async child.stdin EPIPE errors cleanly without crashing rp-host", async () => {
+    const root = makeTmp("rp-gs-epipe-");
+    const cfg = normalizeHostConfig({ roots: [root] });
+    const res = await handleHostGentleSessions(
+      { machineId: "m1", action: "list" },
+      {
+        cfg,
+        spawnStdio: () => {
+          const proc = new EventEmitter() as StdioProcess;
+          const stdin = new PassThrough();
+          proc.stdin = stdin;
+          proc.stdout = new PassThrough();
+          proc.stderr = new PassThrough();
+          proc.kill = () => true;
+          const origWrite = stdin.write.bind(stdin);
+          stdin.write = ((chunk: any, ...rest: any[]) => {
+            queueMicrotask(() => {
+              stdin.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+            });
+            return origWrite(chunk, ...rest);
+          }) as typeof stdin.write;
+          return proc;
+        },
+      },
+    );
+    expect(res.ok).toBe(false);
+    expect(res.available).toBe(true);
+    expect(res.error).toContain("EPIPE");
+  });
 });

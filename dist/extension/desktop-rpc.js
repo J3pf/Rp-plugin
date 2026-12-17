@@ -5,6 +5,21 @@ export const DESKTOP_RPC_COMMAND = "/gentle:desktop";
 export const DESKTOP_RPC_WIDGET_KEY = "gentle-desktop-rpc";
 const DEFAULT_RPC_TIMEOUT_MS = 2_500;
 const MAX_PENDING_RPCS = 32;
+/**
+ * Verifies that the active Pi session actually registered the `/gentle:desktop` extension command.
+ * Prevents leaking raw JSON RPC frames to the LLM on pre-v0.1.37 or plain Pi sessions.
+ */
+export function hasDesktopRpcCommand(pi) {
+    if (!pi || typeof pi.getCommands !== "function")
+        return false;
+    try {
+        const cmds = pi.getCommands();
+        return Array.isArray(cmds) && cmds.some((c) => c && c.source === "extension" && c.name === "gentle:desktop");
+    }
+    catch {
+        return false;
+    }
+}
 export class DesktopRpcBridge {
     pending = new Map();
     disposed = false;
@@ -50,7 +65,7 @@ export class DesktopRpcBridge {
     }
     /** Calls a `gentle-shell.desktop-rpc/v1` method and awaits its correlated widget response. */
     async call(pi, method, params = {}, timeoutMs = DEFAULT_RPC_TIMEOUT_MS) {
-        if (this.disposed || typeof pi?.sendUserMessage !== "function")
+        if (this.disposed || typeof pi?.sendUserMessage !== "function" || !hasDesktopRpcCommand(pi))
             return null;
         if (this.pending.size >= MAX_PENDING_RPCS) {
             return { ok: false, error: { code: "busy", message: "too many concurrent desktop-rpc requests" } };

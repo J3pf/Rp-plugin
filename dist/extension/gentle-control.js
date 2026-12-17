@@ -1,6 +1,23 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isBlockedSecretPath } from "../shared/path-guard.js";
+const MAX_CHANGE_PATH_CHARS = 1024;
+const MAX_SUBAGENT_THREAD_BYTES = 512 * 1024;
+function validateSafeRelativeChangePath(raw) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > MAX_CHANGE_PATH_CHARS || trimmed.includes("\0"))
+        return null;
+    const normalized = trimmed.replace(/\\/g, "/");
+    if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized))
+        return null;
+    const segments = normalized.split("/");
+    if (segments.some((s) => s === ".."))
+        return null;
+    if (isBlockedSecretPath(normalized))
+        return null;
+    return normalized;
+}
 export const YOLO_HOST_UI_CHANNEL = "gentle:yolo:host-ui";
 export const REVIEW_SERVICE_CHANNEL = "gentle:desktop:review-service";
 export const REVIEW_SERVICE_SCHEMA = "gentle-pi.desktop-review-service/v1";
@@ -837,7 +854,7 @@ export async function handleGentleControl(pi, context, req, opts) {
             return { reqId, ok: true, action, jobs: mapJobsData(res.data) };
         }
         case "get_job_output": {
-            const jobId = typeof req.jobId === "string" ? req.jobId.trim() : "";
+            const jobId = typeof req.jobId === "string" ? req.jobId.trim().slice(0, 128) : "";
             if (!jobId)
                 return { reqId, ok: false, action, error: "Missing jobId" };
             const rpc = opts.desktopRpc;
@@ -857,7 +874,7 @@ export async function handleGentleControl(pi, context, req, opts) {
             return { reqId, ok: true, action, jobOutput };
         }
         case "cancel_job": {
-            const jobId = typeof req.jobId === "string" ? req.jobId.trim() : "";
+            const jobId = typeof req.jobId === "string" ? req.jobId.trim().slice(0, 128) : "";
             if (!jobId)
                 return { reqId, ok: false, action, error: "Missing jobId" };
             const rpc = opts.desktopRpc;
@@ -886,11 +903,11 @@ export async function handleGentleControl(pi, context, req, opts) {
                 : [];
             const files = Array.isArray(res.data?.files)
                 ? res.data.files
-                    .filter((f) => f && typeof f.path === "string")
+                    .filter((f) => f && typeof f.path === "string" && validateSafeRelativeChangePath(f.path) !== null)
                     .slice(0, 250)
                     .map((f) => ({
                     root: truncateStr(String(f.root ?? roots[0]?.id ?? "main"), 128),
-                    path: truncateStr(f.path, 1024),
+                    path: truncateStr(f.path, MAX_CHANGE_PATH_CHARS),
                     status: truncateStr(String(f.status ?? "modified"), 32),
                     ...(typeof f.added === "number" && Number.isInteger(f.added) && f.added >= 0 ? { added: f.added } : {}),
                     ...(typeof f.deleted === "number" && Number.isInteger(f.deleted) && f.deleted >= 0 ? { deleted: f.deleted } : {}),
@@ -900,26 +917,26 @@ export async function handleGentleControl(pi, context, req, opts) {
             return { reqId, ok: true, action, changes };
         }
         case "get_change_diff": {
-            const filePath = typeof req.filePath === "string" ? req.filePath.trim() : "";
-            const rootId = typeof req.rootId === "string" && req.rootId.trim() ? req.rootId.trim() : "main";
-            if (!filePath)
-                return { reqId, ok: false, action, error: "Missing filePath" };
+            const safeFilePath = typeof req.filePath === "string" ? validateSafeRelativeChangePath(req.filePath) : null;
+            const rootId = typeof req.rootId === "string" && req.rootId.trim() ? req.rootId.trim().slice(0, 128) : "main";
+            if (!safeFilePath)
+                return { reqId, ok: false, action, error: "Blocked or invalid filePath" };
             const rpc = opts.desktopRpc;
             if (!rpc)
                 return { reqId, ok: false, action, error: "Desktop RPC unavailable" };
-            const res = await rpc.call(pi, "get_change_diff", { root: rootId, path: filePath });
+            const res = await rpc.call(pi, "get_change_diff", { root: rootId, path: safeFilePath });
             if (!res || !res.ok)
                 return { reqId, ok: false, action, error: truncateStr(res?.error?.message ?? "get_change_diff failed", MAX_ERROR_CHARS) };
             const changeDiff = {
                 root: truncateStr(String(res.data?.root ?? rootId), 128),
-                path: truncateStr(String(res.data?.path ?? filePath), 1024),
+                path: truncateStr(String(res.data?.path ?? safeFilePath), MAX_CHANGE_PATH_CHARS),
                 diff: truncateStr(String(res.data?.diff ?? ""), 131_072),
                 truncated: res.data?.truncated === true,
             };
             return { reqId, ok: true, action, changeDiff };
         }
         case "get_subagent_thread": {
-            const taskId = typeof req.taskId === "string" ? req.taskId.trim() : "";
+            const taskId = typeof req.taskId === "string" ? req.taskId.trim().slice(0, 128) : "";
             if (!taskId)
                 return { reqId, ok: false, action, error: "Missing taskId" };
             const rpc = opts.desktopRpc;
@@ -931,11 +948,14 @@ export async function handleGentleControl(pi, context, req, opts) {
             });
             if (!res || !res.ok)
                 return { reqId, ok: false, action, error: truncateStr(res?.error?.message ?? "get_subagent_thread failed", MAX_ERROR_CHARS) };
-            const items = Array.isArray(res.data?.items)
-                ? res.data.items
-                    .filter((it) => it && typeof it === "object")
-                    .slice(0, 200)
-                    .map((it) => ({
+            const rawItems = Array.isArray(res.data?.items)
+                ? res.data.items.filter((it) => it && typeof it === "object").slice(0, 200)
+                : [];
+            const items = [];
+            let totalBytes = 0;
+            let budgetTruncated = false;
+            for (const it of rawItems) {
+                const mapped = {
                     kind: truncateStr(String(it.kind ?? "text"), 32),
                     ...(typeof it.text === "string" ? { text: truncateStr(it.text, 16_384) } : {}),
                     ...(typeof it.name === "string" ? { name: truncateStr(it.name, 128) } : {}),
@@ -943,14 +963,21 @@ export async function handleGentleControl(pi, context, req, opts) {
                     ...(typeof it.running === "boolean" ? { running: it.running } : {}),
                     ...(typeof it.isError === "boolean" ? { isError: it.isError } : {}),
                     ...(typeof it.output === "string" ? { output: truncateStr(it.output, 16_384) } : {}),
-                }))
-                : [];
+                };
+                const itemBytes = Buffer.byteLength(JSON.stringify(mapped), "utf8");
+                if (totalBytes + itemBytes > MAX_SUBAGENT_THREAD_BYTES) {
+                    budgetTruncated = true;
+                    break;
+                }
+                totalBytes += itemBytes;
+                items.push(mapped);
+            }
             const subagentThread = {
                 id: taskId,
                 version: typeof res.data?.version === "number" && Number.isInteger(res.data.version) ? res.data.version : 0,
                 items,
                 ...(typeof res.data?.dropped === "number" && Number.isInteger(res.data.dropped) ? { dropped: res.data.dropped } : {}),
-                truncated: res.data?.truncated === true,
+                truncated: res.data?.truncated === true || budgetTruncated,
             };
             return { reqId, ok: true, action, subagentThread };
         }
