@@ -3,10 +3,18 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import path from "node:path";
 import { getProxyAgent, toHttpUrl } from "../shared/http.ts";
 import type { HostFileExportResult } from "../shared/protocol.ts";
 import type { HostConfig } from "./config.ts";
-import { HostError, MAX_EXPORT_FILE_BYTES, type ResolvedExportFile, resolveFileWithinRoots } from "./validate.ts";
+import {
+  HostError,
+  MAX_EXPORT_FILE_BYTES,
+  type ResolvedExportFile,
+  resolveExportableAgyArtifact,
+  resolveFileWithinRoots,
+  resolveWithinRoots,
+} from "./validate.ts";
 
 export type { HostFileExportResult };
 
@@ -19,6 +27,7 @@ export interface ExportHostFileOptions {
   redactContent?: boolean;
   maxBytes?: number;
   timeoutMs?: number;
+  homeDir?: string;
   /** @internal test seam for deterministic TOCTOU / proxy verification */
   getAgent?: typeof getProxyAgent;
 }
@@ -222,7 +231,18 @@ export async function exportHostFile(opts: ExportHostFileOptions): Promise<HostF
     throw new HostError("bad_request", "file export is disabled in redactContent mode");
   }
   const maxBytes = opts.maxBytes ?? MAX_EXPORT_FILE_BYTES;
-  const resolved = resolveFileWithinRoots(opts.cfg, opts.cwd, opts.path, maxBytes);
+  // Validate workspace cwd first so AGY artifact fallback only serves authorized workspaces.
+  resolveWithinRoots(opts.cfg, opts.cwd);
+  let resolved: ResolvedExportFile;
+  try {
+    resolved = resolveFileWithinRoots(opts.cfg, opts.cwd, opts.path, maxBytes);
+  } catch (err) {
+    if (err instanceof HostError && err.code === "bad_request" && typeof opts.path === "string" && path.isAbsolute(opts.path)) {
+      resolved = resolveExportableAgyArtifact(opts.path, maxBytes, opts.homeDir);
+    } else {
+      throw err;
+    }
+  }
   const uploadUrl = toHttpUrl(opts.relayUrl, "/v1/blobs");
   const agent = await (opts.getAgent ?? getProxyAgent)();
   const { fd } = openVerifiedExportFd(resolved, maxBytes);

@@ -3,8 +3,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import path from "node:path";
 import { getProxyAgent, toHttpUrl } from "../shared/http.js";
-import { HostError, MAX_EXPORT_FILE_BYTES, resolveFileWithinRoots } from "./validate.js";
+import { HostError, MAX_EXPORT_FILE_BYTES, resolveExportableAgyArtifact, resolveFileWithinRoots, resolveWithinRoots, } from "./validate.js";
 function sanitizeHeaderFilename(name) {
     return name.replace(/[\r\n"\\]/g, "_").slice(0, 200) || "file";
 }
@@ -188,7 +189,20 @@ export async function exportHostFile(opts) {
         throw new HostError("bad_request", "file export is disabled in redactContent mode");
     }
     const maxBytes = opts.maxBytes ?? MAX_EXPORT_FILE_BYTES;
-    const resolved = resolveFileWithinRoots(opts.cfg, opts.cwd, opts.path, maxBytes);
+    // Validate workspace cwd first so AGY artifact fallback only serves authorized workspaces.
+    resolveWithinRoots(opts.cfg, opts.cwd);
+    let resolved;
+    try {
+        resolved = resolveFileWithinRoots(opts.cfg, opts.cwd, opts.path, maxBytes);
+    }
+    catch (err) {
+        if (err instanceof HostError && err.code === "bad_request" && typeof opts.path === "string" && path.isAbsolute(opts.path)) {
+            resolved = resolveExportableAgyArtifact(opts.path, maxBytes, opts.homeDir);
+        }
+        else {
+            throw err;
+        }
+    }
     const uploadUrl = toHttpUrl(opts.relayUrl, "/v1/blobs");
     const agent = await (opts.getAgent ?? getProxyAgent)();
     const { fd } = openVerifiedExportFd(resolved, maxBytes);

@@ -8,7 +8,7 @@ import { normalizeHostConfig } from "../src/host/config.ts";
 import { HostConnection } from "../src/host/connection.ts";
 import { exportHostFile } from "../src/host/file-export.ts";
 import { HostManager } from "../src/host/manager.ts";
-import { HostError, isBlockedSecretPath, resolveFileWithinRoots } from "../src/host/validate.ts";
+import { HostError, isBlockedSecretPath, resolveExportableAgyArtifact, resolveFileWithinRoots, resolveReadableAgyArtifact } from "../src/host/validate.ts";
 import { realpathNative } from "../src/shared/path-guard.ts";
 import { envelope, type Envelope } from "../src/shared/protocol.ts";
 
@@ -305,5 +305,82 @@ describe("exportHostFile & HostConnection host.file_export", () => {
     const outsideAlias = path.join(aliasParent, "escape");
     fs.symlinkSync(outside, outsideAlias);
     expect(() => resolveFileWithinRoots(cfg, aliasRepo, path.join(outsideAlias, "passwd"))).toThrow(HostError);
+  });
+
+  it("exports raster image artifacts under ~/.gemini/antigravity-cli/brain/<uuid>/ while enforcing strict security confinement", async () => {
+    const root = makeTmp("rp-export-agy-root-");
+    const repo = path.join(root, "taskflow");
+    const fakeHome = makeTmp("rp-export-agy-home-");
+    const convId = "5202bb99-7e06-49bc-b4da-e7f3a9fd4b7e";
+    const convDir = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", convId);
+    fs.mkdirSync(repo, { recursive: true });
+    fs.mkdirSync(path.join(convDir, "scratch"), { recursive: true });
+    fs.mkdirSync(path.join(convDir, ".system_generated"), { recursive: true });
+
+    const imgPath = path.join(convDir, "style_2_luminous_glass.jpg");
+    const imgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+    fs.writeFileSync(imgPath, imgBytes);
+    const mdPath = path.join(convDir, "plan.md");
+    fs.writeFileSync(mdPath, "# Plan");
+    const svgPath = path.join(convDir, "xss.svg");
+    fs.writeFileSync(svgPath, "<svg/>");
+    const jsonPath = path.join(convDir, "secret.json");
+    fs.writeFileSync(jsonPath, "{}");
+    const dotImgPath = path.join(convDir, ".hidden.png");
+    fs.writeFileSync(dotImgPath, imgBytes);
+    const nestedImgPath = path.join(convDir, "scratch", "nested.png");
+    fs.writeFileSync(nestedImgPath, imgBytes);
+    const outsideImg = path.join(root, "outside.png");
+    fs.writeFileSync(outsideImg, imgBytes);
+    const symlinkImg = path.join(convDir, "link.png");
+    fs.symlinkSync(outsideImg, symlinkImg);
+
+    // Exportable resolver accepts .jpg and .md, readable text resolver remains strictly .md/.mdx
+    const rImg = resolveExportableAgyArtifact(imgPath, undefined, fakeHome);
+    expect(rImg.name).toBe("style_2_luminous_glass.jpg");
+    expect(rImg.mime).toBe("image/jpeg");
+    expect(() => resolveReadableAgyArtifact(imgPath, undefined, fakeHome)).toThrow(HostError);
+    expect(resolveReadableAgyArtifact(mdPath, undefined, fakeHome).name).toBe("plan.md");
+
+    // Reject SVG, JSON, dotfiles, nested subdirectories, symlinks, and non-UUID dirs
+    expect(() => resolveExportableAgyArtifact(svgPath, undefined, fakeHome)).toThrow(HostError);
+    expect(() => resolveExportableAgyArtifact(jsonPath, undefined, fakeHome)).toThrow(HostError);
+    expect(() => resolveExportableAgyArtifact(dotImgPath, undefined, fakeHome)).toThrow(HostError);
+    expect(() => resolveExportableAgyArtifact(nestedImgPath, undefined, fakeHome)).toThrow(HostError);
+    expect(() => resolveExportableAgyArtifact(symlinkImg, undefined, fakeHome)).toThrow(HostError);
+
+    // Full exportHostFile upload succeeds for valid AGY brain image and fails in redactContent mode or invalid cwd
+    const cfg = normalizeHostConfig({ roots: [root] });
+    const server = http.createServer((req, res) => {
+      if (req.method === "POST" && req.url === "/v1/blobs") {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ blobId: "blob-agy-img", mime: "image/jpeg", size: imgBytes.length, sha256: "abc" }));
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as { port: number };
+    const relayUrl = `http://127.0.0.1:${addr.port}`;
+    try {
+      const exported = await exportHostFile({ relayUrl, token: "tok", cfg, cwd: repo, path: imgPath, homeDir: fakeHome });
+      expect(exported.blobId).toBe("blob-agy-img");
+      expect(exported.name).toBe("style_2_luminous_glass.jpg");
+      expect(exported.mime).toBe("image/jpeg");
+
+      await expect(
+        exportHostFile({ relayUrl, token: "tok", cfg, cwd: repo, path: imgPath, homeDir: fakeHome, redactContent: true }),
+      ).rejects.toThrow(HostError);
+      await expect(
+        exportHostFile({ relayUrl, token: "tok", cfg, cwd: fakeHome, path: imgPath, homeDir: fakeHome }),
+      ).rejects.toThrow(HostError);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

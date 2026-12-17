@@ -242,15 +242,16 @@ export function resolveFileWithinRoots(cfg, cwd, requestedPath, maxBytes = MAX_E
 }
 const AGY_ARTIFACT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const AGY_ARTIFACT_MD_RE = /\.mdx?$/i;
+const AGY_ARTIFACT_EXPORT_RE = /\.(?:mdx?|png|jpe?g|webp|gif)$/i;
 /**
- * Narrow read-only fallback for Antigravity markdown artifacts stored directly under
- * `<homeDir>/.gemini/antigravity-cli/brain/<uuid>/<name>.md(x)`.
- * Validates lexical containment and strict `<uuid>/<name>.md(x)` shape BEFORE touching the
+ * Narrow read-only fallback for Antigravity artifacts stored directly under
+ * `<homeDir>/.gemini/antigravity-cli/brain/<uuid>/<name>`.
+ * Validates lexical containment and strict `<uuid>/<name>` shape BEFORE touching the
  * filesystem (preventing existence oracles and Windows UNC SMB probes), rejects symlinks at
  * `.gemini`, `antigravity-cli`, `brain`, `<uuid>`, and leaf file levels, and enforces secret
  * denylists and size caps.
  */
-export function resolveReadableAgyArtifact(requestedPath, maxBytes = MAX_EXPORT_FILE_BYTES, homeDir = os.homedir(), platform = process.platform) {
+function resolveAgyArtifact(requestedPath, allowedExtRe, maxBytes = MAX_EXPORT_FILE_BYTES, homeDir = os.homedir(), platform = process.platform) {
     if (typeof requestedPath !== "string" || !requestedPath.trim() || requestedPath.length > 1024 || requestedPath.includes("\0")) {
         throw new HostError("bad_request", "invalid file path");
     }
@@ -272,7 +273,7 @@ export function resolveReadableAgyArtifact(requestedPath, maxBytes = MAX_EXPORT_
     }
     const brainRootLex = resolvePath(homeDir, ".gemini", "antigravity-cli", "brain");
     const realBrainRoot = p.join(realHome, ".gemini", "antigravity-cli", "brain");
-    // 1. Validate lexical containment and strict 2-segment `<uuid>/<file>.md(x)` shape BEFORE touching the filesystem.
+    // 1. Validate lexical containment and strict 2-segment `<uuid>/<file>` shape BEFORE touching the filesystem.
     let matchedRoot = null;
     if (isInside(realBrainRoot, candidateLex, platform)) {
         matchedRoot = realBrainRoot;
@@ -289,7 +290,7 @@ export function resolveReadableAgyArtifact(requestedPath, maxBytes = MAX_EXPORT_
         throw new HostError("bad_request", "file path is outside the agent workspace");
     }
     const [convId, fileName] = parts;
-    if (!AGY_ARTIFACT_UUID_RE.test(convId) || fileName.startsWith(".") || !AGY_ARTIFACT_MD_RE.test(fileName)) {
+    if (!AGY_ARTIFACT_UUID_RE.test(convId) || fileName.startsWith(".") || !allowedExtRe.test(fileName)) {
         throw new HostError("bad_request", "file path is outside the agent workspace");
     }
     if (isBlockedSecretPath(candidateLex, platform)) {
@@ -310,7 +311,7 @@ export function resolveReadableAgyArtifact(requestedPath, maxBytes = MAX_EXPORT_
             throw new HostError("bad_request", "file path is outside the agent workspace");
         }
     }
-    // 3. Verify `<uuid>` directory and leaf `.md(x)` file are non-symlinks and resolve identically.
+    // 3. Verify `<uuid>` directory and leaf artifact file are non-symlinks and resolve identically.
     const convDir = p.join(realBrainRoot, convId);
     const targetFile = p.join(convDir, fileName);
     let convLst;
@@ -354,6 +355,14 @@ export function resolveReadableAgyArtifact(requestedPath, maxBytes = MAX_EXPORT_
         dev: fileLst.dev,
         ino: fileLst.ino,
     };
+}
+/** Narrow read-only fallback for Antigravity markdown artifacts (`.md`/`.mdx`). */
+export function resolveReadableAgyArtifact(requestedPath, maxBytes = MAX_EXPORT_FILE_BYTES, homeDir = os.homedir(), platform = process.platform) {
+    return resolveAgyArtifact(requestedPath, AGY_ARTIFACT_MD_RE, maxBytes, homeDir, platform);
+}
+/** Narrow export fallback for Antigravity markdown and raster image artifacts (`.md`/`.mdx`/`.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`). */
+export function resolveExportableAgyArtifact(requestedPath, maxBytes = MAX_EXPORT_FILE_BYTES, homeDir = os.homedir(), platform = process.platform) {
+    return resolveAgyArtifact(requestedPath, AGY_ARTIFACT_EXPORT_RE, maxBytes, homeDir, platform);
 }
 export function validatePaneId(id) {
     if (typeof id !== "string" || !/^[0-9A-Za-z][0-9A-Za-z_.:-]{0,63}$/.test(id)) {

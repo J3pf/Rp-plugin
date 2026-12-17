@@ -265,17 +265,19 @@ export function resolveFileWithinRoots(
 
 const AGY_ARTIFACT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const AGY_ARTIFACT_MD_RE = /\.mdx?$/i;
+const AGY_ARTIFACT_EXPORT_RE = /\.(?:mdx?|png|jpe?g|webp|gif)$/i;
 
 /**
- * Narrow read-only fallback for Antigravity markdown artifacts stored directly under
- * `<homeDir>/.gemini/antigravity-cli/brain/<uuid>/<name>.md(x)`.
- * Validates lexical containment and strict `<uuid>/<name>.md(x)` shape BEFORE touching the
+ * Narrow read-only fallback for Antigravity artifacts stored directly under
+ * `<homeDir>/.gemini/antigravity-cli/brain/<uuid>/<name>`.
+ * Validates lexical containment and strict `<uuid>/<name>` shape BEFORE touching the
  * filesystem (preventing existence oracles and Windows UNC SMB probes), rejects symlinks at
  * `.gemini`, `antigravity-cli`, `brain`, `<uuid>`, and leaf file levels, and enforces secret
  * denylists and size caps.
  */
-export function resolveReadableAgyArtifact(
+function resolveAgyArtifact(
   requestedPath: string,
+  allowedExtRe: RegExp,
   maxBytes = MAX_EXPORT_FILE_BYTES,
   homeDir = os.homedir(),
   platform: NodeJS.Platform = process.platform,
@@ -304,7 +306,7 @@ export function resolveReadableAgyArtifact(
   const brainRootLex = resolvePath(homeDir, ".gemini", "antigravity-cli", "brain");
   const realBrainRoot = p.join(realHome, ".gemini", "antigravity-cli", "brain");
 
-  // 1. Validate lexical containment and strict 2-segment `<uuid>/<file>.md(x)` shape BEFORE touching the filesystem.
+  // 1. Validate lexical containment and strict 2-segment `<uuid>/<file>` shape BEFORE touching the filesystem.
   let matchedRoot: string | null = null;
   if (isInside(realBrainRoot, candidateLex, platform)) {
     matchedRoot = realBrainRoot;
@@ -320,7 +322,7 @@ export function resolveReadableAgyArtifact(
     throw new HostError("bad_request", "file path is outside the agent workspace");
   }
   const [convId, fileName] = parts;
-  if (!AGY_ARTIFACT_UUID_RE.test(convId) || fileName.startsWith(".") || !AGY_ARTIFACT_MD_RE.test(fileName)) {
+  if (!AGY_ARTIFACT_UUID_RE.test(convId) || fileName.startsWith(".") || !allowedExtRe.test(fileName)) {
     throw new HostError("bad_request", "file path is outside the agent workspace");
   }
   if (isBlockedSecretPath(candidateLex, platform)) {
@@ -342,7 +344,7 @@ export function resolveReadableAgyArtifact(
     }
   }
 
-  // 3. Verify `<uuid>` directory and leaf `.md(x)` file are non-symlinks and resolve identically.
+  // 3. Verify `<uuid>` directory and leaf artifact file are non-symlinks and resolve identically.
   const convDir = p.join(realBrainRoot, convId);
   const targetFile = p.join(convDir, fileName);
   let convLst: fs.Stats;
@@ -386,6 +388,26 @@ export function resolveReadableAgyArtifact(
     dev: fileLst.dev,
     ino: fileLst.ino,
   };
+}
+
+/** Narrow read-only fallback for Antigravity markdown artifacts (`.md`/`.mdx`). */
+export function resolveReadableAgyArtifact(
+  requestedPath: string,
+  maxBytes = MAX_EXPORT_FILE_BYTES,
+  homeDir = os.homedir(),
+  platform: NodeJS.Platform = process.platform,
+): ResolvedExportFile {
+  return resolveAgyArtifact(requestedPath, AGY_ARTIFACT_MD_RE, maxBytes, homeDir, platform);
+}
+
+/** Narrow export fallback for Antigravity markdown and raster image artifacts (`.md`/`.mdx`/`.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`). */
+export function resolveExportableAgyArtifact(
+  requestedPath: string,
+  maxBytes = MAX_EXPORT_FILE_BYTES,
+  homeDir = os.homedir(),
+  platform: NodeJS.Platform = process.platform,
+): ResolvedExportFile {
+  return resolveAgyArtifact(requestedPath, AGY_ARTIFACT_EXPORT_RE, maxBytes, homeDir, platform);
 }
 
 export function validatePaneId(id: unknown): string {
