@@ -169,11 +169,17 @@ export function resolveFileWithinRoots(cfg, cwd, requestedPath, maxBytes = MAX_E
     if (typeof requestedPath !== "string" || !requestedPath.trim() || requestedPath.length > 1024 || requestedPath.includes("\0")) {
         throw new HostError("bad_request", "invalid file path");
     }
+    if (requestedPath.startsWith("\\\\") || requestedPath.startsWith("//")) {
+        throw new HostError("bad_request", "file path is outside the agent workspace");
+    }
     const realCwd = resolveWithinRoots(cfg, cwd, platform);
     const p = platform === "win32" ? path.win32 : path.posix;
     const resolvePath = platform === process.platform ? path.resolve : p.resolve;
     const lexicalCwd = resolvePath(cwd);
     let candidate = p.isAbsolute(requestedPath) ? resolvePath(requestedPath) : resolvePath(realCwd, requestedPath);
+    if (candidate.startsWith("\\\\") || candidate.startsWith("//")) {
+        throw new HostError("bad_request", "file path is outside the agent workspace");
+    }
     if (!isInside(realCwd, candidate, platform) && !isInside(lexicalCwd, candidate, platform)) {
         // The absolute path may be expressed through a symlinked ancestor of the cwd. Decide on its
         // realpath: the containment checks below re-verify it against the canonical cwd, the canonical
@@ -311,20 +317,25 @@ function resolveAgyArtifact(requestedPath, allowedExtRe, maxBytes = MAX_EXPORT_F
             throw new HostError("bad_request", "file path is outside the agent workspace");
         }
     }
-    // 3. Verify `<uuid>` directory and leaf artifact file are non-symlinks and resolve identically.
+    // 3. Verify `<uuid>` directory is a real non-symlink directory BEFORE touching `<targetFile>`.
     const convDir = p.join(realBrainRoot, convId);
-    const targetFile = p.join(convDir, fileName);
     let convLst;
-    let fileLst;
     try {
         convLst = fs.lstatSync(convDir);
-        fileLst = fs.lstatSync(targetFile);
     }
     catch {
         throw new HostError("not_found", "file does not exist");
     }
     if (convLst.isSymbolicLink() || !convLst.isDirectory()) {
         throw new HostError("bad_request", "file path is outside the agent workspace");
+    }
+    const targetFile = p.join(convDir, fileName);
+    let fileLst;
+    try {
+        fileLst = fs.lstatSync(targetFile);
+    }
+    catch {
+        throw new HostError("not_found", "file does not exist");
     }
     if (fileLst.isSymbolicLink() || !fileLst.isFile()) {
         throw new HostError("bad_request", "target is not a regular file");

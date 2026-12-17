@@ -383,4 +383,62 @@ describe("exportHostFile & HostConnection host.file_export", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("hardens error messages against host path leaks and checks <uuid> symlink before lstatSync(targetFile)", async () => {
+    const root = makeTmp("rp-export-hardening-root-");
+    const repo = path.join(root, "app");
+    const fakeHome = makeTmp("rp-export-hardening-home-");
+    const brainRoot = path.join(fakeHome, ".gemini", "antigravity-cli", "brain");
+    const outsideDir = makeTmp("rp-export-hardening-outside-");
+    fs.mkdirSync(repo, { recursive: true });
+    fs.mkdirSync(brainRoot, { recursive: true });
+
+    // 1. Symlinked <uuid> dir pointing outside where target file does not exist must fail with bad_request (not not_found)
+    const symlinkConvId = "11111111-2222-3333-4444-555555555555";
+    fs.symlinkSync(outsideDir, path.join(brainRoot, symlinkConvId));
+    const missingUnderSymlink = path.join(brainRoot, symlinkConvId, "does-not-exist.png");
+    let caughtConvErr: unknown;
+    try {
+      resolveExportableAgyArtifact(missingUnderSymlink, undefined, fakeHome);
+    } catch (err) {
+      caughtConvErr = err;
+    }
+    expect(caughtConvErr).toBeInstanceOf(HostError);
+    expect((caughtConvErr as HostError).code).toBe("bad_request");
+    expect((caughtConvErr as HostError).message).toBe("file path is outside the agent workspace");
+
+    // 2. Windows UNC path rejected before realpathNative probe
+    const cfg = normalizeHostConfig({ roots: [root] });
+    expect(() => resolveFileWithinRoots(cfg, repo, "\\\\evil-host\\share\\secret.txt", undefined, "win32")).toThrow(
+      /outside the agent workspace/,
+    );
+
+    // 3. EACCES on openSync must not leak host filesystem path in HostError message
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      const secretName = "unreadable-host-path-check.txt";
+      const unreadable = path.join(repo, secretName);
+      fs.writeFileSync(unreadable, "data");
+      fs.chmodSync(unreadable, 0o000);
+      try {
+        let caughtOpenErr: unknown;
+        try {
+          await exportHostFile({
+            relayUrl: "http://127.0.0.1:1",
+            token: "tok",
+            cfg,
+            cwd: repo,
+            path: secretName,
+          });
+        } catch (err) {
+          caughtOpenErr = err;
+        }
+        expect(caughtOpenErr).toBeInstanceOf(HostError);
+        expect((caughtOpenErr as HostError).code).toBe("bad_request");
+        expect((caughtOpenErr as HostError).message).not.toContain(repo);
+        expect((caughtOpenErr as HostError).message).not.toContain(secretName);
+      } finally {
+        fs.chmodSync(unreadable, 0o600);
+      }
+    }
+  });
 });

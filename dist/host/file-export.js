@@ -22,7 +22,10 @@ function openVerifiedExportFd(resolved, maxBytes) {
         if (err?.code === "ENOENT") {
             throw new HostError("not_found", "file does not exist");
         }
-        throw new HostError("bad_request", err?.message ?? "cannot open file");
+        if (err?.code === "EACCES" || err?.code === "EPERM") {
+            throw new HostError("bad_request", "permission denied opening file");
+        }
+        throw new HostError("bad_request", "cannot open file");
     }
     try {
         const st = fs.fstatSync(fd);
