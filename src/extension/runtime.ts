@@ -35,6 +35,7 @@ import { routeInbound, pendingAnswers } from "./inbound.ts";
 import { pluginVersion } from "./version.ts";
 import { SubagentTracker } from "./subagents.ts";
 import { CommTracker } from "./comm.ts";
+import { DesktopRpcBridge, DESKTOP_RPC_WIDGET_KEY } from "./desktop-rpc.ts";
 import { handleGentleControl, type SessionManagerOwner } from "./gentle-control.ts";
 
 interface Waiter<T> {
@@ -108,6 +109,7 @@ export class Runtime {
   private detectTheme: () => string | null;
   private sessionManager?: SessionManagerOwner | null;
   private pendingSwitchControlReqId: string | null = null;
+  private desktopRpc = new DesktopRpcBridge();
   private initialBranch: any[] | null = null;
   private cachedToolCount = -1;
   private cachedToolMap: Map<string, any> | null = null;
@@ -374,6 +376,8 @@ export class Runtime {
       onWidget: (key, lines) => {
         if (key === "gentle-agents") {
           this.subagents.onGentleAgentsWidget(lines);
+        } else if (key === DESKTOP_RPC_WIDGET_KEY) {
+          this.desktopRpc.onWidget(lines);
         }
       },
     });
@@ -390,6 +394,7 @@ export class Runtime {
   async dispose(closeInHerdr = false, keepLocalPrompts = false): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.desktopRpc.dispose();
     const hadOpenPrompts = this.broker.openCount > 0;
     const pendingSwitchReqId = this.pendingSwitchControlReqId;
     this.pendingSwitchControlReqId = null;
@@ -585,6 +590,7 @@ export class Runtime {
     try {
       res = await handleGentleControl(this.pi, this.lastCtx, req, {
         redactContent: this.cfg.redactContent,
+        desktopRpc: this.desktopRpc,
         ...(this.sessionManager !== undefined ? { sessionManager: this.sessionManager } : {}),
       });
     } finally {

@@ -18,6 +18,64 @@ const MAX_SESSIONS = 20;
 const MAX_SESSION_ID_CHARS = 256;
 const VALID_PERMISSION_MODES = new Set(["normal", "auto", "yolo", "super-yolo"]);
 const ACTIVE_TOOL_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+function mapJobItem(raw) {
+    if (!raw || typeof raw !== "object" || typeof raw.id !== "string" || !raw.id)
+        return null;
+    return {
+        id: truncateStr(raw.id, 128),
+        label: truncateStr(String(raw.label ?? raw.command ?? raw.id), 256),
+        status: truncateStr(String(raw.status ?? "running"), 32),
+        ...(typeof raw.startedAt === "number" && Number.isFinite(raw.startedAt) ? { startedAt: raw.startedAt } : {}),
+        ...(typeof raw.elapsedMs === "number" && Number.isFinite(raw.elapsedMs) ? { elapsedMs: raw.elapsedMs } : {}),
+        ...(typeof raw.finishedAt === "number" && Number.isFinite(raw.finishedAt) ? { finishedAt: raw.finishedAt } : {}),
+        ...(typeof raw.exitCode === "number" && Number.isInteger(raw.exitCode) ? { exitCode: raw.exitCode } : {}),
+    };
+}
+function mapJobsData(data) {
+    const running = Array.isArray(data?.running)
+        ? data.running.map(mapJobItem).filter((x) => x !== null).slice(0, 50)
+        : [];
+    const recent = Array.isArray(data?.recent)
+        ? data.recent.map(mapJobItem).filter((x) => x !== null).slice(0, 50)
+        : [];
+    return { available: true, running, recent };
+}
+function listAvailableModels(context) {
+    const ctx = context;
+    const activeProvider = typeof ctx?.model?.provider === "string" ? ctx.model.provider : null;
+    const activeModelId = typeof ctx?.model?.id === "string" ? ctx.model.id : null;
+    const registry = ctx?.modelRegistry;
+    const getter = registry?.getAvailable;
+    if (!registry || typeof getter !== "function") {
+        return { available: false, activeProvider, activeModelId, items: [] };
+    }
+    try {
+        const rawList = getter.call(registry);
+        const items = Array.isArray(rawList)
+            ? rawList
+                .filter((m) => m && typeof m.provider === "string" && typeof m.id === "string")
+                .slice(0, 500)
+                .map((m) => {
+                const cost = m.cost && typeof m.cost === "object" ? m.cost : undefined;
+                return {
+                    provider: truncateStr(m.provider, 128),
+                    id: truncateStr(m.id, 256),
+                    name: truncateStr(typeof m.name === "string" && m.name ? m.name : m.id, 256),
+                    ...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
+                    ...(typeof cost?.input === "number" && Number.isFinite(cost.input) && cost.input >= 0 ? { inputCost: cost.input } : {}),
+                    ...(typeof cost?.output === "number" && Number.isFinite(cost.output) && cost.output >= 0 ? { outputCost: cost.output } : {}),
+                    ...(typeof cost?.cacheRead === "number" && Number.isFinite(cost.cacheRead) && cost.cacheRead >= 0 ? { cacheReadCost: cost.cacheRead } : {}),
+                    ...(typeof cost?.cacheWrite === "number" && Number.isFinite(cost.cacheWrite) && cost.cacheWrite >= 0 ? { cacheWriteCost: cost.cacheWrite } : {}),
+                    active: m.provider === activeProvider && m.id === activeModelId,
+                };
+            })
+            : [];
+        return { available: true, activeProvider, activeModelId, items };
+    }
+    catch {
+        return { available: false, activeProvider, activeModelId, items: [] };
+    }
+}
 function safeDispose(service) {
     if (!service || typeof service.dispose !== "function")
         return;
@@ -766,6 +824,254 @@ export async function handleGentleControl(pi, context, req, opts) {
             catch (err) {
                 return { reqId, ok: false, action, error: safeError(err) };
             }
+        }
+        case "list_jobs": {
+            const rpc = opts.desktopRpc;
+            if (!rpc)
+                return { reqId, ok: false, action, jobs: { available: false, running: [], recent: [] }, error: "Desktop RPC unavailable" };
+            const res = await rpc.call(pi, "list_jobs", {});
+            if (!res)
+                return { reqId, ok: true, action, jobs: { available: false, running: [], recent: [] } };
+            if (!res.ok)
+                return { reqId, ok: false, action, jobs: { available: false, running: [], recent: [] }, error: truncateStr(res.error?.message ?? "list_jobs failed", MAX_ERROR_CHARS) };
+            return { reqId, ok: true, action, jobs: mapJobsData(res.data) };
+        }
+        case "get_job_output": {
+            const jobId = typeof req.jobId === "string" ? req.jobId.trim() : "";
+            if (!jobId)
+                return { reqId, ok: false, action, error: "Missing jobId" };
+            const rpc = opts.desktopRpc;
+            if (!rpc)
+                return { reqId, ok: false, action, error: "Desktop RPC unavailable" };
+            const res = await rpc.call(pi, "get_job_output", { id: jobId });
+            if (!res || !res.ok)
+                return { reqId, ok: false, action, error: truncateStr(res?.error?.message ?? "Job output unavailable", MAX_ERROR_CHARS) };
+            const job = res.data?.job;
+            const jobOutput = {
+                id: jobId,
+                ...(typeof job?.label === "string" ? { label: truncateStr(job.label, 256) } : {}),
+                ...(typeof job?.status === "string" ? { status: truncateStr(job.status, 32) } : {}),
+                output: truncateStr(String(res.data?.output ?? ""), 131_072),
+                truncated: res.data?.truncated === true,
+            };
+            return { reqId, ok: true, action, jobOutput };
+        }
+        case "cancel_job": {
+            const jobId = typeof req.jobId === "string" ? req.jobId.trim() : "";
+            if (!jobId)
+                return { reqId, ok: false, action, error: "Missing jobId" };
+            const rpc = opts.desktopRpc;
+            if (!rpc)
+                return { reqId, ok: false, action, error: "Desktop RPC unavailable" };
+            const res = await rpc.call(pi, "cancel_job", { id: jobId });
+            if (!res || !res.ok)
+                return { reqId, ok: false, action, error: truncateStr(res?.error?.message ?? "cancel_job failed", MAX_ERROR_CHARS) };
+            const refreshed = await rpc.call(pi, "list_jobs", {});
+            return { reqId, ok: true, action, ...(refreshed?.ok ? { jobs: mapJobsData(refreshed.data) } : {}) };
+        }
+        case "get_changes": {
+            const rpc = opts.desktopRpc;
+            if (!rpc)
+                return { reqId, ok: false, action, changes: { available: false, roots: [], files: [], truncated: false }, error: "Desktop RPC unavailable" };
+            const res = await rpc.call(pi, "get_changes", {});
+            if (!res)
+                return { reqId, ok: true, action, changes: { available: false, roots: [], files: [], truncated: false } };
+            if (!res.ok)
+                return { reqId, ok: false, action, changes: { available: false, roots: [], files: [], truncated: false }, error: truncateStr(res.error?.message ?? "get_changes failed", MAX_ERROR_CHARS) };
+            const roots = Array.isArray(res.data?.roots)
+                ? res.data.roots
+                    .filter((r) => r && typeof r.id === "string")
+                    .slice(0, 32)
+                    .map((r) => ({ id: truncateStr(r.id, 128), label: truncateStr(String(r.label ?? r.id), 256) }))
+                : [];
+            const files = Array.isArray(res.data?.files)
+                ? res.data.files
+                    .filter((f) => f && typeof f.path === "string")
+                    .slice(0, 250)
+                    .map((f) => ({
+                    root: truncateStr(String(f.root ?? roots[0]?.id ?? "main"), 128),
+                    path: truncateStr(f.path, 1024),
+                    status: truncateStr(String(f.status ?? "modified"), 32),
+                    ...(typeof f.added === "number" && Number.isInteger(f.added) && f.added >= 0 ? { added: f.added } : {}),
+                    ...(typeof f.deleted === "number" && Number.isInteger(f.deleted) && f.deleted >= 0 ? { deleted: f.deleted } : {}),
+                }))
+                : [];
+            const changes = { available: true, roots, files, truncated: res.data?.truncated === true };
+            return { reqId, ok: true, action, changes };
+        }
+        case "get_change_diff": {
+            const filePath = typeof req.filePath === "string" ? req.filePath.trim() : "";
+            const rootId = typeof req.rootId === "string" && req.rootId.trim() ? req.rootId.trim() : "main";
+            if (!filePath)
+                return { reqId, ok: false, action, error: "Missing filePath" };
+            const rpc = opts.desktopRpc;
+            if (!rpc)
+                return { reqId, ok: false, action, error: "Desktop RPC unavailable" };
+            const res = await rpc.call(pi, "get_change_diff", { root: rootId, path: filePath });
+            if (!res || !res.ok)
+                return { reqId, ok: false, action, error: truncateStr(res?.error?.message ?? "get_change_diff failed", MAX_ERROR_CHARS) };
+            const changeDiff = {
+                root: truncateStr(String(res.data?.root ?? rootId), 128),
+                path: truncateStr(String(res.data?.path ?? filePath), 1024),
+                diff: truncateStr(String(res.data?.diff ?? ""), 131_072),
+                truncated: res.data?.truncated === true,
+            };
+            return { reqId, ok: true, action, changeDiff };
+        }
+        case "get_subagent_thread": {
+            const taskId = typeof req.taskId === "string" ? req.taskId.trim() : "";
+            if (!taskId)
+                return { reqId, ok: false, action, error: "Missing taskId" };
+            const rpc = opts.desktopRpc;
+            if (!rpc)
+                return { reqId, ok: false, action, error: "Desktop RPC unavailable" };
+            const res = await rpc.call(pi, "get_subagent_thread", {
+                id: taskId,
+                ...(typeof req.sinceVersion === "number" ? { sinceVersion: req.sinceVersion } : {}),
+            });
+            if (!res || !res.ok)
+                return { reqId, ok: false, action, error: truncateStr(res?.error?.message ?? "get_subagent_thread failed", MAX_ERROR_CHARS) };
+            const items = Array.isArray(res.data?.items)
+                ? res.data.items
+                    .filter((it) => it && typeof it === "object")
+                    .slice(0, 200)
+                    .map((it) => ({
+                    kind: truncateStr(String(it.kind ?? "text"), 32),
+                    ...(typeof it.text === "string" ? { text: truncateStr(it.text, 16_384) } : {}),
+                    ...(typeof it.name === "string" ? { name: truncateStr(it.name, 128) } : {}),
+                    ...(typeof it.args === "string" ? { args: truncateStr(it.args, 4096) } : {}),
+                    ...(typeof it.running === "boolean" ? { running: it.running } : {}),
+                    ...(typeof it.isError === "boolean" ? { isError: it.isError } : {}),
+                    ...(typeof it.output === "string" ? { output: truncateStr(it.output, 16_384) } : {}),
+                }))
+                : [];
+            const subagentThread = {
+                id: taskId,
+                version: typeof res.data?.version === "number" && Number.isInteger(res.data.version) ? res.data.version : 0,
+                items,
+                ...(typeof res.data?.dropped === "number" && Number.isInteger(res.data.dropped) ? { dropped: res.data.dropped } : {}),
+                truncated: res.data?.truncated === true,
+            };
+            return { reqId, ok: true, action, subagentThread };
+        }
+        case "get_background_subagents":
+        case "set_background_subagents": {
+            const rpc = opts.desktopRpc;
+            if (!rpc) {
+                return { reqId, ok: false, action, backgroundSubagents: { available: false, effective: false }, error: "Desktop RPC unavailable" };
+            }
+            const method = action;
+            const params = action === "set_background_subagents"
+                ? {
+                    policy: req.policy === "on" ? "on" : "off",
+                    ...(typeof req.confirmation === "string" && req.confirmation.trim()
+                        ? { confirmationToken: req.confirmation.trim() }
+                        : {}),
+                }
+                : {};
+            const res = await rpc.call(pi, method, params);
+            if (!res) {
+                return { reqId, ok: true, action, backgroundSubagents: { available: false, effective: false } };
+            }
+            if (!res.ok) {
+                return {
+                    reqId,
+                    ok: false,
+                    action,
+                    backgroundSubagents: { available: false, effective: false },
+                    error: truncateStr(res.error?.message ?? `${action} failed`, MAX_ERROR_CHARS),
+                };
+            }
+            const st = res.data?.state && typeof res.data.state === "object" ? res.data.state : res.data;
+            const backgroundSubagents = {
+                available: true,
+                effective: st?.effective === true || st?.effective === "on",
+                ...(typeof st?.source === "string" ? { source: truncateStr(st.source, 32) } : {}),
+                ...(typeof st?.capability === "string" ? { capability: truncateStr(st.capability, 32) } : {}),
+                ...(typeof res.data?.status === "string" ? { status: truncateStr(res.data.status, 64) } : {}),
+                ...(typeof res.data?.confirmationToken === "string" ? { confirmation: truncateStr(res.data.confirmationToken, 128) } : {}),
+                ...(typeof res.data?.message === "string" ? { message: truncateStr(res.data.message, 500) } : {}),
+            };
+            return { reqId, ok: true, action, backgroundSubagents };
+        }
+        case "get_update_status": {
+            const rpc = opts.desktopRpc;
+            if (!rpc)
+                return { reqId, ok: true, action, updateStatus: { available: false } };
+            const res = await rpc.call(pi, "get_update_status", {});
+            if (!res || !res.ok)
+                return { reqId, ok: true, action, updateStatus: { available: false } };
+            const updateStatus = {
+                available: true,
+                ...(typeof res.data?.current === "string" ? { current: truncateStr(res.data.current, 64) } : {}),
+                ...(typeof res.data?.latest === "string" ? { latest: truncateStr(res.data.latest, 64) } : {}),
+                ...(typeof res.data?.updateAvailable === "boolean" ? { updateAvailable: res.data.updateAvailable } : {}),
+                ...(typeof res.data?.notes === "string" ? { notes: truncateStr(res.data.notes, 1000) } : {}),
+            };
+            return { reqId, ok: true, action, updateStatus };
+        }
+        case "list_models": {
+            const models = listAvailableModels(context);
+            return { reqId, ok: models.available, action, models, ...(models.available ? {} : { error: "Model registry unavailable" }) };
+        }
+        case "set_model": {
+            const provider = typeof req.provider === "string" ? req.provider.trim() : "";
+            const modelId = typeof req.modelId === "string" ? req.modelId.trim() : "";
+            if (!provider || !modelId)
+                return { reqId, ok: false, action, error: "provider and modelId are required" };
+            const ctx = context;
+            const setModel = pi?.setModel;
+            const available = ctx?.modelRegistry?.getAvailable?.() ?? [];
+            const found = available.find((m) => m?.provider === provider && m?.id === modelId);
+            if (!found || typeof setModel !== "function") {
+                return { reqId, ok: false, action, error: "Model not found or setModel unavailable" };
+            }
+            try {
+                const applied = await setModel.call(pi, found);
+                if (applied === false)
+                    return { reqId, ok: false, action, error: "Model change rejected" };
+                const refreshed = listAvailableModels(context);
+                return {
+                    reqId,
+                    ok: true,
+                    action,
+                    models: {
+                        ...refreshed,
+                        activeProvider: provider,
+                        activeModelId: modelId,
+                        items: refreshed.items.map((it) => ({ ...it, active: it.provider === provider && it.id === modelId })),
+                    },
+                };
+            }
+            catch (err) {
+                return { reqId, ok: false, action, error: safeError(err) };
+            }
+        }
+        case "get_queue":
+        case "edit_queued":
+        case "send_queued_now": {
+            const ctx = context;
+            if (action === "send_queued_now") {
+                try {
+                    ctx?.abort?.();
+                }
+                catch {
+                    /* ignore */
+                }
+            }
+            const hasPending = typeof ctx?.hasPendingMessages === "function" ? !!ctx.hasPendingMessages() : false;
+            return {
+                reqId,
+                ok: true,
+                action,
+                queue: {
+                    available: hasPending,
+                    canEdit: false,
+                    steering: [],
+                    followUp: [],
+                    poppedText: null,
+                },
+            };
         }
         default:
             return { reqId, ok: false, action, error: "Unsupported control action" };

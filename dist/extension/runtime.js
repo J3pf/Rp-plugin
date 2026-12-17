@@ -32,6 +32,7 @@ import { routeInbound, pendingAnswers } from "./inbound.js";
 import { pluginVersion } from "./version.js";
 import { SubagentTracker } from "./subagents.js";
 import { CommTracker } from "./comm.js";
+import { DesktopRpcBridge, DESKTOP_RPC_WIDGET_KEY } from "./desktop-rpc.js";
 import { handleGentleControl } from "./gentle-control.js";
 export class Runtime {
     pi;
@@ -76,6 +77,7 @@ export class Runtime {
     detectTheme;
     sessionManager;
     pendingSwitchControlReqId = null;
+    desktopRpc = new DesktopRpcBridge();
     initialBranch = null;
     cachedToolCount = -1;
     cachedToolMap = null;
@@ -330,6 +332,9 @@ export class Runtime {
                 if (key === "gentle-agents") {
                     this.subagents.onGentleAgentsWidget(lines);
                 }
+                else if (key === DESKTOP_RPC_WIDGET_KEY) {
+                    this.desktopRpc.onWidget(lines);
+                }
             },
         });
         this.maybeRegisterAskUser();
@@ -346,6 +351,7 @@ export class Runtime {
         if (this.disposed)
             return;
         this.disposed = true;
+        this.desktopRpc.dispose();
         const hadOpenPrompts = this.broker.openCount > 0;
         const pendingSwitchReqId = this.pendingSwitchControlReqId;
         this.pendingSwitchControlReqId = null;
@@ -551,6 +557,7 @@ export class Runtime {
         try {
             res = await handleGentleControl(this.pi, this.lastCtx, req, {
                 redactContent: this.cfg.redactContent,
+                desktopRpc: this.desktopRpc,
                 ...(this.sessionManager !== undefined ? { sessionManager: this.sessionManager } : {}),
             });
         }
