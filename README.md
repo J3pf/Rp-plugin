@@ -2,7 +2,7 @@
 
 Paquete de [Pi](https://github.com/earendil-works/pi) (`@j3pf/pi-rp`) y demonio de escritorio multiplataforma (`rp-host`) que conectan sesiones nativas de Pi y agentes externos (Antigravity/AGY, Claude Code, Codex y OpenCode) a la app móvil **RemotePi**, mediante un relay central o en **Modo directo** (`/rp serve`) con cifrado de extremo a extremo bidireccional (`enc1`, ECDH P-256 + HKDF-SHA256 + AES-256-GCM).
 
-> **Estado**: implementado (extensión + `rp-host`, **`v0.8.1`**). Requiere **Node.js ≥ 22.19**. Compatible con **Pi 1.5.x** y **gentle-pi `^5.0.0`** (rango probado `>=4.0.0 <6.0.0`).
+> **Estado**: implementado (extensión + `rp-host`, **`v0.10.1`**). Requiere **Node.js ≥ 22.19**. Compatible con **Pi 1.5.x** y **gentle-pi `^5.0.0`** (rango probado `>=4.0.0 <6.0.0`). Incluye **`@j3pf/piquota` `v0.17.0`** empaquetado como dependencia.
 > **Repositorios hermanos**: [`Rp-relay`](https://github.com/J3pf/Rp-relay) (contratos [`docs/PROTOCOLO.md`](https://github.com/J3pf/Rp-relay/blob/main/docs/PROTOCOLO.md) y [`docs/PROTOCOLO-V2.md`](https://github.com/J3pf/Rp-relay/blob/main/docs/PROTOCOLO-V2.md)) · [`Rp-app`](https://github.com/J3pf/Rp-app) (app móvil Android e iOS).
 > **Distribución**: ni `@j3pf/pi-rp` ni `@j3pf/rp-relay` se publican en npm; las versiones oficiales se distribuyen por tags/GitHub Releases y GHCR.
 
@@ -14,21 +14,21 @@ Paquete de [Pi](https://github.com/earendil-works/pi) (`@j3pf/pi-rp`) y demonio 
 
 ```bash
 # Pi estándar (~/.pi/agent)
-pi install git:github.com/J3pf/Rp-plugin@v0.8.1
+pi install git:github.com/J3pf/Rp-plugin@v0.10.1
 
 # gentle-shell (~/.gentle-shell/agent)
-gentle-shell install git:github.com/J3pf/Rp-plugin@v0.8.1
+gentle-shell install git:github.com/J3pf/Rp-plugin@v0.10.1
 ```
 
 ### Alternativa offline (tarball de la release)
 
-Pi registra la ruta local donde se instala el paquete; descomprime el `.tgz` en una ubicación permanente (por ejemplo, `~/.pi/agent/packages/j3pf-pi-rp-0.8.1`):
+Pi registra la ruta local donde se instala el paquete; descomprime el `.tgz` en una ubicación permanente (por ejemplo, `~/.pi/agent/packages/j3pf-pi-rp-0.10.1`):
 
 ```bash
-mkdir -p ~/.pi/agent/packages/j3pf-pi-rp-0.8.1
-tar -xzf j3pf-pi-rp-0.8.1.tgz -C ~/.pi/agent/packages/j3pf-pi-rp-0.8.1 --strip-components=1
-cd ~/.pi/agent/packages/j3pf-pi-rp-0.8.1 && npm install --omit=dev
-cd ~/.pi/agent && pi install ./packages/j3pf-pi-rp-0.8.1
+mkdir -p ~/.pi/agent/packages/j3pf-pi-rp-0.10.1
+tar -xzf j3pf-pi-rp-0.10.1.tgz -C ~/.pi/agent/packages/j3pf-pi-rp-0.10.1 --strip-components=1
+cd ~/.pi/agent/packages/j3pf-pi-rp-0.10.1 && npm install --omit=dev
+cd ~/.pi/agent && pi install ./packages/j3pf-pi-rp-0.10.1
 ```
 
 ### Desde código fuente local
@@ -41,9 +41,9 @@ pi install .
 
 ### Actualización desde una versión anterior
 
-- **Instalación `git:` existente**: vuelve a ejecutar `pi install git:github.com/J3pf/Rp-plugin@v0.8.1` (o con `gentle-shell install`). Pi actualiza el clon y el registro automáticamente.
+- **Instalación `git:` existente**: vuelve a ejecutar `pi install git:github.com/J3pf/Rp-plugin@v0.10.1` (o con `gentle-shell install`). Pi actualiza el clon y el registro automáticamente.
   > **Advertencia**: no ejecutes `pi remove` con un ref anterior (`@vX.Y.Z`). Pi identifica el paquete por repositorio, no por tag; `pi remove` desinstala el plugin por completo.
-- **Migración desde una ruta local previa**: instala primero `git:github.com/J3pf/Rp-plugin@v0.8.1`, elimina la ruta antigua desde `~/.pi/agent` con `pi remove ./packages/j3pf-pi-rp-...` y reinicia tus sesiones de Pi. Actualiza el servicio de host con `rp-host install` (o permite que la auto-reparación lo migre al iniciar Pi).
+- **Migración desde una ruta local previa**: instala primero `git:github.com/J3pf/Rp-plugin@v0.10.1`, elimina la ruta antigua desde `~/.pi/agent` con `pi remove ./packages/j3pf-pi-rp-...` y reinicia tus sesiones de Pi. Actualiza el servicio de host con `rp-host install` (o permite que la auto-reparación lo migre al iniciar Pi).
 
 ### Inicio rápido (emparejamiento)
 
@@ -85,8 +85,8 @@ systemctl --user enable --now engram-http.service
 | Eventos de Pi → `agent.event` (coalescidos, truncados, `redactContent`), snapshots y estado | `forwarder.ts`, `snapshot.ts`, `status.ts` |
 | Espejo de diálogos (`select`/`confirm`/`input`/`editor`) y carrera terminal ⇄ móvil | `prompts/mirror.ts`, `prompts/broker.ts`, `prompts/classify.ts` |
 | Adaptadores de `ask_user`, `ask_user_choice` / `ask_user_question` (`gentle-pi ^5.0.0`) y consentimiento de review | `prompts/adapters/` (`review-consent.ts`, `gentle-ask-user-*.ts`, `pi-ask-user.ts`) |
-| Compatibilidad con **Gentle Shell Desktop y Server** (`gentle-desktop` / `gentle-server` / `terminal`, `prewarm()` sin fantasmas, widget `gentle-agents` y `gentle_ui` hasta 64 KiB) | `environment.ts`, `index.ts`, `forwarder.ts`, `subagents.ts` |
-| **Gentle Control Plane** (`agent.control`): permisos (`normal`/`auto`/`yolo`/`super-yolo`), modo revisión RDD, perfiles de modelos, sesiones recientes y cancelación de subagentes vía owner-services en proceso | `gentle-control.ts`, `runtime.ts`, `inbound.ts` |
+| Compatibilidad con **Gentle Shell Desktop y Server** (`gentle-desktop` / `gentle-server` / `terminal`, `prewarm()` sin fantasmas, widget `gentle-agents` y `gentle_ui` hasta 64 KiB en `tool_execution_update` y `tool_execution_end`) | `environment.ts`, `index.ts`, `forwarder.ts`, `subagents.ts` |
+| **Gentle Control Plane y `desktop-rpc/v1`** (`agent.control`): permisos (`normal`/`auto`/`yolo`/`super-yolo`), modo revisión RDD, perfiles, sesiones recientes, cancelación e hilo de subagentes, jobs en segundo plano, cambios de sesión con filtro de secretos, política `background_subagents`, estado de actualización, `desktopRpcAvailable` (con guard `pi.getCommands()`) y selector dinámico de modelos (`list_models`/`set_model`) | `desktop-rpc.ts`, `gentle-control.ts`, `runtime.ts`, `inbound.ts` |
 | Autorizaciones propias (sin `gentle-pi`) y herramienta `rp_ask_user` condicional | `prompts/gate.ts`, `prompts/askUser.ts` |
 | Entrega de mensajes del móvil (`api`, `interactive`, `herdr`) y comandos slash (`/model`, `/thinking`, `/term`) | `delivery/` |
 | Adjuntos entrantes (imágenes inline, resto en inbox) y subida inline de media del agente (`agent_media` → `/v1/blobs`) | `attachments.ts`, `src/shared/media-upload.ts` (`AgentMediaUploader`) |
@@ -106,12 +106,12 @@ systemctl --user enable --now engram-http.service
 | Preguntas interactivas de AGY | Espejo bidireccional de `ask_question` hacia el móvil con inyección de pulsaciones en la TUI (`bridge/agy-ask-question.ts`). |
 | Explorador remoto de archivos | `host.files.list` y `host.file.read` acotados a `roots` y filtrados contra secretos (`files.ts`, `validate.ts`). |
 | Memoria persistente Engram | `host.memory.query`: puente endurecido hacia la API HTTP local de Engram (`ENGRAM_URL` o `http://127.0.0.1:7437`, fail-closed por proyecto y bloqueado con `redactContent`) (`memory.ts`). |
-| Workspaces de Gentle Shell Desktop | Descubrimiento con caché warm vía `gsd workspace list --json` (sin shell) o fallback `workspaces.json`, confinado a `roots` en `host.dirs` (`workspaces.ts`). |
-| Exportación de archivos PC → móvil | `host.file_export`: sube archivos validados (hasta 25 MiB) a `POST /v1/blobs` con protección `O_NOFOLLOW` e inode/dev (`file-export.ts`). |
+| Workspaces y puente `gentle-shell-server` | Descubrimiento con caché warm vía `gsd workspace list --json` / `workspaces.json` en `host.dirs` (`workspaces.ts`), y puente JSONL `gentle-shell-server stdio` (`gentle-shell-server.ts`) para `host.gentle_sessions` (`list`/`wake`/`hibernate`/`close`) y `host.gentle_bots` (Private Bots, tareas, respuestas y agenda diaria con confinamiento a `roots`). |
+| Exportación de archivos PC → móvil | `host.file_export`: sube archivos validados (hasta 25 MiB) a `POST /v1/blobs` con protección `O_NOFOLLOW`, inode/dev, guard UNC y soporte confinado para artefactos raster de AGY (`file-export.ts`). |
 | Terminal interactiva en vivo | `host.term.snapshot` (tail de 32 KiB sin ANSI + ETag) y `host.term.input` con lista blanca de teclas (`terminal.ts`). |
 | Túnel HTTP para servidores dev locales | `host.tunnel.http.req` / `.res` / `.chunk`: proxy exclusivamente por loopback a puertos dev descubiertos, filtrando cabeceras sensibles (`tunnel.ts`). |
-| Git diff, discard y worktrees aislados | `host.git_diff`, `host.git_discard`, creación de worktree en `.rp-worktrees/` vía `host.spawn` (con `worktree`) y limpieza segura vía `host.worktree.remove` (`git.ts`). |
-| Telemetría, cuotas y ciclo de vida | `activeTask`, `gitDirty`, progreso OSC 7501 (`rp:progress`), uso de contexto, cuotas de IA vía `piquota --json` (`quota.ts`) y sincronía bidireccional de cierre de paneles (`host.herdr_close`). |
+| Git diff, discard, worktrees y `continueLast` | `host.git_diff`, `host.git_discard`, creación de worktree en `.rp-worktrees/` o continuación de última sesión (`continueLast` → `--continue` / `resume --last`) vía `host.spawn`, y limpieza segura vía `host.worktree.remove` (`git.ts`, `manager.ts`). |
+| Telemetría, cuotas (`piquota` v0.17) y ciclo de vida | `activeTask`, `gitDirty`, progreso OSC 7501 (`rp:progress`), uso de contexto, cuotas de IA vía `@j3pf/piquota` v0.17.0 embebido (sparklines, ritmo/pace, burn rate, gasto, `resetCredits`, provenance y recomendación) (`quota.ts`) y sincronía bidireccional de cierre de paneles (`host.herdr_close`). |
 | Stack embebido de Modo directo | `serve/{index,relay,supervisor,tunnel}.ts`: relay `single-host` y transportes supervisados (`cloudflared`, `cloudflare-named`, `tailscale`, `tailscale-serve`, `lan`, `none`) con reutilización/validación estricta de puerto y sonda `/healthz` HTTPS fijada por certificado. |
 
 ---
