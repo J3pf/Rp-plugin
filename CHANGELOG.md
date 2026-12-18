@@ -5,6 +5,20 @@ All notable changes to `@j3pf/pi-rp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-17
+
+Integración completa de **Gentle Shell v0.1.37**, actualización del `@j3pf/piquota v0.17.0` embebido, exportación confinada de artefactos raster de AGY y endurecimiento de seguridad auditado.
+
+### Added
+- **Puente `gentle-shell-server stdio` (`src/host/gentle-shell-server.ts`)**: soporte para `host.gentle_sessions` (`list`, `wake`, `hibernate`, `close`) y `host.gentle_bots` (Private Bots, asignaciones, respuestas y agenda diaria) con confinamiento `resolveWithinRoots`, validación 16-hex, listeners `EPIPE` en `stdin`/`stdout`/`stderr`, escalación `SIGKILL` y degradación limpia (`available: false`).
+- **Puente `desktop-rpc/v1` y `modelRegistry` (`src/extension/desktop-rpc.ts`, `src/extension/gentle-control.ts`)**: `list_jobs`, `get_job_output`, `cancel_job`, `get_changes`, `get_change_diff`, `get_subagent_thread`, `get_background_subagents`, `set_background_subagents`, `get_update_status`, `desktopRpcAvailable` en `get_state`, y `list_models`/`set_model` con precios; protegido por verificación `pi.getCommands()` antes de `/gentle:desktop` y `isBlockedSecretPath` en cambios/diffs.
+- **`continueLast` en `host.spawn`**: `buildLauncherCommand` añade `--continue` (Pi, `gentle-shell`, Claude Code) o `resume --last` (Codex) sin interpolar entrada de usuario.
+- **`@j3pf/piquota v0.17.0` embebido**: telemetría tipada completa (sparklines, burn rate, ritmo/pace, gasto, `resetCredits`, provenance y recomendación de lanzador).
+- **Exportación confinada de imágenes AGY**: `host.file_export` admite artefactos raster de brain/AGY bajo verificación estricta de rutas, symlinks y guard UNC.
+
+### Fixed
+- Preserva el presupuesto de `gentle_ui` (64 KiB) en `tool_execution_update` para desbloquear revisiones `wait: true`.
+
 ## [0.10.1] - 2026-12-16
 
 Ejecución determinista del `@j3pf/piquota v0.16.0` embebido y distribución autocontenida en el tarball del release sin requerir `git`.
