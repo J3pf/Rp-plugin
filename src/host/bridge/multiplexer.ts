@@ -12,6 +12,7 @@ import {
 export interface MultiplexerPromptResult {
   ok: boolean;
   error?: "agent_blocked" | "unavailable";
+  detail?: string;
 }
 
 export type MultiplexerListResult =
@@ -75,8 +76,9 @@ export class HerdrAdapter implements MultiplexerAdapter {
     });
     if (res.code !== 0) {
       const out = `${res.stderr ?? ""}\n${res.stdout ?? ""}`;
-      if (/agent_blocked/i.test(out)) return { ok: false, error: "agent_blocked" };
-      return { ok: false, error: "unavailable" };
+      const detail = (res.stderr || res.stdout || `exit code ${res.code}`).trim().slice(0, 200);
+      if (/agent_blocked/i.test(out)) return { ok: false, error: "agent_blocked", detail };
+      return { ok: false, error: "unavailable", detail };
     }
     return { ok: true };
   }

@@ -35,6 +35,7 @@ import { LruSet, atomicWriteFileSync, errMsg, safeUser, stripAnsi, truncateBytes
 export { extractRecentCommandOutput, gateSocketPath, herdrPriorityStatusRank, installAgyHooks, mapHerdrAgentStatus, parseHerdrAgentList, parseTerminalContextUsage, readExternalAgentContextUsage, readExternalAgentMetadata, readExternalAgentModel, readHerdrPanelSortMode, runAgyHook, sortHerdrAgentsForDisplay, };
 const OPTIMISTIC_WORKING_MS = 8_000;
 const HERDR_FAIL_BACKOFF_MS = [5_000, 15_000, 30_000, 60_000];
+const DEFAULT_ADAPTER_OFFLINE_AFTER_FAILURES = 3;
 const HERDR_ZERO_SESSIONS_POLL_MS = 15_000;
 const ORDER_HELLO_DEBOUNCE_MS = 1_500;
 const GIT_REFRESH_DEBOUNCE_MS = 3_000;
@@ -1200,6 +1201,7 @@ export class BridgedAgentSession {
             if (!b.asCommand) {
                 const res = await this.adapter.deliverPrompt(this.info.paneId, text);
                 if (!res.ok) {
+                    this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] deliverPrompt failed (${this.adapter.name}, error=${res.error ?? "unavailable"})${res.detail ? `: ${res.detail}` : ""}`);
                     if (res.error === "agent_blocked") {
                         return sendAck("rejected", "herdr", "agent_blocked");
                     }
@@ -1208,8 +1210,10 @@ export class BridgedAgentSession {
             }
             else {
                 const sent = await this.adapter.sendText(this.info.paneId, text, 5_000);
-                if (!sent)
+                if (!sent) {
+                    this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] sendText failed (${this.adapter.name})`);
                     return sendAck("rejected", "herdr", "herdr_unavailable");
+                }
                 await this.adapter.sendKeys(this.info.paneId, ["Enter"], 5_000);
             }
             if (b.clientMsgId)
@@ -1254,7 +1258,8 @@ export class BridgedAgentSession {
             this.commandTimer.unref?.();
             return;
         }
-        catch {
+        catch (e) {
+            this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] message delivery error (${this.adapter.name}): ${errMsg(e)}`);
             return sendAck("rejected", "herdr", "herdr_unavailable");
         }
     }
@@ -1592,8 +1597,10 @@ export class HerdrAgentBridge {
     eventDebounceTimer = null;
     pollPromise = null;
     stopped = false;
-    herdrListFailing = false;
     consecutiveListFailures = 0;
+    adapterListFailures = new Map();
+    failingAdapters = new Set();
+    adapterOfflineThreshold;
     gate;
     runner;
     adapters;
@@ -1604,6 +1611,7 @@ export class HerdrAgentBridge {
     constructor(o) {
         this.o = o;
         this.runner = o.runner ?? realRun;
+        this.adapterOfflineThreshold = Math.max(1, o.adapterOfflineAfterFailures ?? DEFAULT_ADAPTER_OFFLINE_AFTER_FAILURES);
         this.adapters =
             o.adapters && o.adapters.length > 0
                 ? [...o.adapters]
@@ -1795,6 +1803,8 @@ export class HerdrAgentBridge {
         this.missingPolls.clear();
         this.gateCreatedAt.clear();
         this.closedPanesUntil.clear();
+        this.adapterListFailures.clear();
+        this.failingAdapters.clear();
     }
     getActiveSessions() {
         return [...this.sessionsByKey.values()];
@@ -1832,6 +1842,23 @@ export class HerdrAgentBridge {
         }, 5_000);
         t.unref?.();
     }
+    disconnectAdapterSessions(adapterName, failures) {
+        let disconnected = 0;
+        for (const [key, session] of this.sessionsByKey.entries()) {
+            if (session.adapterName !== adapterName)
+                continue;
+            // Stop the relay WebSocket cleanly so the agent is marked offline without sending agent.closed.
+            // persistedSessions is kept intact so sessions reconnect automatically once the multiplexer recovers.
+            session.stop();
+            this.sessionsByKey.delete(key);
+            this.missingPolls.delete(key);
+            this.gateCreatedAt.delete(key);
+            disconnected += 1;
+        }
+        if (disconnected > 0) {
+            this.o.onLog?.(`disconnected ${disconnected} ${adapterName} session(s) after ${failures} consecutive list failures`);
+        }
+    }
     async runPoll() {
         try {
             const results = await Promise.all(this.adapters.map(async (adapter) => ({
@@ -1841,38 +1868,32 @@ export class HerdrAgentBridge {
             if (this.stopped)
                 return;
             const successfulAdapters = new Set();
-            const failedSummary = [];
             for (const { adapter, res } of results) {
                 if (res.ok) {
                     successfulAdapters.add(adapter.name);
+                    this.adapterListFailures.delete(adapter.name);
+                    if (this.failingAdapters.delete(adapter.name)) {
+                        this.o.onLog?.(`${adapter.name} agent list recovered`);
+                    }
                 }
                 else {
-                    failedSummary.push(`${adapter.name}${res.code !== undefined ? ` (code=${res.code})` : ""}${res.detail ? `: ${res.detail}` : ""}`);
+                    const failures = (this.adapterListFailures.get(adapter.name) ?? 0) + 1;
+                    this.adapterListFailures.set(adapter.name, failures);
+                    if (!this.failingAdapters.has(adapter.name)) {
+                        this.failingAdapters.add(adapter.name);
+                        this.o.onLog?.(`${adapter.name} agent list failed (code=${res.code ?? "err"})${res.detail ? `: ${res.detail}` : ""}`);
+                    }
+                    if (failures >= this.adapterOfflineThreshold) {
+                        this.disconnectAdapterSessions(adapter.name, failures);
+                    }
                 }
             }
-            const isSingleHerdr = this.adapters.length === 1 && this.adapters[0].name === "herdr";
             if (successfulAdapters.size === 0) {
                 this.consecutiveListFailures += 1;
-                if (!this.herdrListFailing) {
-                    this.herdrListFailing = true;
-                    if (isSingleHerdr) {
-                        const firstRes = results[0].res;
-                        const code = !firstRes.ok ? firstRes.code : undefined;
-                        const detail = !firstRes.ok ? firstRes.detail : "";
-                        this.o.onLog?.(`herdr agent list failed (code=${code ?? "err"})${detail ? `: ${detail}` : ""}`);
-                    }
-                    else {
-                        this.o.onLog?.(`multiplexer agent list failed: ${failedSummary.join("; ")}`);
-                    }
-                }
                 this.expireIdleGateSessions(Date.now());
                 return;
             }
             this.consecutiveListFailures = 0;
-            if (this.herdrListFailing) {
-                this.herdrListFailing = false;
-                this.o.onLog?.(isSingleHerdr ? "herdr agent list recovered" : "multiplexer agent list recovered");
-            }
             const now = Date.now();
             for (const [paneId, until] of this.closedPanesUntil.entries()) {
                 if (now >= until)

@@ -15,6 +15,7 @@ import {
   readJsonlHeadLine,
 } from "../src/host/bridge/external-metadata.ts";
 import { BridgedAgentSession, HerdrAgentBridge } from "../src/host/herdr-bridge.ts";
+import { HerdrAdapter, type MultiplexerAdapter } from "../src/host/bridge/multiplexer.ts";
 import type { Envelope } from "../src/shared/protocol.ts";
 import { rmTmpDir } from "./helpers.ts";
 
@@ -793,6 +794,201 @@ function makeTestSocketPath(dir: string, name = "gate.sock"): string {
         expect(logs.filter((l) => l.includes("herdr agent list recovered"))).toHaveLength(1);
       } finally {
         bridge.stop();
+      }
+    });
+
+    it("disconnects crashed adapter sessions as offline without agent.closed even when sibling adapter stays healthy, and reconnects on recovery", async () => {
+      const dir = mkTmp("rp-adapter-down-");
+      const cfg: RpConfig = { ...DEFAULT_CONFIG, relayUrl: "https://relay.example.com", machineId: "M1", machineToken: "T1" };
+      const logs: string[] = [];
+      const transports: FakeTransport[] = [];
+      const stoppedConns: number[] = [];
+
+      let herdrHealthy = true;
+      const herdrAgent = {
+        agent: "agy" as const,
+        sessionId: "conv-herdr-1",
+        status: "idle" as const,
+        cwd: dir,
+        paneId: "w1:p1",
+        tabId: "w1:t1",
+        workspaceId: "w1",
+        title: "Herdr Session",
+        stateChangeSeq: 1,
+      };
+      const rexAgent = {
+        agent: "agy" as const,
+        sessionId: "conv-rex-1",
+        status: "idle" as const,
+        cwd: dir,
+        paneId: "rex-blk-1",
+        tabId: null,
+        workspaceId: null,
+        title: "Rex Session",
+        stateChangeSeq: 1,
+      };
+
+      const herdrAdapter: MultiplexerAdapter = {
+        name: "herdr",
+        session: null,
+        listAgents: async () =>
+          herdrHealthy
+            ? { ok: true, agents: [herdrAgent] }
+            : { ok: false, code: 1, detail: "connect refused: herdr.sock" },
+        deliverPrompt: async () => ({ ok: true }),
+        sendText: async () => true,
+        sendKeys: async () => true,
+        capturePane: async () => "",
+        closePane: async () => true,
+      };
+      const rexAdapter: MultiplexerAdapter = {
+        name: "rex",
+        session: null,
+        listAgents: async () => ({ ok: true, agents: [rexAgent] }),
+        deliverPrompt: async () => ({ ok: true }),
+        sendText: async () => true,
+        sendKeys: async () => true,
+        capturePane: async () => "",
+        closePane: async () => true,
+      };
+
+      const bridge = new HerdrAgentBridge({
+        relayUrl: "https://relay.example.com",
+        machineId: "M1",
+        token: "T1",
+        cfg,
+        herdrSession: null,
+        adapters: [herdrAdapter, rexAdapter],
+        socketPath: makeTestSocketPath(dir, "gate.sock"),
+        stateFile: null,
+        pollIntervalMs: 60_000,
+        adapterOfflineAfterFailures: 3,
+        onLog: (m) => logs.push(m),
+        connectionFactory: (opts) => {
+          const idx = transports.length;
+          const conn = new Connection({
+            ...opts,
+            transportFactory: (_name, h) => {
+              const t = new FakeTransport("ws", h);
+              transports.push(t);
+              queueMicrotask(() => t.open());
+              return t;
+            },
+          });
+          const origStop = conn.stop.bind(conn);
+          conn.stop = () => {
+            stoppedConns.push(idx);
+            origStop();
+          };
+          return conn;
+        },
+      });
+
+      try {
+        // Initial poll discovers both herdr and rex sessions.
+        await bridge.poll();
+        expect(bridge.getActiveSessions().map((s) => s.adapterName).sort()).toEqual(["herdr", "rex"]);
+
+        // Herdr crashes while rex stays healthy: polls 1 and 2 tolerate brief hiccups but log failure once.
+        herdrHealthy = false;
+        await bridge.poll();
+        await bridge.poll();
+        expect(logs.filter((l) => l.includes("herdr agent list failed (code=1): connect refused: herdr.sock"))).toHaveLength(1);
+        expect(bridge.getActiveSessions().map((s) => s.adapterName).sort()).toEqual(["herdr", "rex"]);
+
+        // Poll 3 hits offline threshold -> disconnects only herdr session cleanly (no agent.closed), rex stays live.
+        await bridge.poll();
+        expect(bridge.getActiveSessions().map((s) => s.adapterName)).toEqual(["rex"]);
+        expect(stoppedConns).toContain(0);
+        expect(stoppedConns).not.toContain(1);
+        expect(transports[0]!.sent.some((e) => e.t === "agent.closed")).toBe(false);
+        expect(logs.some((l) => l.includes("disconnected 1 herdr session(s) after 3 consecutive list failures"))).toBe(true);
+
+        // Herdr recovers -> logs recovery once and reconnects the herdr session automatically.
+        herdrHealthy = true;
+        await bridge.poll();
+        expect(logs.filter((l) => l.includes("herdr agent list recovered"))).toHaveLength(1);
+        expect(bridge.getActiveSessions().map((s) => s.adapterName).sort()).toEqual(["herdr", "rex"]);
+      } finally {
+        bridge.stop();
+      }
+    });
+
+    it("logs real deliverPrompt stderr detail when herdr agent prompt fails", async () => {
+      const dir = mkTmp("rp-deliver-log-");
+      const cfg: RpConfig = { ...DEFAULT_CONFIG, relayUrl: "https://relay.example.com", machineId: "M1", machineToken: "T1" };
+      const logs: string[] = [];
+      let transport: FakeTransport | null = null;
+
+      const adapter = new HerdrAdapter({
+        herdrSession: null,
+        runner: async () => ({ code: 1, stdout: "", stderr: "server not running: herdr.sock missing" }),
+      });
+
+      const session = new BridgedAgentSession(
+        {
+          agent: "agy",
+          sessionId: "conv-deliver-fail",
+          status: "idle",
+          cwd: dir,
+          paneId: "w1B:p1",
+          tabId: "w1B:t1",
+          workspaceId: "w1B",
+          title: "Deliver Fail Test",
+          stateChangeSeq: 1,
+        },
+        {
+          relayUrl: "https://relay.example.com",
+          machineId: "M1",
+          token: "T1",
+          cfg,
+          herdrSession: null,
+          runner: async () => ({ code: 1, stdout: "", stderr: "server not running: herdr.sock missing" }),
+          adapter,
+          sealer: null,
+          onLog: (m) => logs.push(m),
+          connectionFactory: (opts) =>
+            new Connection({
+              ...opts,
+              transportFactory: (_name, h) => {
+                transport = new FakeTransport("ws", h);
+                return transport;
+              },
+            }),
+        },
+      );
+
+      try {
+        transport!.open();
+        transport!.receive({
+          v: 1,
+          id: "w-1",
+          t: "agent.welcome",
+          ts: Date.now(),
+          d: { serverTime: Date.now(), lastSeq: null, pendingAnswers: [] },
+        });
+        transport!.receive({
+          v: 1,
+          id: "m-1",
+          t: "user.message",
+          ts: Date.now(),
+          d: { text: "si eso", clientMsgId: "c-1" },
+        });
+        await vi.waitFor(() => {
+          expect(transport!.sent.some((e) => e.t === "user.message.ack")).toBe(true);
+        });
+        const ack = transport!.sent.find((e) => e.t === "user.message.ack")!;
+        expect((ack.d as { disposition: string; error: string }).disposition).toBe("rejected");
+        expect((ack.d as { disposition: string; error: string }).error).toBe("herdr_unavailable");
+        expect(
+          logs.some(
+            (l) =>
+              l.includes("[agy:w1B:p1] deliverPrompt failed (herdr, error=unavailable)") &&
+              l.includes("server not running: herdr.sock missing"),
+          ),
+        ).toBe(true);
+      } finally {
+        session.stop();
       }
     });
 

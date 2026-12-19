@@ -571,14 +571,14 @@ export class RexAdapter implements MultiplexerAdapter {
   }
 
   async deliverPrompt(paneId: string, text: string): Promise<MultiplexerPromptResult> {
-    if (!this.isValidPaneId(paneId)) return { ok: false, error: "unavailable" };
+    if (!this.isValidPaneId(paneId)) return { ok: false, error: "unavailable", detail: "invalid paneId" };
     if (this.blockStatusMap.get(paneId) === "waiting_input") {
       return { ok: false, error: "agent_blocked" };
     }
     const sent = await this.sendText(paneId, text, 10_000);
-    if (!sent) return { ok: false, error: "unavailable" };
+    if (!sent) return { ok: false, error: "unavailable", detail: "rex send failed" };
     const entered = await this.sendKeys(paneId, ["enter"], 5_000);
-    if (!entered) return { ok: false, error: "unavailable" };
+    if (!entered) return { ok: false, error: "unavailable", detail: "rex send-key enter failed" };
     return { ok: true };
   }
 
