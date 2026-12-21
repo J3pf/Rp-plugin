@@ -20,6 +20,32 @@ const MAX_SUBAGENT_THINKING_BYTES = 1024;
 const MAX_SUBAGENT_RESULT_BYTES = 4096;
 const MAX_BG_TASKS = 50;
 const CHILD_MODEL_CHECK_THROTTLE_MS = 10_000;
+function formatCompactionTokenCount(n) {
+    return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+}
+function formatAgyCheckpointSummary(step) {
+    const inTok = toNonNegInt(step.input_tokens);
+    const outTok = toNonNegInt(step.output_tokens);
+    let header = "";
+    if (inTok > 0 && outTok > 0) {
+        header = `${formatCompactionTokenCount(inTok)} → ~${formatCompactionTokenCount(outTok)} tokens (resumen)`;
+    }
+    else if (inTok > 0) {
+        header = `${formatCompactionTokenCount(inTok)} tokens compactados`;
+    }
+    else if (outTok > 0) {
+        header = `~${formatCompactionTokenCount(outTok)} tokens (resumen)`;
+    }
+    let body = typeof step.content === "string" ? step.content.trim() : "";
+    if (body) {
+        body = body
+            .replace(/^#\s*Resuming from a compaction\s*/i, "")
+            .replace(/^You are continuing work on the task described above[^\n]*\n*/i, "")
+            .trim();
+    }
+    const combined = header && body ? `${header}\n\n${body}` : header || body || "Contexto de conversación compactado";
+    return truncateBytes(combined, LIMITS.resultMaxBytes).text;
+}
 export const DEFAULT_BG_TASK_MAX_IDLE_MS = 5 * 60 * 1000;
 export const MAX_SNAPSHOT_BYTES = 220 * 1024;
 function mediaUriToPath(uri) {
@@ -630,12 +656,27 @@ export class AgyTranscriptReader {
         else if (step.type === "SYSTEM_MESSAGE") {
             this.handleSystemMessageStep(step, eid, at, isRedacted, outEvents);
         }
+        else if (step.type === "CHECKPOINT") {
+            this.handleCheckpointStep(step, eid, at, isRedacted, outEvents);
+        }
         else if (step.type === "PLANNER_RESPONSE") {
             this.handlePlannerResponseStep(step, stepIndex, eid, at, isRedacted, outEvents);
         }
         else if (step.type === "GENERIC" && this.pendingTools.length > 0) {
             this.handleGenericStep(step, eid, at, isRedacted, outEvents);
         }
+    }
+    handleCheckpointStep(step, eid, at, isRedacted, outEvents) {
+        if (step.status && step.status !== "DONE")
+            return;
+        this.pendingTools = [];
+        const outTok = toNonNegInt(step.output_tokens);
+        if (outTok > 0) {
+            this.lastContextUsage = computeContextUsage(outTok, this.lastModel);
+        }
+        const summary = formatAgyCheckpointSummary(step);
+        this.entries.push({ eid, kind: "compaction", at, msg: isRedacted ? {} : { summary } });
+        outEvents.push({ type: "session_compact", ...(isRedacted ? {} : { summary }) });
     }
     handleUserInputStep(step, eid, at, isRedacted, outEvents) {
         // Flush any unmatched pending tools before a new user turn

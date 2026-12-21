@@ -52,9 +52,16 @@ interface ClaudeMessageRaw {
 
 interface ClaudeEntryRaw {
   type?: string;
+  subtype?: string;
   uuid?: string;
   timestamp?: string | number;
   isMeta?: boolean;
+  isCompactSummary?: boolean;
+  content?: unknown;
+  compactMetadata?: {
+    trigger?: string;
+    preTokens?: number;
+  };
   model?: unknown;
   usage?: Record<string, unknown>;
   message?: ClaudeMessageRaw;
@@ -264,6 +271,7 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
   private remainder = "";
   private lineSeq = 0;
   private lastEntryAt = 0;
+  private lastCompactBoundaryAt = 0;
   private seenIds = new LruSet<string>(MAX_SEEN_IDS);
   private entries: SnapshotEntry[] = [];
   private pendingTools = new Map<string, PendingClaudeTool>();
@@ -373,8 +381,11 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
         }
         if (!entry || typeof entry !== "object") continue;
         const entryType = entry.type;
-        if (!entryType || IGNORED_ENTRY_TYPES.has(entryType)) continue;
-        if (entryType !== "user" && entryType !== "assistant") continue;
+        const isCompactSystem =
+          entryType === "system" &&
+          (entry.subtype === "compact_boundary" || entry.subtype === "microcompact_boundary");
+        if (!entryType || (!isCompactSystem && IGNORED_ENTRY_TYPES.has(entryType))) continue;
+        if (!isCompactSystem && entryType !== "user" && entryType !== "assistant") continue;
         if (entryType === "user" && entry.isMeta === true) continue;
 
         const seq = this.lineSeq++;
@@ -428,11 +439,58 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
 
   private processEntry(entry: ClaudeEntryRaw, baseId: string, outEvents: Record<string, unknown>[]): void {
     const isRedacted = this.redact();
-    if (entry.type === "user") {
+    if (
+      entry.type === "system" &&
+      (entry.subtype === "compact_boundary" || entry.subtype === "microcompact_boundary")
+    ) {
+      this.handleCompactBoundary(entry, baseId, isRedacted, outEvents);
+    } else if (entry.type === "user" && entry.isCompactSummary === true) {
+      this.handleCompactSummaryUserEntry(entry, baseId, isRedacted, outEvents);
+    } else if (entry.type === "user") {
       this.handleUserEntry(entry, baseId, isRedacted, outEvents);
     } else if (entry.type === "assistant") {
       this.handleAssistantEntry(entry, baseId, isRedacted, outEvents);
     }
+  }
+
+  private handleCompactBoundary(
+    entry: ClaudeEntryRaw,
+    baseId: string,
+    isRedacted: boolean,
+    outEvents: Record<string, unknown>[],
+  ): void {
+    const at = this.nextTimestamp(entry.timestamp);
+    this.settleOrphanedSyncWork(at, isRedacted, outEvents);
+    this.lastCompactBoundaryAt = at;
+    const preTokens = toNonNegInt(entry.compactMetadata?.preTokens);
+    const label =
+      preTokens > 0
+        ? `${preTokens >= 1000 ? `${(preTokens / 1000).toFixed(1)}k` : preTokens} tokens compactados`
+        : typeof entry.content === "string" && entry.content.trim()
+          ? entry.content.trim()
+          : "Contexto de conversación compactado";
+    const summary = truncateBytes(label, LIMITS.resultMaxBytes).text;
+    const eid = `${baseId}:compact`;
+    this.entries.push({ eid, kind: "compaction", at, msg: isRedacted ? {} : { summary } });
+    outEvents.push({ type: "session_compact", ...(isRedacted ? {} : { summary }) });
+  }
+
+  private handleCompactSummaryUserEntry(
+    entry: ClaudeEntryRaw,
+    baseId: string,
+    isRedacted: boolean,
+    outEvents: Record<string, unknown>[],
+  ): void {
+    const at = this.nextTimestamp(entry.timestamp);
+    // Avoid duplicating a compaction card when Claude already wrote a compact_boundary immediately before.
+    if (this.lastCompactBoundaryAt > 0 && at - this.lastCompactBoundaryAt <= 5_000) return;
+    this.settleOrphanedSyncWork(at, isRedacted, outEvents);
+    const rawContent = entry.message?.content;
+    const text = typeof rawContent === "string" ? rawContent.trim() : "Contexto de conversación compactado";
+    const summary = truncateBytes(text || "Contexto de conversación compactado", LIMITS.resultMaxBytes).text;
+    const eid = `${baseId}:compact`;
+    this.entries.push({ eid, kind: "compaction", at, msg: isRedacted ? {} : { summary } });
+    outEvents.push({ type: "session_compact", ...(isRedacted ? {} : { summary }) });
   }
 
   private settleOrphanedSyncWork(

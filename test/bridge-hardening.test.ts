@@ -8,6 +8,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_CONFIG, type RpConfig } from "../src/extension/config.ts";
 import { Connection, type Transport, type TransportHandlers, type TransportName } from "../src/extension/connection.ts";
 import { AgyTranscriptReader, resolveAgyTranscriptPath } from "../src/host/agy-transcript.ts";
+import { ClaudeTranscriptReader } from "../src/host/claude-transcript.ts";
+import { CodexTranscriptReader } from "../src/host/codex-transcript.ts";
 import { runAgyHook, signGatePayload, verifyGateSignature } from "../src/host/bridge/agy-hooks.ts";
 import {
   readAgySessionModel,
@@ -990,6 +992,202 @@ function makeTestSocketPath(dir: string, name = "gate.sock"): string {
       } finally {
         session.stop();
       }
+    });
+
+    it("parses AGY CHECKPOINT compaction, updates context usage, and tracks compacting status on /compact until CHECKPOINT arrives", async () => {
+      const dir = mkTmp("rp-agy-compact-");
+      const home = path.join(dir, "home");
+      const convId = "conv-compact-agy-1";
+      const tPath = resolveAgyTranscriptPath(convId, home);
+      fs.mkdirSync(path.dirname(tPath), { recursive: true });
+      fs.writeFileSync(
+        tPath,
+        [
+          JSON.stringify({
+            step_index: 0,
+            type: "USER_INPUT",
+            status: "DONE",
+            created_at: "2026-12-21T14:20:00Z",
+            content: "<USER_REQUEST>\nhola\n</USER_REQUEST>",
+          }),
+          JSON.stringify({
+            step_index: 1,
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            created_at: "2026-12-21T14:20:05Z",
+            model: "gemini-4-neon-high",
+            input_tokens: 3000,
+            cache_read_tokens: 375_982,
+            output_tokens: 500,
+            content: "Listo.",
+          }),
+        ].join("\n") + "\n",
+      );
+
+      const cfg: RpConfig = { ...DEFAULT_CONFIG, relayUrl: "https://relay.example.com", machineId: "M1", machineToken: "T1" };
+      let transport: FakeTransport | null = null;
+      const adapter: MultiplexerAdapter = {
+        name: "herdr",
+        session: null,
+        listAgents: async () => ({ ok: true, agents: [] }),
+        deliverPrompt: async () => ({ ok: true }),
+        sendText: async () => true,
+        sendKeys: async () => true,
+        capturePane: async () => "",
+        closePane: async () => true,
+      };
+
+      const session = new BridgedAgentSession(
+        {
+          agent: "agy",
+          sessionId: convId,
+          status: "idle",
+          cwd: dir,
+          paneId: "wP:p6",
+          tabId: "wP:t6",
+          workspaceId: "wP",
+          title: "Compact Test",
+          stateChangeSeq: 1,
+        },
+        {
+          relayUrl: "https://relay.example.com",
+          machineId: "M1",
+          token: "T1",
+          cfg,
+          herdrSession: null,
+          runner: async () => ({ code: 0, stdout: "", stderr: "" }),
+          adapter,
+          sealer: null,
+          homeDir: home,
+          connectionFactory: (opts) =>
+            new Connection({
+              ...opts,
+              transportFactory: (_name, h) => {
+                transport = new FakeTransport("ws", h);
+                return transport;
+              },
+            }),
+        },
+      );
+
+      try {
+        transport!.open();
+        transport!.receive({
+          v: 1,
+          id: "w-1",
+          t: "agent.welcome",
+          ts: Date.now(),
+          d: { serverTime: Date.now(), lastSeq: null, pendingAnswers: [] },
+        });
+
+        // Send /compact as command -> immediately enters compacting status
+        transport!.receive({
+          v: 1,
+          id: "m-compact",
+          t: "user.message",
+          ts: Date.now(),
+          d: { text: "/compact", asCommand: true, clientMsgId: "c-compact" },
+        });
+        await vi.waitFor(() => {
+          expect(
+            transport!.sent.some((e) => e.t === "agent.status" && (e.d as { status?: string }).status === "compacting"),
+          ).toBe(true);
+        });
+
+        // Append AGY CHECKPOINT to transcript.jsonl -> emits session_compact, drops context, clears compacting -> idle
+        fs.appendFileSync(
+          tPath,
+          JSON.stringify({
+            step_index: 2,
+            source: "SYSTEM",
+            type: "CHECKPOINT",
+            status: "DONE",
+            created_at: "2026-12-21T14:22:57Z",
+            input_tokens: 378_982,
+            cache_read_tokens: 0,
+            output_tokens: 5_602,
+            content:
+              "# Resuming from a compaction\n\nYou are continuing work on the task described above.\n\nSummary of prior steps.",
+          }) + "\n",
+        );
+
+        await session.pollTranscriptNow();
+
+        const compactEvent = transport!.sent.find(
+          (e) => e.t === "agent.event" && (e.d as { e?: { type?: string } }).e?.type === "session_compact",
+        );
+        expect(compactEvent).toBeDefined();
+        const summary = (compactEvent!.d as { e: { summary?: string } }).e.summary ?? "";
+        expect(summary).toContain("379.0k → ~5.6k tokens (resumen)");
+        expect(summary).toContain("Summary of prior steps.");
+
+        // Context usage dropped from 378.9k down to ~5.6k
+        expect(session.getContextUsage()?.tokens).toBe(5_602);
+
+        // Final status settled back to idle after compaction completed
+        const statuses = transport!.sent
+          .filter((e) => e.t === "agent.status")
+          .map((e) => (e.d as { status?: string }).status);
+        expect(statuses[statuses.length - 1]).toBe("idle");
+      } finally {
+        session.stop();
+      }
+    });
+
+    it("parses Claude compact_boundary (deduping isCompactSummary) and Codex context_compacted/compacted", () => {
+      const dir = mkTmp("rp-claude-codex-compact-");
+
+      // Claude Code: system/compact_boundary followed immediately by user isCompactSummary
+      const claudePath = path.join(dir, "claude.jsonl");
+      fs.writeFileSync(
+        claudePath,
+        [
+          JSON.stringify({
+            type: "system",
+            subtype: "compact_boundary",
+            uuid: "u-cb-1",
+            timestamp: "2026-12-21T14:20:00Z",
+            content: "Conversation compacted",
+            compactMetadata: { trigger: "manual", preTokens: 142_500 },
+          }),
+          JSON.stringify({
+            type: "user",
+            uuid: "u-cs-1",
+            timestamp: "2026-12-21T14:20:01Z",
+            isCompactSummary: true,
+            message: { role: "user", content: "This session is being continued from a previous conversation..." },
+          }),
+        ].join("\n") + "\n",
+      );
+      const claudeReader = new ClaudeTranscriptReader(claudePath);
+      const claudeSnap = claudeReader.readSnapshot();
+      const claudeCompactions = claudeSnap.entries.filter((e) => e.kind === "compaction");
+      expect(claudeCompactions).toHaveLength(1);
+      expect((claudeCompactions[0]!.msg as { summary?: string }).summary).toContain("142.5k tokens compactados");
+      expect(claudeSnap.entries.filter((e) => e.kind === "user")).toHaveLength(0);
+
+      // Codex CLI: event_msg/context_compacted followed immediately by top-level compacted (deduped to 1)
+      const codexPath = path.join(dir, "codex.jsonl");
+      fs.writeFileSync(
+        codexPath,
+        [
+          JSON.stringify({
+            timestamp: "2026-12-21T14:25:00Z",
+            type: "event_msg",
+            payload: { type: "context_compacted", message: "Compacted 180k context" },
+          }),
+          JSON.stringify({
+            timestamp: "2026-12-21T14:25:01Z",
+            type: "compacted",
+            payload: { message: "Compacted 180k context" },
+          }),
+        ].join("\n") + "\n",
+      );
+      const codexReader = new CodexTranscriptReader(codexPath);
+      const codexSnap = codexReader.readSnapshot();
+      const codexCompactions = codexSnap.entries.filter((e) => e.kind === "compaction");
+      expect(codexCompactions).toHaveLength(1);
+      expect((codexCompactions[0]!.msg as { summary?: string }).summary).toBe("Compacted 180k context");
     });
 
     it("W-06 integration: BridgedAgentSession prunes stale background tasks when Herdr reports done/idle", async () => {

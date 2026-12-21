@@ -237,6 +237,7 @@ export class CodexTranscriptReader {
     remainder = "";
     lineIndex = 0;
     lastTimestampMs = 0;
+    lastCompactionAt = 0;
     entries = [];
     pendingTools = new Map();
     lastTopic = null;
@@ -377,6 +378,10 @@ export class CodexTranscriptReader {
             }
             return;
         }
+        if (type === "compacted") {
+            this.emitCompaction(rec, payload, lineIdx, outEvents);
+            return;
+        }
         if (type === "event_msg") {
             this.handleEventMsg(rec, payload, lineIdx, outEvents);
             return;
@@ -385,10 +390,30 @@ export class CodexTranscriptReader {
             this.handleResponseItem(rec, payload, lineIdx, outEvents);
         }
     }
+    emitCompaction(rec, payload, lineIdx, outEvents) {
+        const at = this.nextTimestamp(rec.timestamp);
+        // Avoid duplicate notes when Codex emits both event_msg/context_compacted and top-level compacted back-to-back.
+        if (this.lastCompactionAt > 0 && at - this.lastCompactionAt <= 5_000)
+            return;
+        this.lastCompactionAt = at;
+        this.pendingTools.clear();
+        const isRedacted = this.redact();
+        const rawMsg = (typeof payload.message === "string" && payload.message.trim()) ||
+            (typeof payload.summary === "string" && payload.summary.trim()) ||
+            "Contexto de conversación compactado";
+        const summary = truncateBytes(rawMsg, LIMITS.resultMaxBytes).text;
+        const eid = `codex:${lineIdx}:compact`;
+        this.entries.push({ eid, kind: "compaction", at, msg: isRedacted ? {} : { summary } });
+        outEvents.push({ type: "session_compact", ...(isRedacted ? {} : { summary }) });
+    }
     handleEventMsg(rec, payload, lineIdx, outEvents) {
         const pType = payload.type;
         if (pType === "token_count") {
             this.handleTokenCount(payload);
+            return;
+        }
+        if (pType === "context_compacted" || pType === "compacted") {
+            this.emitCompaction(rec, payload, lineIdx, outEvents);
             return;
         }
         if (pType === "task_started") {

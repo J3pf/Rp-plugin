@@ -104,6 +104,8 @@ export {
 const OPTIMISTIC_WORKING_MS = 8_000;
 const HERDR_FAIL_BACKOFF_MS = [5_000, 15_000, 30_000, 60_000] as const;
 const DEFAULT_ADAPTER_OFFLINE_AFTER_FAILURES = 3;
+const COMPACTING_MAX_MS = 180_000;
+const COMPACT_CMD_RE = /^\/compact(?:\s|$)/i;
 const HERDR_ZERO_SESSIONS_POLL_MS = 15_000;
 const ORDER_HELLO_DEBOUNCE_MS = 1_500;
 const GIT_REFRESH_DEBOUNCE_MS = 3_000;
@@ -170,6 +172,9 @@ export class BridgedAgentSession {
   private lastEmittedStatus: AgentStatus;
   private optimisticWorkingUntilMs = 0;
   private optimisticTimer: NodeJS.Timeout | null = null;
+  private compactingUntilMs = 0;
+  private compactingSawWorking = false;
+  private compactingTimer: NodeJS.Timeout | null = null;
   private fallbackTurnTs = 0;
   private commandTimer: NodeJS.Timeout | null = null;
   private closeTimer: NodeJS.Timeout | null = null;
@@ -645,6 +650,7 @@ export class BridgedAgentSession {
 
   private effectiveStatus(): AgentStatus {
     if (this.broker.openCount > 0) return "waiting_input";
+    if (Date.now() < this.compactingUntilMs) return "compacting";
     if (
       (this.currentStatus === "idle" || this.currentStatus === "done") &&
       (Date.now() < this.optimisticWorkingUntilMs ||
@@ -659,6 +665,29 @@ export class BridgedAgentSession {
     return this.transcriptReader?.hasRunningWork() ?? false;
   }
 
+  private clearCompacting(): void {
+    this.compactingUntilMs = 0;
+    this.compactingSawWorking = false;
+    if (this.compactingTimer) {
+      clearTimeout(this.compactingTimer);
+      this.compactingTimer = null;
+    }
+  }
+
+  private armCompacting(): void {
+    this.clearOptimisticWorking();
+    this.compactingUntilMs = Date.now() + COMPACTING_MAX_MS;
+    this.compactingSawWorking = false;
+    if (this.compactingTimer) clearTimeout(this.compactingTimer);
+    this.compactingTimer = setTimeout(() => {
+      this.compactingTimer = null;
+      this.compactingUntilMs = 0;
+      this.compactingSawWorking = false;
+      this.reconcileStatus();
+    }, COMPACTING_MAX_MS + 50);
+    this.compactingTimer.unref?.();
+  }
+
   private clearOptimisticWorking(): void {
     this.optimisticWorkingUntilMs = 0;
     if (this.optimisticTimer) {
@@ -668,6 +697,7 @@ export class BridgedAgentSession {
   }
 
   private armOptimisticWorking(): void {
+    this.clearCompacting();
     this.optimisticWorkingUntilMs = Date.now() + OPTIMISTIC_WORKING_MS;
     if (this.optimisticTimer) clearTimeout(this.optimisticTimer);
     this.optimisticTimer = setTimeout(() => {
@@ -699,7 +729,7 @@ export class BridgedAgentSession {
     }
     if (next === "working" && prev !== "working") {
       this.sendEvent({ type: "agent_start" });
-    } else if (prev === "working" && (next === "idle" || next === "done")) {
+    } else if ((prev === "working" || prev === "compacting") && (next === "idle" || next === "done")) {
       void this.pollTranscriptNow();
       void this.refreshGit();
       this.sendEvent({ type: "agent_settled", aborted: false });
@@ -730,8 +760,18 @@ export class BridgedAgentSession {
 
     if (next.status !== "idle" && next.status !== "done") {
       this.clearOptimisticWorking();
+      if (Date.now() < this.compactingUntilMs && next.status === "working") {
+        this.compactingSawWorking = true;
+      }
     } else {
       this.transcriptReader?.pruneStaleBackgroundTasks?.();
+      if (Date.now() < this.compactingUntilMs && this.compactingSawWorking) {
+        void this.pollTranscriptNow().finally(() => {
+          if (this.disposed) return;
+          this.clearCompacting();
+          this.reconcileStatus();
+        });
+      }
     }
 
     if (!this.transcriptReader || effectiveSessionId !== prevSessionId || next.cwd !== prevCwd || this.isTranscriptReaderMismatched()) {
@@ -1049,7 +1089,8 @@ export class BridgedAgentSession {
     if (this.disposed) return;
     if (this.pollTimer) clearTimeout(this.pollTimer);
     const status = this.effectiveStatus();
-    const isActive = status === "working" || status === "waiting_input" || this.hasRunningTranscriptWork();
+    const isActive =
+      status === "working" || status === "waiting_input" || status === "compacting" || this.hasRunningTranscriptWork();
     const delayMs = isActive
       ? (this.d.activePollIntervalMs ?? (this.transcriptReader ? 900 : 2_000))
       : (this.d.idlePollIntervalMs ?? (this.watcher ? 15_000 : 20_000));
@@ -1098,14 +1139,21 @@ export class BridgedAgentSession {
         : 0;
     const offsetAdvanced = this.transcriptReader.byteOffset !== prevOffset;
     let shouldRefreshGit = false;
+    let sawCompact = false;
     for (const ev of events) {
       this.sendEvent(ev);
+      if (ev.type === "session_compact") {
+        sawCompact = true;
+      }
       if (
         ev.type === "tool_execution_end" &&
         (ev.toolName === "edit" || ev.toolName === "write" || ev.toolName === "bash")
       ) {
         shouldRefreshGit = true;
       }
+    }
+    if (sawCompact) {
+      this.clearCompacting();
     }
     if (!hadRunning && this.hasRunningTranscriptWork()) {
       this.scheduleNextPoll();
@@ -1361,11 +1409,16 @@ export class BridgedAgentSession {
         await this.adapter.sendKeys(this.info.paneId, ["Enter"], 5_000);
       }
       if (b.clientMsgId) this.seenClientMsgIds.add(b.clientMsgId);
+      const isCompactCommand = COMPACT_CMD_RE.test(text);
       this.fallbackTurnTs = 0;
       this.lastTerminalSnapshot = "";
       this.lastTerminalSnapshotTs = Date.now();
       this.initialFallbackDone = true;
-      this.armOptimisticWorking();
+      if (isCompactCommand) {
+        this.armCompacting();
+      } else {
+        this.armOptimisticWorking();
+      }
       this.reconcileStatus();
       void this.pollTranscriptNow();
       sendAck(b.asCommand ? "command" : "typed", "herdr", null);
@@ -1384,7 +1437,7 @@ export class BridgedAgentSession {
               return;
             }
           }
-          if (b.asCommand) {
+          if (b.asCommand && !isCompactCommand) {
             await this.pollPaneFallback(text);
             if (this.currentStatus === "idle" || this.currentStatus === "done") {
               this.clearOptimisticWorking();
@@ -1715,6 +1768,7 @@ export class BridgedAgentSession {
   stop(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.clearCompacting();
     this.clearOptimisticWorking();
     this.clearOrderHelloTimer();
     this.clearGitRefreshTimer();

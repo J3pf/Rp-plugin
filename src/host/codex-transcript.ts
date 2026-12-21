@@ -285,6 +285,7 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
   private remainder = "";
   private lineIndex = 0;
   private lastTimestampMs = 0;
+  private lastCompactionAt = 0;
   private entries: SnapshotEntry[] = [];
   private pendingTools = new Map<string, PendingCodexTool>();
   private lastTopic: string | null = null;
@@ -446,6 +447,11 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
       return;
     }
 
+    if (type === "compacted") {
+      this.emitCompaction(rec, payload, lineIdx, outEvents);
+      return;
+    }
+
     if (type === "event_msg") {
       this.handleEventMsg(rec, payload, lineIdx, outEvents);
       return;
@@ -454,6 +460,28 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
     if (type === "response_item") {
       this.handleResponseItem(rec, payload, lineIdx, outEvents);
     }
+  }
+
+  private emitCompaction(
+    rec: CodexTranscriptRecord,
+    payload: Record<string, unknown>,
+    lineIdx: number,
+    outEvents: Record<string, unknown>[],
+  ): void {
+    const at = this.nextTimestamp(rec.timestamp);
+    // Avoid duplicate notes when Codex emits both event_msg/context_compacted and top-level compacted back-to-back.
+    if (this.lastCompactionAt > 0 && at - this.lastCompactionAt <= 5_000) return;
+    this.lastCompactionAt = at;
+    this.pendingTools.clear();
+    const isRedacted = this.redact();
+    const rawMsg =
+      (typeof payload.message === "string" && payload.message.trim()) ||
+      (typeof payload.summary === "string" && payload.summary.trim()) ||
+      "Contexto de conversación compactado";
+    const summary = truncateBytes(rawMsg, LIMITS.resultMaxBytes).text;
+    const eid = `codex:${lineIdx}:compact`;
+    this.entries.push({ eid, kind: "compaction", at, msg: isRedacted ? {} : { summary } });
+    outEvents.push({ type: "session_compact", ...(isRedacted ? {} : { summary }) });
   }
 
   private handleEventMsg(
@@ -465,6 +493,11 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
     const pType = payload.type;
     if (pType === "token_count") {
       this.handleTokenCount(payload);
+      return;
+    }
+
+    if (pType === "context_compacted" || pType === "compacted") {
+      this.emitCompaction(rec, payload, lineIdx, outEvents);
       return;
     }
 
