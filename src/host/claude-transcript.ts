@@ -276,6 +276,7 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
   private entries: SnapshotEntry[] = [];
   private pendingTools = new Map<string, PendingClaudeTool>();
   private subagents = new Map<string, SubagentUpdateEvent>();
+  private subagentObservedAt = new Map<string, number>();
   private lastTopic: string | null = null;
   private lastModel: string | null = null;
   private lastContextUsage: ContextUsageInfo | null = null;
@@ -316,12 +317,26 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
   }
 
   getActiveTask(): string | null {
-    if (this.redact() || this.pendingTools.size === 0) return null;
-    let last: PendingClaudeTool | undefined;
-    for (const pending of this.pendingTools.values()) {
-      last = pending;
+    if (this.redact()) return null;
+    if (this.pendingTools.size > 0) {
+      let last: PendingClaudeTool | undefined;
+      for (const pending of this.pendingTools.values()) {
+        last = pending;
+      }
+      return last ? summarizeAgyToolTask(last.name, last.args) : null;
     }
-    return last ? summarizeAgyToolTask(last.name, last.args) : null;
+    const runningSubs: SubagentUpdateEvent[] = [];
+    for (const sub of this.subagents.values()) {
+      if (sub.status === "running") runningSubs.push(sub);
+    }
+    if (runningSubs.length === 1) {
+      const label = (runningSubs[0]!.label || runningSubs[0]!.agent || "Subagente").trim();
+      return `Subagente: ${label}`.slice(0, 80);
+    }
+    if (runningSubs.length > 1) {
+      return `${runningSubs.length} subagentes activos`;
+    }
+    return null;
   }
 
   getSubagents(): SubagentUpdateEvent[] {
@@ -342,6 +357,41 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
 
   hasRunningWork(): boolean {
     return this.hasRunningSubagents();
+  }
+
+  pruneStaleSubagents(
+    nowMs = Date.now(),
+    maxIdleMs = 10 * 60 * 1000,
+    outEvents?: Record<string, unknown>[],
+  ): number {
+    if (this.subagents.size === 0) return 0;
+    let fileMtimeMs = 0;
+    try {
+      const st = fs.statSync(this.transcriptPath);
+      if (st.isFile()) fileMtimeMs = st.mtimeMs;
+    } catch {
+      /* ignore */
+    }
+    const isRedacted = this.redact();
+    let pruned = 0;
+    for (const [taskId, sub] of this.subagents.entries()) {
+      if (sub.status !== "running") continue;
+      const startedAt = sub.startedAt ?? 0;
+      const observedAt = this.subagentObservedAt.get(taskId) ?? startedAt;
+      const lastActiveMs = Math.max(observedAt, fileMtimeMs);
+      if (nowMs - lastActiveMs > maxIdleMs) {
+        const stopped: SubagentUpdateEvent = {
+          ...sub,
+          status: "stopped",
+          endedAt: nowMs,
+          ...(startedAt > 0 ? { durationMs: safeDurationMs(startedAt, nowMs) } : {}),
+        };
+        this.setSubagent(taskId, stopped);
+        outEvents?.push(this.cloneSubagent(stopped, isRedacted) as unknown as Record<string, unknown>);
+        pruned += 1;
+      }
+    }
+    return pruned;
   }
 
   getRunningBackgroundUpdates(): Record<string, unknown>[] {
@@ -816,6 +866,13 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
   }
 
   private setSubagent(taskId: string, sub: SubagentUpdateEvent): void {
+    if (sub.status === "running") {
+      if (!this.subagentObservedAt.has(taskId)) {
+        this.subagentObservedAt.set(taskId, Date.now());
+      }
+    } else {
+      this.subagentObservedAt.delete(taskId);
+    }
     this.subagents.set(taskId, sub);
     while (this.subagents.size > MAX_SUBAGENTS) {
       let victim: string | undefined;

@@ -536,7 +536,7 @@ export class BridgedAgentSession {
             return "compacting";
         if ((this.currentStatus === "idle" || this.currentStatus === "done") &&
             (Date.now() < this.optimisticWorkingUntilMs ||
-                (this.transcriptReader?.hasRunningBackgroundTasks() ?? false))) {
+                (this.transcriptReader?.hasRunningWork() ?? false))) {
             return "working";
         }
         return this.currentStatus;
@@ -643,6 +643,7 @@ export class BridgedAgentSession {
         }
         else {
             this.transcriptReader?.pruneStaleBackgroundTasks?.();
+            this.transcriptReader?.pruneStaleSubagents?.();
             if (Date.now() < this.compactingUntilMs && this.compactingSawWorking) {
                 void this.pollTranscriptNow().finally(() => {
                     if (this.disposed)
@@ -993,6 +994,9 @@ export class BridgedAgentSession {
         const prunedBg = this.currentStatus === "idle" || this.currentStatus === "done"
             ? (this.transcriptReader.pruneStaleBackgroundTasks?.() ?? 0)
             : 0;
+        const prunedSubs = this.currentStatus === "idle" || this.currentStatus === "done"
+            ? (this.transcriptReader.pruneStaleSubagents?.(Date.now(), undefined, events) ?? 0)
+            : 0;
         const offsetAdvanced = this.transcriptReader.byteOffset !== prevOffset;
         let shouldRefreshGit = false;
         let sawCompact = false;
@@ -1020,7 +1024,7 @@ export class BridgedAgentSession {
             this.syncStatusesIfChanged();
             this.syncModelIfChanged();
         }
-        if (events.length > 0 || prunedBg > 0) {
+        if (events.length > 0 || prunedBg > 0 || prunedSubs > 0) {
             this.reconcileStatus();
             const nextIsDone = this.effectiveStatus() === "done";
             if (this.conn.connected && this.initialSnapshotSent && nextIsDone !== prevIsDone) {

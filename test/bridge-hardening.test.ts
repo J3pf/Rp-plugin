@@ -1190,6 +1190,128 @@ function makeTestSocketPath(dir: string, name = "gate.sock"): string {
       expect((codexCompactions[0]!.msg as { summary?: string }).summary).toBe("Compacted 180k context");
     });
 
+    it("keeps agent status working with subagent task label while a subagent is active and settles when stale or done", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-21T14:35:00Z"));
+      const dir = mkTmp("rp-subagent-working-");
+      const home = path.join(dir, "home");
+      const convId = "conv-parent-sub-1";
+      const childConvId = "conv-child-sub-1";
+      const tPath = resolveAgyTranscriptPath(convId, home);
+      const childPath = resolveAgyTranscriptPath(childConvId, home);
+      fs.mkdirSync(path.dirname(tPath), { recursive: true });
+      fs.mkdirSync(path.dirname(childPath), { recursive: true });
+      fs.writeFileSync(childPath, "");
+      const nowIso = new Date().toISOString();
+
+      fs.writeFileSync(
+        tPath,
+        [
+          JSON.stringify({
+            step_index: 0,
+            type: "USER_INPUT",
+            status: "DONE",
+            created_at: nowIso,
+            content: "<USER_REQUEST>\nrevisa el guard\n</USER_REQUEST>",
+          }),
+          JSON.stringify({
+            step_index: 1,
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            created_at: nowIso,
+            content: "",
+            tool_calls: [
+              {
+                id: "tc-sub-1",
+                name: "invoke_subagent",
+                args: { TypeName: "research", Role: "Bot Loop Guard Independent Verifier", Prompt: "Verify guard" },
+              },
+            ],
+          }),
+          JSON.stringify({
+            step_index: 2,
+            type: "GENERIC",
+            status: "DONE",
+            created_at: nowIso,
+            content: `Created the following subagent:\n${JSON.stringify({ conversationId: childConvId, logAbsoluteUri: pathToFileURL(childPath).href })}`,
+          }),
+        ].join("\n") + "\n",
+      );
+
+      const cfg: RpConfig = { ...DEFAULT_CONFIG, relayUrl: "https://relay.example.com", machineId: "M1", machineToken: "T1" };
+      let transport: FakeTransport | null = null;
+      const session = new BridgedAgentSession(
+        {
+          agent: "agy",
+          sessionId: convId,
+          status: "idle",
+          cwd: dir,
+          paneId: "wM:p1",
+          tabId: "wM:t1",
+          workspaceId: "wM",
+          title: "Subagent Active Test",
+          stateChangeSeq: 1,
+        },
+        {
+          relayUrl: "https://relay.example.com",
+          machineId: "M1",
+          token: "T1",
+          cfg,
+          herdrSession: null,
+          runner: async () => ({ code: 0, stdout: "", stderr: "" }),
+          sealer: null,
+          homeDir: home,
+          connectionFactory: (opts) =>
+            new Connection({
+              ...opts,
+              transportFactory: (_name, h) => {
+                transport = new FakeTransport("ws", h);
+                return transport;
+              },
+            }),
+        },
+      );
+
+      try {
+        transport!.open();
+        transport!.receive({
+          v: 1,
+          id: "w-1",
+          t: "agent.welcome",
+          ts: Date.now(),
+          d: { serverTime: Date.now(), lastSeq: null, pendingAnswers: [] },
+        });
+
+        // Even though Herdr reports idle, the active subagent keeps status=working with descriptive detail.
+        const workingMsg = transport!.sent.find(
+          (e) => e.t === "agent.status" && (e.d as { status?: string }).status === "working",
+        );
+        expect(workingMsg).toBeDefined();
+        expect((workingMsg!.d as { detail?: string }).detail).toBe("Subagente: Bot Loop Guard Independent Verifier");
+
+        // Advance past 10m idle TTL with stale child transcript -> stale subagent is pruned to stopped and agent settles to idle.
+        const staleDate = new Date(Date.now() - 15 * 60 * 1000);
+        fs.utimesSync(childPath, staleDate, staleDate);
+        vi.setSystemTime(Date.now() + 11 * 60 * 1000);
+        await session.pollTranscriptNow();
+
+        const statuses = transport!.sent
+          .filter((e) => e.t === "agent.status")
+          .map((e) => (e.d as { status?: string }).status);
+        expect(statuses[statuses.length - 1]).toBe("idle");
+        expect(
+          transport!.sent.some(
+            (e) =>
+              e.t === "agent.event" &&
+              (e.d as { e?: { type?: string; status?: string } }).e?.type === "subagent_update" &&
+              (e.d as { e?: { status?: string } }).e?.status === "stopped",
+          ),
+        ).toBe(true);
+      } finally {
+        session.stop();
+      }
+    });
+
     it("W-06 integration: BridgedAgentSession prunes stale background tasks when Herdr reports done/idle", async () => {
       vi.useFakeTimers();
       const dir = mkTmp("rp-w06-bridge-");

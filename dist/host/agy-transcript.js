@@ -47,6 +47,7 @@ function formatAgyCheckpointSummary(step) {
     return truncateBytes(combined, LIMITS.resultMaxBytes).text;
 }
 export const DEFAULT_BG_TASK_MAX_IDLE_MS = 5 * 60 * 1000;
+export const DEFAULT_SUBAGENT_MAX_IDLE_MS = 10 * 60 * 1000;
 export const MAX_SNAPSHOT_BYTES = 220 * 1024;
 function mediaUriToPath(uri) {
     if (typeof uri !== "string" || !uri.trim())
@@ -76,6 +77,7 @@ export class AgyTranscriptReader {
     pendingTools = [];
     entries = [];
     subagents = new Map();
+    subagentObservedAt = new Map();
     convToTaskId = new Map();
     childCursors = new Map();
     bgTasks = new Map();
@@ -170,6 +172,69 @@ export class AgyTranscriptReader {
     hasRunningWork() {
         return this.hasRunningSubagents() || this.hasRunningBackgroundTasks();
     }
+    /**
+     * Prune orphaned running subagents whose child transcript file has been idle (or missing)
+     * longer than `maxIdleMs` (default 10 minutes), marking them `stopped` so a crashed subagent
+     * never holds the parent agent in `working` indefinitely.
+     */
+    pruneStaleSubagents(nowMs = Date.now(), maxIdleMs = DEFAULT_SUBAGENT_MAX_IDLE_MS, outEvents) {
+        if (this.subagents.size === 0 && this.childCursors.size === 0)
+            return 0;
+        const cursorByTaskId = new Map();
+        for (const cursor of this.childCursors.values()) {
+            cursorByTaskId.set(cursor.taskId, cursor);
+        }
+        const isRedacted = this.redact();
+        let pruned = 0;
+        for (const [taskId, sub] of this.subagents.entries()) {
+            if (sub.status !== "running")
+                continue;
+            const cursor = cursorByTaskId.get(taskId);
+            const startedAt = sub.startedAt ?? 0;
+            let isStale = false;
+            if (cursor) {
+                let st = null;
+                try {
+                    st = fs.lstatSync(cursor.transcriptPath);
+                }
+                catch {
+                    st = null;
+                }
+                if (st && !st.isSymbolicLink() && st.isFile()) {
+                    isStale = nowMs - st.mtimeMs > maxIdleMs;
+                }
+                else {
+                    isStale = nowMs - cursor.lastActivityAt > maxIdleMs;
+                }
+            }
+            else {
+                const observedAt = this.subagentObservedAt.get(taskId) ?? startedAt;
+                isStale = nowMs - observedAt > maxIdleMs;
+            }
+            if (isStale) {
+                const stopped = {
+                    ...sub,
+                    status: "stopped",
+                    endedAt: nowMs,
+                    ...(startedAt > 0 ? { durationMs: Math.max(0, nowMs - startedAt) } : {}),
+                };
+                this.setSubagent(taskId, stopped);
+                if (cursor) {
+                    this.childCursors.delete(cursor.convId);
+                }
+                outEvents?.push(this.cloneSubagent(stopped, isRedacted));
+                pruned += 1;
+            }
+        }
+        for (const [convId, cursor] of this.childCursors.entries()) {
+            const sub = this.subagents.get(cursor.taskId);
+            if (!sub || sub.status !== "running") {
+                this.childCursors.delete(convId);
+                pruned += 1;
+            }
+        }
+        return pruned;
+    }
     /** Return latest live partial-result updates for still-running background tools present in the snapshot. */
     getRunningBackgroundUpdates(snapshotToolIds) {
         if (this.redact() || this.bgTasks.size === 0)
@@ -246,7 +311,21 @@ export class AgyTranscriptReader {
             if (!bg.isDaemon)
                 latestBg = bg;
         }
-        return latestBg ? summarizeAgyToolTask(latestBg.name, latestBg.args) : null;
+        if (latestBg)
+            return summarizeAgyToolTask(latestBg.name, latestBg.args);
+        const runningSubs = [];
+        for (const sub of this.subagents.values()) {
+            if (sub.status === "running")
+                runningSubs.push(sub);
+        }
+        if (runningSubs.length === 1) {
+            const label = (runningSubs[0].label || runningSubs[0].agent || "Subagente").trim();
+            return `Subagente: ${label}`.slice(0, 80);
+        }
+        if (runningSubs.length > 1) {
+            return `${runningSubs.length} subagentes activos`;
+        }
+        return null;
     }
     /** Return the timestamp (ms) of the most recent conversation entry, or the transcript file mtime. */
     getLastActivityAt() {
@@ -268,6 +347,7 @@ export class AgyTranscriptReader {
                 this.pendingTools = [];
                 this.entries = [];
                 this.subagents.clear();
+                this.subagentObservedAt.clear();
                 this.convToTaskId.clear();
                 this.childCursors.clear();
                 this.bgTasks.clear();
@@ -529,6 +609,7 @@ export class AgyTranscriptReader {
                     cursor.verifiedIno = st.ino;
                     cursor.verifiedMtimeMs = st.mtimeMs;
                     cursor.verifiedSize = st.size;
+                    cursor.lastActivityAt = Math.max(cursor.lastActivityAt, st.mtimeMs);
                     chunk = readTranscriptChunk(cursor.transcriptPath, cursor.offset, cursor.remainder);
                 }
                 else {
@@ -601,10 +682,13 @@ export class AgyTranscriptReader {
                     }
                 }
             }
-            if (chunk.lines.length > 0 && !cursor.hadTranscriptData) {
-                cursor.hadTranscriptData = true;
-                if (!cursor.modelFromSession)
-                    cursor.lastModelCheckAt = 0;
+            if (chunk.lines.length > 0) {
+                cursor.lastActivityAt = Math.max(cursor.lastActivityAt, Date.now());
+                if (!cursor.hadTranscriptData) {
+                    cursor.hadTranscriptData = true;
+                    if (!cursor.modelFromSession)
+                        cursor.lastModelCheckAt = 0;
+                }
             }
         }
         if (!cursor.modelFromSession) {
@@ -1114,6 +1198,7 @@ export class AgyTranscriptReader {
                             ...(sub.model ? { model: sub.model } : {}),
                             modelFromSession: false,
                             lastModelCheckAt: 0,
+                            lastActivityAt: Date.now(),
                             hadTranscriptData: false,
                         });
                     }
@@ -1152,6 +1237,14 @@ export class AgyTranscriptReader {
         }
     }
     setSubagent(taskId, sub) {
+        if (sub.status === "running") {
+            if (!this.subagentObservedAt.has(taskId)) {
+                this.subagentObservedAt.set(taskId, Date.now());
+            }
+        }
+        else {
+            this.subagentObservedAt.delete(taskId);
+        }
         this.subagents.set(taskId, sub);
         while (this.subagents.size > MAX_SUBAGENTS) {
             let victim;

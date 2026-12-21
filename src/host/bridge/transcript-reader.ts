@@ -39,6 +39,7 @@ export interface AgentTranscriptReader {
   hasRunningWork(): boolean;
   getRunningBackgroundUpdates(snapshotToolIds?: Set<string>): Record<string, unknown>[];
   pruneStaleBackgroundTasks?(nowMs?: number, maxIdleMs?: number): number;
+  pruneStaleSubagents?(nowMs?: number, maxIdleMs?: number, outEvents?: Record<string, unknown>[]): number;
   getPendingAskQuestion?(): PendingAgyAskQuestion | null;
   getConversationBrainDir?(): string | null;
   attachUploadedMedia?(eid: string, filePath: string, ref: ImageRef): Record<string, unknown> | null;
