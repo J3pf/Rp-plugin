@@ -5,6 +5,17 @@ All notable changes to `@j3pf/pi-rp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.1] - 2026-12-23
+
+Resiliencia ante caídas de multiplexores, visibilidad en tiempo real de compactaciones de contexto y seguimiento preciso de subagentes activos en sesiones puenteadas.
+
+### Added
+- **Estado y eventos de compactación para sesiones puenteadas**: `agy-transcript.ts` (checkpoints `CHECKPOINT` con resumen de tokens y caída de uso de contexto), `claude-transcript.ts` (`compact_boundary` / `isCompactSummary`), `codex-transcript.ts` (`context_compacted` / `compacted`) y `herdr-bridge.ts` emiten estado `"compacting"` al disparar `/compact` y muestran el resultado al completarse.
+
+### Fixed
+- **Aislamiento de fallos por adaptador en el multiplexer (`herdr-bridge.ts`, `multiplexer.ts`, `rex-adapter.ts`)**: contabiliza fallos consecutivos por adaptador para desconectar limpiamente (`session.stop()`, sin enviar `agent.closed`) las sesiones de un backend caído (p. ej. `herdr`) tras 3 fallos consecutivos, incluso cuando otro adaptador hermano sigue sano, y registra errores de entrega en `deliverPrompt`.
+- **Estado `working` durante subagentes activos y poda de subagentes huérfanos**: `HerdrBridge.effectiveStatus()` mantiene la sesión en estado `"working"` mientras haya tareas en segundo plano o subagentes en ejecución (reportando `"Subagente: <etiqueta>"` / `"N subagentes activos"` en `activeTask`), y `pruneStaleSubagents()` limpia subagentes inactivos tras 10 minutos sin actividad en AGY y Claude.
+
 ## [0.11.0] - 2026-12-17
 
 Integración completa de **Gentle Shell v0.1.37**, actualización del `@j3pf/piquota v0.17.0` embebido, exportación confinada de artefactos raster de AGY y endurecimiento de seguridad auditado.
