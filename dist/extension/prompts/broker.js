@@ -269,6 +269,55 @@ export class Broker {
         return v;
     }
     /** Close everything on shutdown: the relay cancels orphaned prompts after 2 min, but tell it now. */
+    /**
+     * Race only the remote phone (no local UI) and return the raw `Answer` object
+     * (preserving both `optionIds` and optional `text`, e.g. for edited command approval or inline deny reason).
+     */
+    async raceRaw(req) {
+        const p = this.open(req, false);
+        const timeoutMs = req.opts?.timeout;
+        const callerSignal = req.opts?.signal;
+        let timer;
+        const onAbort = () => {
+            if (!p.answered) {
+                p.answered = true;
+                p.cancelledBySystem = true;
+                p.resolveRemote({ cancelled: true });
+            }
+        };
+        if (callerSignal) {
+            if (callerSignal.aborted)
+                onAbort();
+            else
+                callerSignal.addEventListener("abort", onAbort, { once: true });
+        }
+        if (timeoutMs && timeoutMs > 0) {
+            timer = setTimeout(() => {
+                if (!p.answered) {
+                    p.answered = true;
+                    p.cancelledBySystem = true;
+                    p.resolveRemote({ cancelled: true });
+                }
+            }, timeoutMs);
+            timer.unref?.();
+        }
+        try {
+            const answer = await p.remoteAnswer;
+            const cancelled = Boolean(answer?.cancelled);
+            if (!p.cancelledBySystem) {
+                this.ack(p.id, !cancelled);
+            }
+            this.resolved(p, cancelled ? (p.cancelledBySystem ? "timeout" : "cancelled") : "remote", cancelled ? null : answer);
+            return cancelled ? null : answer;
+        }
+        finally {
+            if (timer)
+                clearTimeout(timer);
+            if (callerSignal)
+                callerSignal.removeEventListener("abort", onAbort);
+            this.close(p);
+        }
+    }
     shutdown(opts = {}) {
         for (const p of [...this.prompts.values()]) {
             this.resolved(p, "cancelled", null);

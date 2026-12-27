@@ -1121,6 +1121,7 @@ export class AgyTranscriptReader {
                 ...(first.isDaemon ? { isDaemon: true } : {}),
                 ...(first.killTaskSender ? { killTaskSender: first.killTaskSender } : {}),
                 ...(first.killSubagents ? { killSubagents: first.killSubagents } : {}),
+                ...(first.killSwarmName ? { killSwarmName: first.killSwarmName } : {}),
                 subagentSpec: first.subagentSpec,
                 ...(subagentIds.length > 0 ? { subagentIds } : {}),
                 ...(askQuestionSpec ? { askQuestionSpec } : {}),
@@ -1144,6 +1145,8 @@ export class AgyTranscriptReader {
                         status: "running",
                         startedAt: at,
                         ...(norm.subagentSpec.model ? { model: norm.subagentSpec.model } : {}),
+                        ...(!isRedacted && norm.subagentSpec.swarmRole ? { swarmRole: norm.subagentSpec.swarmRole } : {}),
+                        ...(!isRedacted && norm.subagentSpec.workflowPhase ? { workflowPhase: norm.subagentSpec.workflowPhase } : {}),
                         tools: [],
                     };
                     this.setSubagent(norm.toolCallId, sub);
@@ -1173,6 +1176,17 @@ export class AgyTranscriptReader {
                     if (taskId) {
                         this.stopSubagent(taskId, convId, at, isRedacted, outEvents);
                     }
+                }
+            }
+        }
+        if (pending.killSwarmName && !isError) {
+            const target = pending.killSwarmName;
+            for (const [taskId, sub] of Array.from(this.subagents.entries())) {
+                if (sub.status !== "running" || sub.agent !== "swarm")
+                    continue;
+                const role = sub.swarmRole || sub.label || "";
+                if (target === "all" || role === target || role.startsWith(`${target}-`)) {
+                    this.stopSubagent(taskId, null, at, isRedacted, outEvents);
                 }
             }
         }

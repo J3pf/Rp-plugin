@@ -36,6 +36,7 @@ export interface RpConfig {
     mode: GateMode;
     dangerousPatterns: string[];
     alwaysAllowTools: string[];
+    agyTools?: string[];
     useAnnotations: boolean;
     /** Headless sessions wait this long for the relay before the gate fails safe (ms). */
     approverWaitMs: number;
@@ -68,6 +69,7 @@ export const DEFAULT_CONFIG: RpConfig = {
       "\\bmkfs",
     ],
     alwaysAllowTools: ["read", "grep", "find", "ls"],
+    agyTools: ["run_command"],
     useAnnotations: true,
     approverWaitMs: 5000,
   },
@@ -107,6 +109,7 @@ export function normalizeConfig(raw: any): RpConfig {
       mode: GATE_MODES.includes(g.mode) ? g.mode : d.gate.mode,
       dangerousPatterns: strArr(g.dangerousPatterns, d.gate.dangerousPatterns),
       alwaysAllowTools: strArr(g.alwaysAllowTools, d.gate.alwaysAllowTools),
+      agyTools: strArr(g.agyTools, d.gate.agyTools ?? ["run_command"]),
       useAnnotations: bool(g.useAnnotations, d.gate.useAnnotations),
       approverWaitMs: typeof g.approverWaitMs === "number" && g.approverWaitMs >= 0 && g.approverWaitMs <= 60_000 ? g.approverWaitMs : d.gate.approverWaitMs,
     },

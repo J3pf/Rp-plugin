@@ -202,6 +202,8 @@ export function cloneSubagentEvent(sub: SubagentUpdateEvent, isRedacted: boolean
     delete copy.thinking;
     delete copy.result;
     delete copy.error;
+    delete copy.swarmRole;
+    delete copy.workflowPhase;
   }
   return copy;
 }

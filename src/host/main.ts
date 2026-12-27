@@ -321,7 +321,9 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
         readStdinText(),
       ]);
       const { cfg } = loadConfig();
-      const decision = await runAgyHook(cfg, stdinText);
+      const rawEv = argv[1];
+      const hookEvent = rawEv === "Stop" || rawEv === "SessionStart" ? rawEv : "PreToolUse";
+      const decision = await runAgyHook(cfg, stdinText, undefined, undefined, hookEvent);
       process.stdout.write(JSON.stringify(decision) + "\n");
       return;
     }
@@ -384,8 +386,9 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
         import("./bridge/claude-hooks.ts"),
       ]);
       const stableNode = resolveStableNodePath(process.env, process.platform);
+      const { cfg: rpCfg } = loadConfig();
       try {
-        installAgyHooks(stableNode, scriptPath);
+        installAgyHooks(stableNode, scriptPath, undefined, process.platform, rpCfg.gate.agyTools);
       } catch {
         /* best effort */
       }

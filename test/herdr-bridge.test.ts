@@ -1748,6 +1748,20 @@ describe("herdr-bridge & PreToolUse gate", () => {
           ],
         },
       ],
+      Stop: [
+        {
+          type: "command",
+          command: "'/usr/bin/node' '/opt/rp-plugin/bin/rp-host.mjs' agy-hook Stop",
+          timeout: 5,
+        },
+      ],
+      SessionStart: [
+        {
+          type: "command",
+          command: "'/usr/bin/node' '/opt/rp-plugin/bin/rp-host.mjs' agy-hook SessionStart",
+          timeout: 5,
+        },
+      ],
     });
 
     // Test Windows quoting

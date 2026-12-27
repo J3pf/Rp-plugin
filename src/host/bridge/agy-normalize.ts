@@ -71,11 +71,14 @@ export interface NormalizedAgyTool {
   isDaemon?: boolean;
   killTaskSender?: string;
   killSubagents?: { all: true } | { all: false; conversationIds: string[] };
+  killSwarmName?: string;
   subagentSpec?: {
     role: string;
     typeName: string;
     prompt: string;
     model?: string;
+    swarmRole?: string;
+    workflowPhase?: string;
   };
 }
 
@@ -392,6 +395,66 @@ export function normalizeAgyToolCall(
         ...(killSubagents ? { killSubagents } : {}),
       };
     }
+    case "swarm": {
+      const safeArgs: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        safeArgs[k] = typeof v === "string" ? truncateBytes(v, 2048).text : v;
+      }
+      const action = typeof parsed.action === "string" ? unwrapAgyQuotedString(parsed.action).toLowerCase() : "";
+      const rawName = typeof parsed.name === "string" ? unwrapAgyQuotedString(parsed.name) : "";
+      const brief = typeof parsed.brief === "string" ? unwrapAgyQuotedString(parsed.brief) : "";
+      const rawModel = typeof parsed.model === "string" ? unwrapAgyQuotedString(parsed.model) : "";
+      const requestedModel = rawModel && rawModel.toLowerCase() !== "inherit" ? rawModel : undefined;
+      if (action === "add") {
+        const workerName = rawName || "worker";
+        return {
+          toolCallId,
+          name: "swarm",
+          args: safeArgs,
+          subagentSpec: {
+            role: workerName,
+            typeName: "swarm",
+            prompt: brief,
+            ...(requestedModel ? { model: requestedModel } : {}),
+            swarmRole: workerName,
+          },
+        };
+      }
+      if (action === "kill" && rawName) {
+        return {
+          toolCallId,
+          name: "swarm",
+          args: safeArgs,
+          killSwarmName: rawName,
+        };
+      }
+      return {
+        toolCallId,
+        name: "swarm",
+        args: safeArgs,
+      };
+    }
+    case "run_workflow": {
+      const safeArgs: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        safeArgs[k] = typeof v === "string" ? truncateBytes(v, 2048).text : v;
+      }
+      const desc =
+        typeof parsed.Description === "string" && parsed.Description.trim()
+          ? unwrapAgyQuotedString(parsed.Description)
+          : "Workflow";
+      return {
+        toolCallId,
+        name: "run_workflow",
+        args: safeArgs,
+        subagentSpec: {
+          role: desc,
+          typeName: "workflow",
+          prompt: desc,
+          workflowPhase: truncateBytes(desc, 120).text,
+        },
+      };
+    }
     default: {
       const safeArgs: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(parsed)) {
@@ -406,17 +469,48 @@ export function normalizeAgyToolCall(
   }
 }
 
-/** Expand a raw agy tool call into one or more normalized tool calls (e.g. parallel `invoke_subagent` `Subagents`). */
+/** Expand a raw agy tool call into one or more normalized tool calls (e.g. parallel `invoke_subagent` `Subagents` or sharded `swarm` `add`). */
 export function normalizeAgyToolCalls(
   stepIndex: number,
   callIndex: number,
   rawCall: AgyToolCallRaw,
 ): NormalizedAgyTool[] {
   const rawName = String(rawCall.name ?? "tool");
+  const baseId = rawCall.id && String(rawCall.id).trim() ? String(rawCall.id).trim() : `agy:${stepIndex}:${callIndex}`;
+  if (rawName === "swarm") {
+    const parsed = parseAgyArgs(rawCall.args ?? rawCall.arguments);
+    const action = typeof parsed.action === "string" ? unwrapAgyQuotedString(parsed.action).toLowerCase() : "";
+    if (action === "add") {
+      const baseName = typeof parsed.name === "string" && parsed.name.trim() ? unwrapAgyQuotedString(parsed.name) : "worker";
+      const brief = typeof parsed.brief === "string" ? unwrapAgyQuotedString(parsed.brief) : "";
+      const rawModel = typeof parsed.model === "string" ? unwrapAgyQuotedString(parsed.model) : "";
+      const requestedModel = rawModel && rawModel.toLowerCase() !== "inherit" ? rawModel : undefined;
+      const tasks = Array.isArray(parsed.tasks) ? parsed.tasks : [];
+      const count = tasks.length > 0 ? tasks.length : (typeof parsed.n === "number" && parsed.n > 1 ? Math.min(20, Math.floor(parsed.n)) : 1);
+      if (count > 1) {
+        return Array.from({ length: count }, (_, idx) => {
+          const workerName = `${baseName}-${idx + 1}`;
+          const taskSlice = typeof tasks[idx] === "string" ? tasks[idx] : "";
+          return {
+            toolCallId: `${baseId}:swarm:${idx}`,
+            name: "swarm",
+            args: { action: "add", name: workerName, ...(taskSlice ? { task: truncateBytes(taskSlice, 256).text } : {}) },
+            subagentSpec: {
+              role: workerName,
+              typeName: "swarm",
+              prompt: taskSlice ? `${brief}\n${taskSlice}`.trim() : brief,
+              ...(requestedModel ? { model: requestedModel } : {}),
+              swarmRole: workerName,
+            },
+          };
+        });
+      }
+    }
+    return [normalizeAgyToolCall(stepIndex, callIndex, rawCall)];
+  }
   if (rawName !== "invoke_subagent") {
     return [normalizeAgyToolCall(stepIndex, callIndex, rawCall)];
   }
-  const baseId = rawCall.id && String(rawCall.id).trim() ? String(rawCall.id).trim() : `agy:${stepIndex}:${callIndex}`;
   const parsed = parseAgyArgs(rawCall.args ?? rawCall.arguments);
   const subs = Array.isArray(parsed.Subagents) ? parsed.Subagents : [];
   if (subs.length > 1) {
@@ -437,6 +531,13 @@ export function summarizeAgyToolTask(name: string, args: Record<string, unknown>
   if (name === "schedule") {
     const sched = parseAgyScheduleInfo(args);
     if (sched) return sched.label;
+  }
+  if (name === "run_workflow" && typeof args.Description === "string" && args.Description.trim()) {
+    return `Workflow: ${unwrapAgyQuotedString(args.Description)}`.slice(0, 80);
+  }
+  if (name === "swarm" && typeof args.name === "string" && args.name.trim()) {
+    const act = typeof args.action === "string" ? unwrapAgyQuotedString(args.action) : "run";
+    return `Swarm ${act}: ${unwrapAgyQuotedString(args.name)}`.slice(0, 80);
   }
   if (typeof args.toolSummary === "string" && args.toolSummary.trim()) {
     return unwrapAgyQuotedString(args.toolSummary).slice(0, 80);

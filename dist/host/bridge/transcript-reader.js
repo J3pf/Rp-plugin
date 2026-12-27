@@ -152,6 +152,8 @@ export function cloneSubagentEvent(sub, isRedacted) {
         delete copy.thinking;
         delete copy.result;
         delete copy.error;
+        delete copy.swarmRole;
+        delete copy.workflowPhase;
     }
     return copy;
 }

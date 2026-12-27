@@ -4,7 +4,7 @@ import net from "node:net";
 import path from "node:path";
 import { SAFE_CONV_ID_RE, errMsg } from "../../shared/util.js";
 import { validatePaneId } from "../validate.js";
-import { AGY_GATE_SOCKET_TIMEOUT_MS, GATE_MAX_LINE_BYTES, probeUnixSocketAlive, signGatePayload, verifyGateSignature, } from "./agy-hooks.js";
+import { AGY_GATE_SOCKET_TIMEOUT_MS, GATE_MAX_LINE_BYTES, canonicalOverwriteJson, probeUnixSocketAlive, signGatePayload, verifyGateSignature, } from "./agy-hooks.js";
 const GATE_MAX_CONNECTIONS = 64;
 const GATE_BIND_RETRY_DELAYS_MS = [150, 300, 600, 1_200, 2_000];
 export class AgyGateServer {
@@ -228,7 +228,10 @@ export class AgyGateServer {
         this._server = server;
     }
     signResponse(resp, nonce) {
-        const sig = signGatePayload(this.opts.token, ["res", resp.decision, resp.reason ?? "", nonce]);
+        const parts = resp.overwrite
+            ? ["res", resp.decision, resp.reason ?? "", canonicalOverwriteJson(resp.overwrite), nonce]
+            : ["res", resp.decision, resp.reason ?? "", nonce];
+        const sig = signGatePayload(this.opts.token, parts);
         return sig ? { ...resp, sig } : resp;
     }
     async handleRawLine(rawLine, signal) {
@@ -241,8 +244,39 @@ export class AgyGateServer {
         }
         const nonce = typeof req?.nonce === "string" ? req.nonce : "";
         const conversationId = typeof req?.conversationId === "string" ? req.conversationId : "";
-        const command = typeof req?.command === "string" ? req.command : "";
         const rawPaneId = typeof req?.paneId === "string" ? req.paneId : "";
+        if (req?.hookEvent === "Stop" || req?.hookEvent === "SessionStart") {
+            const detail = typeof req.terminationReason === "string"
+                ? req.terminationReason
+                : typeof req.error === "string"
+                    ? req.error
+                    : "";
+            if (!conversationId ||
+                !SAFE_CONV_ID_RE.test(conversationId) ||
+                !verifyGateSignature(this.opts.token, ["ev", req.hookEvent, conversationId, rawPaneId, detail, nonce], req?.sig)) {
+                return { decision: "ask", reason: "RP: evento de ciclo de vida no autenticado" };
+            }
+            let paneId = "";
+            if (rawPaneId) {
+                try {
+                    paneId = validatePaneId(rawPaneId);
+                }
+                catch {
+                    paneId = "";
+                }
+            }
+            this.opts.onLifecycleEvent?.({
+                hookEvent: req.hookEvent,
+                conversationId,
+                paneId,
+                ...(typeof req.fullyIdle === "boolean" ? { fullyIdle: req.fullyIdle } : {}),
+                ...(typeof req.terminationReason === "string" ? { terminationReason: req.terminationReason } : {}),
+                ...(typeof req.error === "string" ? { error: req.error } : {}),
+            });
+            return this.signResponse({ decision: "allow" }, nonce);
+        }
+        const command = typeof req?.command === "string" ? req.command : "";
+        const toolName = typeof req?.toolName === "string" && req.toolName.trim() ? req.toolName.trim().slice(0, 64) : undefined;
         const hasAgent = req?.agent !== undefined;
         if (hasAgent && req.agent !== "agy" && req.agent !== "claude") {
             return { decision: "ask", reason: "RP: solicitud de gate no autenticada; confirmar en terminal" };
@@ -271,6 +305,7 @@ export class AgyGateServer {
                 conversationId,
                 paneId,
                 command,
+                ...(toolName ? { toolName } : {}),
                 danger: req.danger,
                 workspacePaths: req.workspacePaths,
                 transcriptPath: req.transcriptPath,

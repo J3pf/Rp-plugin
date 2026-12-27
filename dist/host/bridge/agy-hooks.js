@@ -132,6 +132,33 @@ export const AGY_HOOK_CLIENT_TIMEOUT_MS = 280_000;
 export const AGY_GATE_PROMPT_TIMEOUT_MS = AGY_HOOK_CLIENT_TIMEOUT_MS - 10_000;
 export const AGY_HOOK_CONFIG_TIMEOUT_SEC = 300;
 export const GATE_MAX_LINE_BYTES = 256 * 1024;
+/** Deterministic JSON serialization for HMAC signing of PreToolUse `overwrite` payloads. */
+export function canonicalOverwriteJson(overwrite) {
+    if (!overwrite || typeof overwrite !== "object" || Array.isArray(overwrite))
+        return "";
+    const sorted = {};
+    for (const k of Object.keys(overwrite).sort()) {
+        sorted[k] = overwrite[k];
+    }
+    return JSON.stringify(sorted);
+}
+/** Match a tool name against allowlisted `gate.agyTools` entries (exact match or `*` glob wildcard). */
+export function matchesAgyToolPattern(toolName, patterns) {
+    const list = Array.isArray(patterns) && patterns.length > 0 ? patterns : ["run_command"];
+    for (const raw of list) {
+        const pat = raw.trim();
+        if (!pat)
+            continue;
+        if (pat === "*" || pat === toolName)
+            return true;
+        if (pat.includes("*")) {
+            const escaped = pat.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+            if (new RegExp(`^${escaped}$`).test(toolName))
+                return true;
+        }
+    }
+    return false;
+}
 export function sanitizeIdPart(raw) {
     return raw.replace(/[^a-zA-Z0-9_.:-]/g, "_").slice(0, 80);
 }
@@ -188,10 +215,10 @@ export function probeUnixSocketAlive(sockPath, timeoutMs = 150) {
         probe.on("error", () => done(false));
     });
 }
-export function formatHookCommand(nodePath, scriptPath, subcommand, platform = process.platform) {
+export function formatHookCommand(nodePath, scriptPath, subcommand, platform = process.platform, eventName = "PreToolUse") {
     return platform === "win32"
-        ? `"${nodePath.replace(/"/g, '""')}" "${scriptPath.replace(/"/g, '""')}" ${subcommand} PreToolUse`
-        : `'${nodePath.replace(/'/g, "'\\''")}' '${scriptPath.replace(/'/g, "'\\''")}' ${subcommand} PreToolUse`;
+        ? `"${nodePath.replace(/"/g, '""')}" "${scriptPath.replace(/"/g, '""')}" ${subcommand} ${eventName}`
+        : `'${nodePath.replace(/'/g, "'\\''")}' '${scriptPath.replace(/'/g, "'\\''")}' ${subcommand} ${eventName}`;
 }
 export function requestGateSocketDecision(token, payload, sockPath = gateSocketPath()) {
     const nonce = randomBytes(16).toString("hex");
@@ -230,6 +257,7 @@ export function requestGateSocketDecision(token, payload, sockPath = gateSocketP
                 command: payload.command,
                 danger: payload.danger,
                 allowKey: payload.allowKey,
+                ...(payload.toolName ? { toolName: payload.toolName } : {}),
                 ...(payload.agent ? { agent: payload.agent } : {}),
                 nonce,
                 ...(sig ? { sig } : {}),
@@ -252,12 +280,25 @@ export function requestGateSocketDecision(token, payload, sockPath = gateSocketP
                 const parsed = JSON.parse(buf.slice(0, nl).trim());
                 const decision = parsed?.decision;
                 const reason = typeof parsed?.reason === "string" ? parsed.reason : undefined;
+                const hasOverwrite = parsed?.overwrite !== undefined;
+                if (hasOverwrite && (!parsed.overwrite || typeof parsed.overwrite !== "object" || Array.isArray(parsed.overwrite))) {
+                    finish({ decision: "ask", reason: "RP: overwrite inválido en respuesta de gate" });
+                    return;
+                }
+                const overwrite = hasOverwrite ? parsed.overwrite : undefined;
                 if (decision === "allow" || decision === "deny" || decision === "ask") {
-                    if (!verifyGateSignature(token, ["res", decision, reason ?? "", nonce], parsed?.sig)) {
+                    const expectedParts = overwrite
+                        ? ["res", decision, reason ?? "", canonicalOverwriteJson(overwrite), nonce]
+                        : ["res", decision, reason ?? "", nonce];
+                    if (!verifyGateSignature(token, expectedParts, parsed?.sig)) {
                         finish({ decision: "ask", reason: "RP: respuesta de gate no autenticada" });
                         return;
                     }
-                    finish(reason !== undefined ? { decision, reason } : { decision });
+                    finish({
+                        decision,
+                        ...(reason !== undefined ? { reason } : {}),
+                        ...(overwrite ? { overwrite } : {}),
+                    });
                     return;
                 }
             }
@@ -272,37 +313,118 @@ export function requestGateSocketDecision(token, payload, sockPath = gateSocketP
         });
     });
 }
+/** Send an authenticated, short-timeout lifecycle notification (`Stop`/`SessionStart`) to `AgyGateServer`. */
+export function sendGateLifecycleEvent(token, payload, sockPath = gateSocketPath(), timeoutMs = 1_500) {
+    const nonce = randomBytes(16).toString("hex");
+    const detail = payload.terminationReason ?? payload.error ?? "";
+    const sig = signGatePayload(token, ["ev", payload.hookEvent, payload.conversationId, payload.paneId, detail, nonce]);
+    return new Promise((resolve) => {
+        const client = net.createConnection(sockPath);
+        let settled = false;
+        const done = (ok) => {
+            if (settled)
+                return;
+            settled = true;
+            try {
+                client.destroy();
+            }
+            catch {
+                /* ignore */
+            }
+            resolve(ok);
+        };
+        const timer = setTimeout(() => done(false), timeoutMs);
+        timer.unref?.();
+        client.on("error", () => {
+            clearTimeout(timer);
+            done(false);
+        });
+        client.on("connect", () => {
+            client.write(JSON.stringify({
+                hookEvent: payload.hookEvent,
+                conversationId: payload.conversationId,
+                paneId: payload.paneId,
+                ...(payload.fullyIdle !== undefined ? { fullyIdle: payload.fullyIdle } : {}),
+                ...(payload.terminationReason ? { terminationReason: payload.terminationReason } : {}),
+                ...(payload.error ? { error: payload.error } : {}),
+                nonce,
+                ...(sig ? { sig } : {}),
+            }) + "\n");
+        });
+        client.on("data", () => {
+            clearTimeout(timer);
+            done(true);
+        });
+        client.on("close", () => {
+            clearTimeout(timer);
+            done(false);
+        });
+    });
+}
 /**
- * Executed by Antigravity CLI on `PreToolUse` (`rp-host agy-hook PreToolUse`).
+ * Executed by Antigravity CLI on lifecycle hooks (`rp-host agy-hook PreToolUse|Stop|SessionStart`).
  * MUST write exactly one JSON object to stdout and exit 0.
  */
-export async function runAgyHook(cfg, stdinText, sockPath = gateSocketPath(), opts) {
-    if (!cfg.enabled || !cfg.machineToken)
-        return { decision: "ask" };
+export async function runAgyHook(cfg, stdinText, sockPath = gateSocketPath(), opts, eventName = "PreToolUse") {
     let payload;
     try {
         payload = JSON.parse(stdinText);
     }
     catch {
-        return { decision: "ask", reason: "RP: entrada de hook inválida (JSON malformado)" };
+        return eventName === "PreToolUse"
+            ? { decision: "ask", reason: "RP: entrada de hook inválida (JSON malformado)" }
+            : {};
     }
+    const effectiveEvent = payload?.hookEventName === "Stop" || payload?.hookEventName === "SessionStart" || payload?.hookEventName === "PreToolUse"
+        ? payload.hookEventName
+        : eventName;
+    if (effectiveEvent === "Stop" || effectiveEvent === "SessionStart") {
+        if (cfg.enabled && cfg.machineToken && typeof payload?.conversationId === "string" && payload.conversationId) {
+            const paneId = process.env.HERDR_PANE_ID || process.env.REX_BLOCK || "";
+            await sendGateLifecycleEvent(cfg.machineToken, {
+                hookEvent: effectiveEvent,
+                conversationId: payload.conversationId,
+                paneId,
+                ...(typeof payload.fullyIdle === "boolean" ? { fullyIdle: payload.fullyIdle } : {}),
+                ...(typeof payload.terminationReason === "string" ? { terminationReason: payload.terminationReason } : {}),
+                ...(typeof payload.error === "string" && payload.error ? { error: payload.error.slice(0, 300) } : {}),
+            }, sockPath);
+        }
+        return {};
+    }
+    if (!cfg.enabled || !cfg.machineToken)
+        return { decision: "ask" };
     const rawToolName = String(payload?.toolCall?.name ?? "");
-    if (rawToolName !== "run_command")
+    if (!rawToolName || !matchesAgyToolPattern(rawToolName, cfg.gate.agyTools)) {
         return { decision: "allow" };
+    }
     if (cfg.gate.mode === "auto-detect" && isBypassPermissionsActive(payload, opts)) {
         return { decision: "allow" };
     }
     const args = parseAgyArgs(payload?.toolCall?.args ?? payload?.toolCall?.arguments);
-    const command = String(args.CommandLine ?? args.command ?? args.commandLine ?? args.cmd ?? "").trim();
-    if (!command)
-        return { decision: "ask", reason: "RP: comando no identificado; confirmar en terminal" };
     const mode = cfg.gate.mode === "auto-detect" ? "dangerous" : cfg.gate.mode;
     if (mode === "off")
         return { decision: "ask" };
-    const patterns = compilePatterns(cfg.gate.dangerousPatterns);
-    const dec = decide(mode, cfg.gate, patterns, "bash", { command });
-    if (!dec.ask)
-        return { decision: "allow" };
+    let command;
+    let danger;
+    let allowKeyStr;
+    if (rawToolName === "run_command") {
+        command = String(args.CommandLine ?? args.command ?? args.commandLine ?? args.cmd ?? "").trim();
+        if (!command)
+            return { decision: "ask", reason: "RP: comando no identificado; confirmar en terminal" };
+        const patterns = compilePatterns(cfg.gate.dangerousPatterns);
+        const dec = decide(mode, cfg.gate, patterns, "bash", { command });
+        if (!dec.ask)
+            return { decision: "allow" };
+        danger = dec.danger;
+        allowKeyStr = dec.key;
+    }
+    else {
+        const target = String(args.Path ?? args.TargetFile ?? args.url ?? args.ToolName ?? "").trim();
+        command = target ? `${rawToolName}: ${target}` : `${rawToolName}: ${JSON.stringify(args).slice(0, 200)}`;
+        danger = "medium";
+        allowKeyStr = `${rawToolName}:${target || "*"}`;
+    }
     const conversationId = typeof payload?.conversationId === "string" ? payload.conversationId : "";
     if (!conversationId)
         return { decision: "ask", reason: "RP: comando peligroso detectado" };
@@ -311,14 +433,15 @@ export async function runAgyHook(cfg, stdinText, sockPath = gateSocketPath(), op
         conversationId,
         paneId,
         command,
-        danger: dec.danger,
-        allowKey: dec.key,
+        danger,
+        allowKey: allowKeyStr,
+        toolName: rawToolName === "run_command" ? "bash" : rawToolName,
         workspacePaths: payload?.workspacePaths,
         transcriptPath: payload?.transcriptPath,
     }, sockPath);
 }
-/** Install or update the rp-gate PreToolUse hook inside ~/.gemini/config/hooks.json without touching other hooks. */
-export function installAgyHooks(nodePath, scriptPath, home = os.homedir(), platform = process.platform) {
+/** Install or update the rp-gate hooks (`PreToolUse`, `Stop`, `SessionStart`) inside ~/.gemini/config/hooks.json without touching other hooks. */
+export function installAgyHooks(nodePath, scriptPath, home = os.homedir(), platform = process.platform, agyTools) {
     const hooksFile = path.join(home, ".gemini", "config", "hooks.json");
     let current = {};
     let rawText = null;
@@ -343,19 +466,38 @@ export function installAgyHooks(nodePath, scriptPath, home = os.homedir(), platf
         }
         current = parsed;
     }
-    const hookCommand = formatHookCommand(nodePath, scriptPath, "agy-hook", platform);
+    const preToolCmd = formatHookCommand(nodePath, scriptPath, "agy-hook", platform, "PreToolUse");
+    const stopCmd = formatHookCommand(nodePath, scriptPath, "agy-hook", platform, "Stop");
+    const startCmd = formatHookCommand(nodePath, scriptPath, "agy-hook", platform, "SessionStart");
+    const matcher = Array.isArray(agyTools) && agyTools.length > 0
+        ? agyTools.map((t) => t.trim().replace(/\*/g, ".*")).filter(Boolean).join("|") || "run_command"
+        : "run_command";
     current["rp-gate"] = {
         enabled: true,
         PreToolUse: [
             {
-                matcher: "run_command",
+                matcher,
                 hooks: [
                     {
                         type: "command",
-                        command: hookCommand,
+                        command: preToolCmd,
                         timeout: AGY_HOOK_CONFIG_TIMEOUT_SEC,
                     },
                 ],
+            },
+        ],
+        Stop: [
+            {
+                type: "command",
+                command: stopCmd,
+                timeout: 5,
+            },
+        ],
+        SessionStart: [
+            {
+                type: "command",
+                command: startCmd,
+                timeout: 5,
             },
         ],
     };

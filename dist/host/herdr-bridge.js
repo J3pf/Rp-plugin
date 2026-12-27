@@ -9,7 +9,7 @@ import { resolveInboxDir } from "../extension/config.js";
 import { createSealer } from "../extension/sealing.js";
 import { relayBlobFetcher, resolveAttachments } from "../extension/attachments.js";
 import { routeInbound, pendingAnswers } from "../extension/inbound.js";
-import { Broker } from "../extension/prompts/broker.js";
+import { Broker, parseOptionIndex } from "../extension/prompts/broker.js";
 import { Classifier, promptContext } from "../extension/prompts/classify.js";
 import { ALLOW, ALLOW_SESSION, DENY, DENY_REASON, allowKey, compilePatterns, decide } from "../extension/prompts/gate.js";
 import { collectSnapshotToolCallIds } from "../extension/snapshot.js";
@@ -1556,39 +1556,64 @@ export class BridgedAgentSession {
         const displayCmd = this.d.cfg.redactContent ? "[redacted]" : req.command;
         const summary = displayCmd.length > 120 ? displayCmd.slice(0, 119) + "…" : displayCmd;
         const title = `⚠ ${req.toolName}: ${summary}`;
+        const allowEditCommand = this.info.agent === "agy" && req.toolName === "bash" && !this.d.cfg.redactContent;
+        const options = [ALLOW, ALLOW_SESSION, DENY, DENY_REASON];
         try {
-            const choice = await promptContext.run({
+            const rawAnswer = await promptContext.run({
                 category: "permission",
                 danger: req.danger,
                 tool: { name: req.toolName, args: this.d.cfg.redactContent ? { redacted: true } : { command: req.command } },
                 message: displayCmd,
                 source: { extension: "rp", tool: gateToolSource },
-            }, () => this.broker.race({
+            }, () => this.broker.raceRaw({
                 kind: "select",
                 title,
-                options: [ALLOW, ALLOW_SESSION, DENY, DENY_REASON],
+                options,
+                allowFreeText: allowEditCommand,
                 opts: { timeout: AGY_GATE_PROMPT_TIMEOUT_MS, signal: req.signal },
-            }, null));
-            if (choice === ALLOW)
+            }));
+            if (!rawAnswer || rawAnswer.cancelled) {
+                return { decision: "ask", reason: "RP: sin respuesta en móvil; confirmar en terminal" };
+            }
+            const anyAnswer = rawAnswer;
+            let choice;
+            if (Array.isArray(anyAnswer.optionIds) && anyAnswer.optionIds.length > 0) {
+                const idx = parseOptionIndex(anyAnswer.optionIds[0]);
+                if (idx >= 0 && idx < options.length)
+                    choice = options[idx];
+            }
+            const extraText = typeof anyAnswer.text === "string" ? anyAnswer.text.trim() : "";
+            if (choice === ALLOW) {
+                if (allowEditCommand && extraText && extraText !== req.command.trim()) {
+                    return { decision: "allow", overwrite: { CommandLine: extraText } };
+                }
                 return { decision: "allow" };
+            }
             if (choice === ALLOW_SESSION) {
                 this.allowed.add(req.key);
                 return { decision: "allow" };
             }
             if (choice === DENY_REASON) {
-                const reason = await promptContext.run({ category: "question", danger: "low", source: { extension: "rp", tool: gateToolSource } }, () => this.broker.race({
-                    kind: "input",
-                    title: "Motivo de la denegación",
-                    placeholder: "Explica por qué se deniega",
-                    opts: { timeout: 60_000, signal: req.signal },
-                }, null));
+                let reason = extraText;
+                if (!reason) {
+                    reason =
+                        (await promptContext.run({ category: "question", danger: "low", source: { extension: "rp", tool: gateToolSource } }, () => this.broker.race({
+                            kind: "input",
+                            title: "Motivo de la denegación",
+                            placeholder: "Explica por qué se deniega",
+                            opts: { timeout: 60_000, signal: req.signal },
+                        }, null)))?.trim() ?? "";
+                }
                 return {
                     decision: "deny",
-                    reason: reason?.trim() ? `Denegado desde RP móvil: ${reason.trim()}` : "Denegado desde RP móvil",
+                    reason: reason ? `Denegado desde RP móvil: ${reason}` : "Denegado desde RP móvil",
                 };
             }
             if (choice === DENY) {
-                return { decision: "deny", reason: "Denegado desde RP móvil" };
+                return {
+                    decision: "deny",
+                    reason: extraText ? `Denegado desde RP móvil: ${extraText}` : "Denegado desde RP móvil",
+                };
             }
             // Timeout or cancelled: let agy ask in terminal
             return { decision: "ask", reason: "RP: sin respuesta en móvil; confirmar en terminal" };
@@ -1900,6 +1925,7 @@ export class HerdrAgentBridge {
             sockPath,
             token: o.token,
             onRequest: (req, signal) => this.handleGateApprovalRequest(req, signal),
+            onLifecycleEvent: (ev) => this.handleGateLifecycleEvent(ev),
             onLog: o.onLog,
         });
         this.stateFile =
@@ -2318,6 +2344,42 @@ export class HerdrAgentBridge {
             }
         }
     }
+    handleGateLifecycleEvent(ev) {
+        if (this.stopped)
+            return;
+        if (ev.hookEvent === "SessionStart") {
+            void this.triggerPoll();
+            return;
+        }
+        if (ev.hookEvent === "Stop") {
+            const rootConvId = resolveAgyRootConversationId(ev.conversationId, this.o.homeDir);
+            const rawKey = sanitizeIdPart(rootConvId);
+            let session = this.sessionsByKey.get(rawKey);
+            if (!session) {
+                for (const adapter of this.adapters) {
+                    const candidate = this.sessionsByKey.get(this.sessionMapKey(adapter.name, rawKey));
+                    if (candidate) {
+                        session = candidate;
+                        break;
+                    }
+                }
+            }
+            if (!session && ev.paneId) {
+                for (const existing of this.sessionsByKey.values()) {
+                    if (existing.paneId === ev.paneId) {
+                        session = existing;
+                        break;
+                    }
+                }
+            }
+            if (session) {
+                void session.pollTranscriptNow();
+            }
+            if (ev.fullyIdle) {
+                void this.triggerPoll();
+            }
+        }
+    }
     async handleGateApprovalRequest(req, signal) {
         const { paneId, command } = req;
         const conversationId = req.agent === "claude" ? req.conversationId : resolveAgyRootConversationId(req.conversationId, this.o.homeDir);
@@ -2421,12 +2483,21 @@ export class HerdrAgentBridge {
             this.sessionsByKey.set(key, session);
             this.gateCreatedAt.set(key, Date.now());
         }
+        const toolName = typeof req.toolName === "string" && req.toolName.trim() ? req.toolName.trim() : "bash";
         const mode = this.o.cfg.gate.mode === "auto-detect" || this.o.cfg.gate.mode === "off" ? "dangerous" : this.o.cfg.gate.mode;
-        const dec = decide(mode, this.o.cfg.gate, compilePatterns(this.o.cfg.gate.dangerousPatterns), "bash", { command });
-        const serverDanger = dec.danger === "high" || req.danger === "high" ? "high" : req.danger === "medium" || dec.danger === "medium" ? "medium" : "high";
-        const serverKey = serverDanger === "high" ? `bash:${command.trim()}` : allowKey("bash", { command });
+        const dec = toolName === "bash"
+            ? decide(mode, this.o.cfg.gate, compilePatterns(this.o.cfg.gate.dangerousPatterns), "bash", { command })
+            : { danger: req.danger === "high" ? "high" : "medium" };
+        const serverDanger = dec.danger === "high" || req.danger === "high"
+            ? "high"
+            : req.danger === "medium" || dec.danger === "medium"
+                ? "medium"
+                : "high";
+        const serverKey = toolName === "bash" && serverDanger === "high"
+            ? `bash:${command.trim()}`
+            : allowKey(toolName, { command });
         return session.requestGateApproval({
-            toolName: "bash",
+            toolName,
             command,
             danger: serverDanger,
             key: serverKey,
