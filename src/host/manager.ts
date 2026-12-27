@@ -57,16 +57,27 @@ export interface SpawnParams {
   resumeConversationId?: string;
 }
 
-function quoteCliDir(dir: string): string {
+const WIN_SHELL_META_RE = /[&|<>^%\r\n\0"!]/;
+
+function quoteCliDir(dir: string, platform: NodeJS.Platform = process.platform): string {
+  if (/[\r\n\0]/.test(dir)) {
+    throw new HostError("bad_request", "directory path contains control characters");
+  }
+  if (platform === "win32") {
+    if (WIN_SHELL_META_RE.test(dir)) {
+      throw new HostError("bad_request", "directory path contains unsafe characters for Windows shell");
+    }
+    return /\s/.test(dir) ? `"${dir}"` : dir;
+  }
   if (/^[A-Za-z0-9_./:-]+$/.test(dir)) return dir;
   return `'${dir.replace(/'/g, "'\\''")}'`;
 }
 
 /**
- * Builds the launcher command for a spawned session.
+ * Builds the exact argv array for a spawned launcher without shell-quoting distortion.
  * Only appends allowlist-validated flags — never unvalidated raw user input.
  */
-export function buildLauncherCommand(
+export function buildLauncherArgs(
   baseCommand: string,
   opts: {
     sessionId?: string;
@@ -80,7 +91,7 @@ export function buildLauncherCommand(
     addDirs?: string[];
     resumeConversationId?: string;
   } = {},
-): string {
+): string[] {
   const parts = splitCommand(baseCommand);
   const bin = path.basename(parts[0] ?? "").replace(/\.(?:exe|cmd|bat)$/i, "").toLowerCase();
   const isExternalCli = isExternalCliLauncher(parts);
@@ -110,25 +121,65 @@ export function buildLauncherCommand(
     }
     if (Array.isArray(opts.addDirs)) {
       for (const dir of opts.addDirs) {
-        if (dir) extra.push("--add-dir", quoteCliDir(dir));
+        if (!dir) continue;
+        if (/[\r\n\0]/.test(dir)) {
+          throw new HostError("bad_request", "addDir contains control characters");
+        }
+        extra.push("--add-dir", dir);
       }
     }
-    return extra.length > 0 ? `${baseCommand} ${extra.join(" ")}` : baseCommand;
+    return [...parts, ...extra];
   }
 
   if (opts.sessionId && !isExternalCli) {
-    return `${baseCommand} --session ${opts.sessionId}`;
+    return [...parts, "--session", opts.sessionId];
   }
   if (!opts.continueLast || opts.hasWorktree) {
-    return baseCommand;
+    return parts;
   }
   if (parts.includes("--continue") || parts.includes("-c") || parts.includes("resume")) {
-    return baseCommand;
+    return parts;
   }
   if (bin === "codex") {
-    return parts.slice(1).every((arg) => arg.startsWith("-")) ? `${baseCommand} resume --last` : baseCommand;
+    return parts.slice(1).every((arg) => arg.startsWith("-")) ? [...parts, "resume", "--last"] : parts;
   }
-  return `${baseCommand} --continue`;
+  return [...parts, "--continue"];
+}
+
+/**
+ * Builds the shell-safe launcher command string for shell-based backends (`herdr`, `tmux`).
+ */
+export function buildLauncherCommand(
+  baseCommand: string,
+  opts: {
+    sessionId?: string;
+    continueLast?: boolean;
+    hasWorktree?: boolean;
+    model?: string;
+    effort?: string;
+    mode?: string;
+    sandbox?: boolean;
+    agent?: string;
+    addDirs?: string[];
+    resumeConversationId?: string;
+    platform?: NodeJS.Platform;
+  } = {},
+): string {
+  const baseParts = splitCommand(baseCommand);
+  const fullArgs = buildLauncherArgs(baseCommand, opts);
+  if (fullArgs.length <= baseParts.length) return baseCommand;
+  const extra = fullArgs.slice(baseParts.length);
+  const formattedExtra: string[] = [];
+  for (let i = 0; i < extra.length; i++) {
+    const tok = extra[i]!;
+    if (tok === "--add-dir" && i + 1 < extra.length) {
+      formattedExtra.push("--add-dir", quoteCliDir(extra[i + 1]!, opts.platform));
+      i++;
+    } else {
+      formattedExtra.push(tok);
+    }
+  }
+  return `${baseCommand} ${formattedExtra.join(" ")}`;
 }
 
 export class HostManager {
@@ -292,7 +343,7 @@ export class HostManager {
     const validatedAddDirs = Array.isArray(p.addDirs)
       ? p.addDirs.slice(0, 16).map((dir) => resolveWithinRoots(this.cfg, dir))
       : undefined;
-    const launcherCommand = buildLauncherCommand(launcher.command, {
+    const launcherOpts = {
       sessionId,
       continueLast: p.continueLast === true,
       hasWorktree: !!p.worktree,
@@ -303,13 +354,19 @@ export class HostManager {
       agent: p.agent,
       addDirs: validatedAddDirs,
       resumeConversationId: p.resumeConversationId,
-    });
+    };
+    const launcherArgs = buildLauncherArgs(launcher.command, launcherOpts);
+    const launcherCommand =
+      backendName === "herdr" || backendName === "tmux"
+        ? buildLauncherCommand(launcher.command, { ...launcherOpts, platform: this.platform })
+        : launcher.command;
     let spawned: SpawnRecord;
     try {
       spawned = await this.backends[backendName].spawn({
         cwd,
         name,
         launcherCommand,
+        launcherArgs,
         spawnId,
         herdrTarget: p.herdrTarget,
         sessionId,

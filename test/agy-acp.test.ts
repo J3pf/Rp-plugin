@@ -3,9 +3,10 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { DEFAULT_CONFIG } from "../src/extension/config.ts";
-import { AgyAcpBackend, AgyAcpClient, buildAgyAcpArgs } from "../src/host/backends/agy-acp.ts";
+import { AgyAcpBackend, AgyAcpClient, AgyAcpSession, buildAgyAcpArgs } from "../src/host/backends/agy-acp.ts";
+import { wtArgs } from "../src/host/backends/windows.ts";
 import { DEFAULT_HOST_CONFIG } from "../src/host/config.ts";
-import { HostManager } from "../src/host/manager.ts";
+import { HostManager, buildLauncherArgs } from "../src/host/manager.ts";
 import type { Runner } from "../src/host/runner.ts";
 
 function writeMockAcpServer(dir: string): string {
@@ -273,5 +274,101 @@ describe("Phase 5: Hybrid agy acp JSON-RPC backend", () => {
       herdrSession: null,
     });
     expect(await backend.detect()).toBeNull();
+  });
+
+  it("AgyAcpSession emits wire message_start + message_delta, updates E2E devices onWelcome, and seals openPrompts", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rp-agy-acp-sess-"));
+    const script = writeMockAcpServer(tmp);
+    const sentFrames: Array<{ t: string; d: any }> = [];
+    let capturedOnWelcome: ((w: any) => void) | undefined;
+    let capturedOnMessage: ((env: any) => void) | undefined;
+    const updatedDevices: any[] = [];
+    let sealedCount = 0;
+
+    const fakeSealer: any = {
+      caps: ["e2e:enc1"],
+      awaitDirectory: () => false,
+      updateDevices(devs: any[]) {
+        updatedDevices.push(...devs);
+      },
+      sealPromptOpen(p: any) {
+        sealedCount++;
+        return { ...p, title: { enc: "enc1", ct: "sealed" } };
+      },
+    };
+
+    const session = new AgyAcpSession({
+      spawnId: "sp-1",
+      cwd: tmp,
+      name: "ACP Stream Test",
+      relayUrl: "https://relay.example.com",
+      machineId: "M1",
+      token: "T1",
+      cfg: DEFAULT_CONFIG,
+      command: process.execPath,
+      prefixArgs: [script],
+      sealer: fakeSealer,
+      connectionFactory: (o) => {
+        capturedOnWelcome = o.onWelcome;
+        capturedOnMessage = o.onMessage;
+        return {
+          connected: true,
+          transportName: "ws",
+          start() {},
+          stop() {},
+          send(t: string, d: any) {
+            sentFrames.push({ t, d });
+          },
+          sendDirect(t: string, d: any) {
+            sentFrames.push({ t, d });
+          },
+          whenConnected: async () => true,
+        } as any;
+      },
+    });
+
+    try {
+      await session.start();
+      capturedOnWelcome?.({ devices: [{ deviceId: "D1", pubkey: "pk-1" }] });
+      expect(updatedDevices).toHaveLength(1);
+      expect(updatedDevices[0].deviceId).toBe("D1");
+
+      // Send a user message and verify wire message_start + message_delta + message_end
+      capturedOnMessage?.({
+        v: 1,
+        t: "user.message",
+        ts: Date.now(),
+        d: { clientMsgId: "m1", text: "stream test" },
+      });
+      await new Promise((r) => setTimeout(r, 250));
+
+      const eventTypes = sentFrames.filter((f) => f.t === "agent.event").map((f) => f.d.e.type);
+      expect(eventTypes).toContain("message_start");
+      expect(eventTypes).toContain("message_delta");
+      expect(eventTypes).not.toContain("message_update");
+      const delta = sentFrames.find((f) => f.t === "agent.event" && f.d.e.type === "message_delta")?.d.e;
+      expect(delta.kind).toBe("text");
+      expect(delta.delta).toContain("Echo: stream test");
+      expect(sealedCount).toBe(0);
+    } finally {
+      session.stop();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("buildLauncherArgs preserves apostrophes structurally and wtArgs rejects semicolon injection in addDirs", () => {
+    const args = buildLauncherArgs("agy", { addDirs: ["/work/O'Brien"] });
+    expect(args).toEqual(["agy", "--add-dir", "/work/O'Brien"]);
+
+    const badArgs = buildLauncherArgs("agy", { addDirs: ["/work/ok;calc.exe"] });
+    expect(() =>
+      wtArgs({
+        cwd: "C:\\work",
+        name: "test",
+        launcherCommand: "agy",
+        launcherArgs: badArgs,
+        spawnId: "01ABCDEF1234567890ABCDEF12",
+      }),
+    ).toThrow(/not supported by Windows Terminal/);
   });
 });

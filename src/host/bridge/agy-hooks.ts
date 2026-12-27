@@ -368,8 +368,9 @@ export function sendGateLifecycleEvent(
   timeoutMs = 1_500,
 ): Promise<boolean> {
   const nonce = randomBytes(16).toString("hex");
-  const detail = payload.terminationReason ?? payload.error ?? "";
-  const sig = signGatePayload(token, ["ev", payload.hookEvent, payload.conversationId, payload.paneId, detail, nonce]);
+  const detail = payload.terminationReason || payload.error || "";
+  const idleFlag = payload.fullyIdle ? "1" : "0";
+  const sig = signGatePayload(token, ["ev", payload.hookEvent, payload.conversationId, payload.paneId, idleFlag, detail, nonce]);
   return new Promise((resolve) => {
     const client = net.createConnection(sockPath);
     let settled = false;
@@ -546,7 +547,15 @@ export function installAgyHooks(
   const startCmd = formatHookCommand(nodePath, scriptPath, "agy-hook", platform, "SessionStart");
   const matcher =
     Array.isArray(agyTools) && agyTools.length > 0
-      ? agyTools.map((t) => t.trim().replace(/\*/g, ".*")).filter(Boolean).join("|") || "run_command"
+      ? agyTools
+          .map((t) =>
+            t
+              .trim()
+              .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
+              .replace(/\*/g, ".*"),
+          )
+          .filter(Boolean)
+          .join("|") || "run_command"
       : "run_command";
 
   current["rp-gate"] = {

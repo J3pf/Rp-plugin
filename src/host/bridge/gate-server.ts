@@ -278,16 +278,14 @@ export class AgyGateServer {
     const rawPaneId = typeof req?.paneId === "string" ? req.paneId : "";
 
     if (req?.hookEvent === "Stop" || req?.hookEvent === "SessionStart") {
-      const detail =
-        typeof req.terminationReason === "string"
-          ? req.terminationReason
-          : typeof req.error === "string"
-            ? req.error
-            : "";
+      const termReason = typeof req.terminationReason === "string" && req.terminationReason ? req.terminationReason : "";
+      const errStr = typeof req.error === "string" && req.error ? req.error : "";
+      const detail = termReason || errStr;
+      const idleFlag = req.fullyIdle === true ? "1" : "0";
       if (
         !conversationId ||
         !SAFE_CONV_ID_RE.test(conversationId) ||
-        !verifyGateSignature(this.opts.token, ["ev", req.hookEvent, conversationId, rawPaneId, detail, nonce], req?.sig)
+        !verifyGateSignature(this.opts.token, ["ev", req.hookEvent, conversationId, rawPaneId, idleFlag, detail, nonce], req?.sig)
       ) {
         return { decision: "ask", reason: "RP: evento de ciclo de vida no autenticado" };
       }

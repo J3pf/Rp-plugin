@@ -30,7 +30,10 @@ export function wtArgs(req) {
         throw new HostError("bad_request", "cwd with ';' or control chars is not supported by Windows Terminal");
     }
     const cleanName = req.name.replace(/[\r\n\0;]/g, " ");
-    const parts = splitCommand(req.launcherCommand);
+    const parts = req.launcherArgs ?? splitCommand(req.launcherCommand);
+    if (parts.some((p) => p.includes(";") || /[\r\n\0]/.test(p))) {
+        throw new HostError("bad_request", "launcher arguments with ';' or control chars are not supported by Windows Terminal");
+    }
     const spawnFlag = isExternalCliLauncher(parts) ? [] : ["--rp-spawn-id", spawnId];
     return ["-w", "rp", "new-tab", "-d", req.cwd, "--title", cleanName, ...parts, ...spawnFlag];
 }
@@ -38,7 +41,7 @@ function consoleSpawnSpec(req) {
     const spawnId = validateSpawnId(req.spawnId);
     if (req.sessionId !== undefined)
         validateSessionId(req.sessionId);
-    const parts = splitCommand(req.launcherCommand);
+    const parts = req.launcherArgs ?? splitCommand(req.launcherCommand);
     if (parts.length === 0) {
         throw new HostError("bad_request", "empty launcher command");
     }

@@ -1164,7 +1164,7 @@ export class BridgedAgentSession {
     this.scheduleNextPoll();
   }
 
-  private syncExternalMetadata(terminalText: string): void {
+  private syncExternalMetadata(terminalText: string, rawTerminalText?: string): void {
     const meta = readExternalAgentMetadata(
       this.info.agent,
       this.info.cwd,
@@ -1177,7 +1177,7 @@ export class BridgedAgentSession {
       this.syncStatusesIfChanged();
     }
     if (this.info.progress == null) {
-      const oscProgress = parseOsc94Progress(terminalText);
+      const oscProgress = parseOsc94Progress(rawTerminalText ?? terminalText);
       if (oscProgress !== null) {
         this.info.progress = oscProgress;
         this.syncStatusesIfChanged();
@@ -1291,7 +1291,7 @@ export class BridgedAgentSession {
       const text = stripAnsi(captured.trim()).trim();
       if (!text) return false;
       const snippet = extractRecentCommandOutput(text, commandText);
-      this.syncExternalMetadata(text);
+      this.syncExternalMetadata(text, captured);
       if (snippet === this.lastTerminalSnapshot) return true;
       this.lastTerminalSnapshot = truncateBytes(snippet, 16 * 1024).text;
       if (!this.initialFallbackDone) {

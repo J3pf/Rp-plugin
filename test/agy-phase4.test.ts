@@ -112,6 +112,8 @@ describe("Phase 4: AGY extended hooks, HMAC overwrite, lifecycle events & swarm/
           hookEvent: "SessionStart",
           conversationId: "11111111-1111-1111-1111-111111111111",
           paneId: "pane-1",
+          terminationReason: "",
+          error: "non-empty error with empty terminationReason",
         },
         sockPath,
       );
@@ -121,6 +123,7 @@ describe("Phase 4: AGY extended hooks, HMAC overwrite, lifecycle events & swarm/
       expect(lifecycleEvents[0]!.hookEvent).toBe("Stop");
       expect(lifecycleEvents[0]!.fullyIdle).toBe(true);
       expect(lifecycleEvents[1]!.hookEvent).toBe("SessionStart");
+      expect(lifecycleEvents[1]!.error).toBe("non-empty error with empty terminationReason");
     } finally {
       server.stop();
       fs.rmSync(tmp, { recursive: true, force: true });

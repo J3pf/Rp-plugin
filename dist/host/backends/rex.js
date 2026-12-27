@@ -47,7 +47,7 @@ export class RexBackend {
         return parseRexVersion(r.stdout);
     }
     async spawn(req) {
-        const parts = splitCommand(req.launcherCommand);
+        const parts = req.launcherArgs ?? splitCommand(req.launcherCommand);
         const cmd = parts.length ? parts : ["pi"];
         const label = rexSessionLabel(req.name, req.spawnId);
         const cmdArgs = this.d.platform === "win32"

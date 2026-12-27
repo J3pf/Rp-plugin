@@ -52,7 +52,7 @@ export class RexBackend implements Backend {
   }
 
   async spawn(req: SpawnRequest): Promise<SpawnRecord> {
-    const parts = splitCommand(req.launcherCommand);
+    const parts = req.launcherArgs ?? splitCommand(req.launcherCommand);
     const cmd = parts.length ? parts : ["pi"];
     const label = rexSessionLabel(req.name, req.spawnId);
     const cmdArgs =

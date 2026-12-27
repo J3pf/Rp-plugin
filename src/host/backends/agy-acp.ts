@@ -2,6 +2,7 @@
 // Security invariant: ALWAYS spawns with `--dangerously-skip-permissions=false` and `shell: false`,
 // routing `session/request_permission` fail-closed through RemotePi's PromptBroker.
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Connection } from "../../extension/connection.ts";
@@ -185,7 +186,25 @@ export class AgyAcpClient {
     if (this.closed) return;
     if (this.stdoutBuf.length + chunk.length > MAX_ACP_LINE_BYTES) {
       this.opts.onLog?.("agy-acp stdout line exceeded max buffer; terminating process");
-      this.stop();
+      const child = this.child;
+      this.handleProcessClosed(null, null, new Error("agy-acp stdout line exceeded max buffer"));
+      if (child && child.exitCode === null) {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          /* ignore */
+        }
+        const killTimer = setTimeout(() => {
+          if (child.exitCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              /* ignore */
+            }
+          }
+        }, 3_000);
+        killTimer.unref?.();
+      }
       return;
     }
     this.stdoutBuf += chunk;
@@ -442,6 +461,7 @@ export class AgyAcpSession {
   private activeMode: string | null = null;
   private streamText = "";
   private streamThinking = "";
+  private turnMessageStarted = false;
   private git: { branch: string | null; dirty: boolean } | null = null;
   private promptInFlight = false;
   private readonly seenClientMsgIds = new Set<string>();
@@ -464,6 +484,16 @@ export class AgyAcpSession {
           identity: stored.identity,
           pins: stored.devicePins,
           savePins: stored.saveDevicePins,
+          loadPins: () => {
+            if (!fs.existsSync(keyPath)) {
+              throw new Error(`machine key at ${keyPath} is missing; refusing to reload device pins`);
+            }
+            const reloaded = loadOrCreateMachineIdentity(keyPath);
+            if (reloaded.identity.keyId !== stored.identity.keyId) {
+              throw new Error(`machine key at ${keyPath} changed; refusing to reload device pins`);
+            }
+            return reloaded.devicePins;
+          },
           ctx: () => ({
             agentId: this.agentId,
             agentLabel: this.d.name,
@@ -504,8 +534,10 @@ export class AgyAcpSession {
       sealer: this.sealer ?? undefined,
       makeHello: () => this.makeHello(),
       onWelcome: (w) => this.onWelcome(w),
+      onDevicesUpdate: (u) => this.applyDeviceDirectory(u.devices),
       onMessage: (env) => this.onRelayMessage(env),
       onLog: d.onLog,
+      onSealFailure: (m) => d.onLog?.(`[${this.agentId}] ${m}`),
     });
 
     this.broker = new Broker({
@@ -569,6 +601,47 @@ export class AgyAcpSession {
     this.conn.send("agent.event", { epoch: this.epoch, seq: this.seq, e });
   }
 
+  private applyDeviceDirectory(devices: unknown): void {
+    if (!this.sealer) return;
+    try {
+      this.sealer.reloadPins?.();
+    } catch (err) {
+      this.d.onLog?.(`[${this.agentId}] e2e: failed to reload device pins: ${errMsg(err)}`);
+    }
+    if (!Array.isArray(devices)) {
+      this.sealer.updateDevices([], { trustFirstUse: true });
+      return;
+    }
+    const list: Array<{ deviceId: string; pubkey: string; keyId?: string | null; keyVersion?: number }> = [];
+    for (const item of devices) {
+      if (!item || typeof item !== "object") continue;
+      const d = item as Record<string, unknown>;
+      if (typeof d.deviceId !== "string" || typeof d.pubkey !== "string") continue;
+      list.push({
+        deviceId: d.deviceId,
+        pubkey: d.pubkey,
+        keyId: typeof d.keyId === "string" ? d.keyId : null,
+        keyVersion: typeof d.keyVersion === "number" ? d.keyVersion : 1,
+      });
+    }
+    this.sealer.updateDevices(list, { trustFirstUse: true });
+  }
+
+  private buildHelloOpenPrompts(): PromptOpen[] {
+    const raw = this.broker.openPrompts() as PromptOpen[];
+    if (!this.sealer || raw.length === 0) return raw;
+    if (this.sealer.awaitDirectory()) return [];
+    const sealed: PromptOpen[] = [];
+    for (const prompt of raw) {
+      try {
+        sealed.push(this.sealer.sealPromptOpen(prompt as unknown as Record<string, unknown>) as unknown as PromptOpen);
+      } catch (err) {
+        this.d.onLog?.(`[${this.agentId}] e2e: failed to seal hello openPrompt ${prompt.promptId}: ${errMsg(err)}`);
+      }
+    }
+    return sealed;
+  }
+
   makeHello(): AgentHelloBody {
     const rawBranch = this.git?.branch ?? null;
     const dirty = this.git?.dirty ?? false;
@@ -599,12 +672,13 @@ export class AgyAcpSession {
       thinking: this.d.agyOptions?.effort ?? null,
       status: this.effectiveStatus(),
       caps: this.sealer?.caps ?? [],
-      openPrompts: this.broker.openPrompts() as PromptOpen[],
+      openPrompts: this.buildHelloOpenPrompts(),
       todos: this.todos.length > 0 ? { tasks: this.todos } : null,
     };
   }
 
   private onWelcome(w: WelcomeBody): void {
+    this.applyDeviceDirectory((w as { devices?: unknown }).devices);
     this.conn.sendDirect("agent.snapshot", {
       epoch: this.epoch,
       seq: this.seq,
@@ -650,7 +724,10 @@ export class AgyAcpSession {
   }
 
   private flushAssistantTurn(at: number): void {
-    if (!this.streamText && !this.streamThinking) return;
+    if (!this.streamText && !this.streamThinking) {
+      this.turnMessageStarted = false;
+      return;
+    }
     const isRedacted = this.d.cfg.redactContent;
     const blocks: unknown[] = [];
     if (!isRedacted && this.streamThinking.trim()) {
@@ -661,11 +738,18 @@ export class AgyAcpSession {
     }
     this.streamText = "";
     this.streamThinking = "";
+    this.turnMessageStarted = false;
     const msg = isRedacted ? { role: "assistant", timestamp: at } : { role: "assistant", timestamp: at, content: blocks };
     this.pushEntry({ eid: `acp:a:${this.seq + 1}`, kind: "assistant", at, msg });
     if (!isRedacted) {
       this.sendEvent({ type: "message_end", message: msg });
     }
+  }
+
+  private ensureTurnMessageStarted(): void {
+    if (this.turnMessageStarted || this.d.cfg.redactContent) return;
+    this.turnMessageStarted = true;
+    this.sendEvent({ type: "message_start", message: { role: "assistant", timestamp: Date.now() } });
   }
 
   private handleAcpUpdate(params: AcpSessionUpdateParams): void {
@@ -680,9 +764,12 @@ export class AgyAcpSession {
       if (!delta) return;
       this.streamText += delta;
       if (!isRedacted) {
+        this.ensureTurnMessageStarted();
         this.sendEvent({
-          type: "message_update",
-          assistantMessageEvent: { type: "text_delta", delta },
+          type: "message_delta",
+          contentIndex: 0,
+          kind: "text",
+          delta,
         });
       }
       return;
@@ -694,9 +781,12 @@ export class AgyAcpSession {
       if (!delta) return;
       this.streamThinking += delta;
       if (!isRedacted) {
+        this.ensureTurnMessageStarted();
         this.sendEvent({
-          type: "message_update",
-          assistantMessageEvent: { type: "thinking_delta", delta },
+          type: "message_delta",
+          contentIndex: 0,
+          kind: "thinking",
+          delta,
         });
       }
       return;
@@ -704,7 +794,7 @@ export class AgyAcpSession {
 
     if (kind === "tool_call") {
       const toolCallId = String(u.toolCallId ?? newId());
-      const toolName = String(u.title ?? u.kind ?? "tool");
+      const toolName = isRedacted ? String(u.kind ?? "tool") : String(u.title ?? u.kind ?? "tool");
       const args = (u.rawInput && typeof u.rawInput === "object" ? u.rawInput : {}) as Record<string, unknown>;
       this.sendEvent({
         type: "tool_execution_start",
@@ -718,7 +808,7 @@ export class AgyAcpSession {
 
     if (kind === "tool_call_update") {
       const toolCallId = String(u.toolCallId ?? newId());
-      const toolName = String(u.title ?? u.kind ?? "tool");
+      const toolName = isRedacted ? String(u.kind ?? "tool") : String(u.title ?? u.kind ?? "tool");
       const status = String(u.status ?? "");
       const outText =
         typeof u.rawOutput === "string"

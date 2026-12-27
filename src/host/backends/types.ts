@@ -17,6 +17,7 @@ export interface SpawnRequest {
   cwd: string;
   name: string;
   launcherCommand: string;
+  launcherArgs?: string[];
   spawnId: string;
   herdrTarget?: HerdrTarget;
   sessionId?: string;

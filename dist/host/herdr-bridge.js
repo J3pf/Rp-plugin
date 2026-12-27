@@ -1019,14 +1019,14 @@ export class BridgedAgentSession {
         this.setupFileWatcher();
         this.scheduleNextPoll();
     }
-    syncExternalMetadata(terminalText) {
+    syncExternalMetadata(terminalText, rawTerminalText) {
         const meta = readExternalAgentMetadata(this.info.agent, this.info.cwd, this.info.sessionId, terminalText, this.d.homeDir);
         if (meta.usage) {
             this.externalContextUsage = meta.usage;
             this.syncStatusesIfChanged();
         }
         if (this.info.progress == null) {
-            const oscProgress = parseOsc94Progress(terminalText);
+            const oscProgress = parseOsc94Progress(rawTerminalText ?? terminalText);
             if (oscProgress !== null) {
                 this.info.progress = oscProgress;
                 this.syncStatusesIfChanged();
@@ -1142,7 +1142,7 @@ export class BridgedAgentSession {
             if (!text)
                 return false;
             const snippet = extractRecentCommandOutput(text, commandText);
-            this.syncExternalMetadata(text);
+            this.syncExternalMetadata(text, captured);
             if (snippet === this.lastTerminalSnapshot)
                 return true;
             this.lastTerminalSnapshot = truncateBytes(snippet, 16 * 1024).text;
