@@ -34,13 +34,15 @@ import {
   type UserMessageBody,
   type WelcomeBody,
 } from "../../shared/protocol.ts";
-import { errMsg, safeUser, splitCommand, truncateBytes } from "../../shared/util.ts";
+import { LruSet, errMsg, safeUser, splitCommand, truncateBytes } from "../../shared/util.ts";
 import {
   availableEffortsForAgyModel,
+  compactAgyConversations,
   listAgyConversations,
   listAgyModels,
   readAgySettingsSummary,
 } from "../agy-catalog.ts";
+import { createAgyServerClientFromEnv } from "../bridge/agy-server-client.ts";
 import { inferAgyModelProvider } from "../bridge/agy-statusline.ts";
 import { readGitHeadAndDirty } from "../git.ts";
 import {
@@ -462,12 +464,14 @@ export class AgyAcpSession {
   private streamText = "";
   private streamThinking = "";
   private turnMessageStarted = false;
+  private sessionName: string;
   private git: { branch: string | null; dirty: boolean } | null = null;
   private promptInFlight = false;
-  private readonly seenClientMsgIds = new Set<string>();
+  private readonly seenClientMsgIds = new LruSet(100);
 
   constructor(private readonly d: AgyAcpSessionDeps) {
     this.spawnId = d.spawnId;
+    this.sessionName = d.name;
     this.agentId = `${d.machineId}:acp-${d.spawnId}`;
     this.activeModelId = d.agyOptions?.model ?? null;
     this.activeMode = d.agyOptions?.mode ?? null;
@@ -657,7 +661,7 @@ export class AgyAcpSession {
       session: {
         id: this.sessionId ?? this.spawnId,
         file: null,
-        name: this.d.cfg.redactContent ? "[redacted]" : this.d.name,
+        name: this.d.cfg.redactContent ? "[redacted]" : this.sessionName,
       },
       host: { hostname: os.hostname(), user: safeUser(), pid: process.pid, os: process.platform },
       launcher: "agy",
@@ -1027,7 +1031,7 @@ export class AgyAcpSession {
       showThinking: settings.showThinking,
       mode,
       conversationId: this.sessionId,
-      conversationTitle: this.d.cfg.redactContent ? "[redacted]" : this.d.name,
+      conversationTitle: this.d.cfg.redactContent ? "[redacted]" : this.sessionName,
       acpBacked: true,
     };
   }
@@ -1106,6 +1110,22 @@ export class AgyAcpSession {
             agy: this.buildControlState(),
             sessions: { available: true, canSwitch: false, items },
           });
+        }
+        case "rename_session": {
+          const rawName = typeof req.name === "string" ? req.name.replace(/[\r\n\x00-\x1f]/g, " ").trim() : "";
+          if (!rawName || rawName.length > 120) return reply({ ok: false, error: "invalid session name" });
+          const serverClient = this.sessionId ? createAgyServerClientFromEnv() : null;
+          if (serverClient && this.sessionId) {
+            await serverClient.updateConversation(this.sessionId, { title: rawName });
+          }
+          this.sessionName = rawName;
+          this.conn.sendDirect("agent.hello", this.makeHello());
+          return reply({ ok: true, agy: this.buildControlState() });
+        }
+        case "compact_conversations": {
+          const ids = Array.isArray(req.conversationIds) ? req.conversationIds : [];
+          const res = await compactAgyConversations(ids);
+          return reply({ ok: res.ok, ...(res.error ? { error: res.error } : {}), agy: this.buildControlState() });
         }
         default:
           return reply({ ok: false, error: `action ${req.action} is not supported on agy-acp` });

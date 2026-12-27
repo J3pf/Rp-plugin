@@ -100,9 +100,11 @@ export function parseAgyConversationsOutput(stdout: string): HostAgyConversation
 
 const CATALOG_CACHE_TTL_MS = 60_000;
 let cachedCatalog: { at: number; result: HostAgyCatalogResult } | null = null;
+let cachedModels: { at: number; items: AgentModelInfo[] } | null = null;
 
 export function clearAgyCatalogCache(): void {
   cachedCatalog = null;
+  cachedModels = null;
 }
 
 export interface AgyCatalogDeps {
@@ -113,11 +115,19 @@ export interface AgyCatalogDeps {
 }
 
 export async function listAgyModels(deps: AgyCatalogDeps = {}): Promise<AgentModelInfo[]> {
+  const now = deps.nowMs ?? Date.now();
+  if (!deps.exec && cachedModels && now - cachedModels.at < CATALOG_CACHE_TTL_MS) {
+    return cachedModels.items.map((m) => ({ ...m }));
+  }
   const exec = deps.exec ?? defaultExecAgy;
   const bin = deps.agyBin ?? "agy";
   const res = await exec(bin, ["models"], 10_000);
   if (!res.ok) return [];
-  return parseAgyModelsOutput(res.stdout);
+  const items = parseAgyModelsOutput(res.stdout);
+  if (!deps.exec && items.length > 0) {
+    cachedModels = { at: now, items };
+  }
+  return items;
 }
 
 export async function listAgyConversations(deps: AgyCatalogDeps = {}, limit = 30): Promise<HostAgyConversation[]> {
@@ -193,6 +203,9 @@ export async function handleHostAgyCatalog(
   }
 
   const models = modelsRes.ok ? parseAgyModelsOutput(modelsRes.stdout) : [];
+  if (!deps.exec && models.length > 0) {
+    cachedModels = { at: now, items: models };
+  }
   const agents = agentsRes.ok ? parseAgyAgentsOutput(agentsRes.stdout) : [];
   const rawConvs = convsRes.ok ? parseAgyConversationsOutput(convsRes.stdout) : [];
   const conversations = deps.redactContent

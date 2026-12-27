@@ -1,6 +1,6 @@
 // Antigravity CLI (agy v1.6.4+) statusLine telemetry capture, passive piquota ingestion,
 // and lossless user-script chaining.
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -362,11 +362,15 @@ export function runAgyStatusline(stdinText: string, opts: RunAgyStatuslineOption
       const pq = opts.piquotaScript !== undefined ? opts.piquotaScript : bundledPiquotaScript();
       if (pq) {
         try {
-          spawnSync(opts.nodePath ?? process.execPath, [pq, "ingest", "agy-statusline", "--quiet"], {
-            input: stdinText,
-            timeout: 1500,
+          const child = spawn(opts.nodePath ?? process.execPath, [pq, "ingest", "agy-statusline", "--quiet"], {
+            detached: true,
+            windowsHide: true,
             stdio: ["pipe", "ignore", "ignore"],
           });
+          child.on("error", () => {});
+          child.stdin.on("error", () => {});
+          child.stdin.end(stdinText);
+          child.unref();
         } catch {
           /* best effort */
         }
