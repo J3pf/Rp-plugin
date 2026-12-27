@@ -12,7 +12,7 @@ import { pendingAnswers, routeInbound } from "../../extension/inbound.js";
 import { Broker, parseOptionIndex } from "../../extension/prompts/broker.js";
 import { Classifier, promptContext } from "../../extension/prompts/classify.js";
 import { createSealer } from "../../extension/sealing.js";
-import { LIMITS } from "../../extension/forwarder.js";
+import { LIMITS, truncateJsonValue } from "../../extension/forwarder.js";
 import { SNAPSHOT_LIMIT } from "../../extension/snapshot.js";
 import { pluginVersion } from "../../extension/version.js";
 import { loadOrCreateMachineIdentity } from "../../shared/e2e/identity.js";
@@ -348,6 +348,10 @@ export class AgyAcpSession {
     streamText = "";
     streamThinking = "";
     turnMessageStarted = false;
+    thinkingBlockIndex = null;
+    textBlockIndex = null;
+    nextContentIndex = 0;
+    turnToolCalls = [];
     sessionName;
     git = null;
     promptInFlight = false;
@@ -494,31 +498,23 @@ export class AgyAcpSession {
         catch (err) {
             this.d.onLog?.(`[${this.agentId}] e2e: failed to reload device pins: ${errMsg(err)}`);
         }
-        if (!Array.isArray(devices)) {
-            this.sealer.updateDevices([], { trustFirstUse: true });
-            return;
+        try {
+            this.sealer.updateDevices(devices, { trustFirstUse: true });
+            for (const issue of this.sealer.issues?.() ?? []) {
+                this.d.onLog?.(`[${this.agentId}] e2e: ${issue}`);
+            }
         }
-        const list = [];
-        for (const item of devices) {
-            if (!item || typeof item !== "object")
-                continue;
-            const d = item;
-            if (typeof d.deviceId !== "string" || typeof d.pubkey !== "string")
-                continue;
-            list.push({
-                deviceId: d.deviceId,
-                pubkey: d.pubkey,
-                keyId: typeof d.keyId === "string" ? d.keyId : null,
-                keyVersion: typeof d.keyVersion === "number" ? d.keyVersion : 1,
-            });
+        catch (err) {
+            this.d.onLog?.(`[${this.agentId}] e2e: failed to persist device pins; sealing refused (${errMsg(err)})`);
         }
-        this.sealer.updateDevices(list, { trustFirstUse: true });
     }
     buildHelloOpenPrompts() {
         const raw = this.broker.openPrompts();
         if (!this.sealer || raw.length === 0)
             return raw;
         if (this.sealer.awaitDirectory())
+            return [];
+        if ((this.sealer.issues?.().length ?? 0) > 0 && (this.sealer.devices?.().length ?? 0) === 0)
             return [];
         const sealed = [];
         for (const prompt of raw) {
@@ -613,21 +609,54 @@ export class AgyAcpSession {
         });
     }
     flushAssistantTurn(at) {
-        if (!this.streamText && !this.streamThinking) {
+        const hasContent = Boolean(this.streamText || this.streamThinking || this.turnToolCalls.length > 0);
+        if (!hasContent) {
             this.turnMessageStarted = false;
+            this.thinkingBlockIndex = null;
+            this.textBlockIndex = null;
+            this.nextContentIndex = 0;
             return;
         }
         const isRedacted = this.d.cfg.redactContent;
         const blocks = [];
-        if (!isRedacted && this.streamThinking.trim()) {
-            blocks.push({ type: "thinking", thinking: truncateBytes(this.streamThinking.trim(), LIMITS.resultMaxBytes).text });
-        }
-        if (!isRedacted && this.streamText.trim()) {
-            blocks.push({ type: "text", text: truncateBytes(this.streamText.trim(), LIMITS.resultMaxBytes).text });
+        if (!isRedacted) {
+            const thinkingBlock = this.streamThinking.trim()
+                ? { type: "thinking", thinking: truncateBytes(this.streamThinking.trim(), LIMITS.resultMaxBytes).text }
+                : null;
+            const textBlock = this.streamText.trim()
+                ? { type: "text", text: truncateBytes(this.streamText.trim(), LIMITS.resultMaxBytes).text }
+                : null;
+            if (textBlock &&
+                thinkingBlock &&
+                this.textBlockIndex !== null &&
+                this.thinkingBlockIndex !== null &&
+                this.textBlockIndex < this.thinkingBlockIndex) {
+                blocks.push(textBlock, thinkingBlock);
+            }
+            else {
+                if (thinkingBlock)
+                    blocks.push(thinkingBlock);
+                if (textBlock)
+                    blocks.push(textBlock);
+            }
+            for (const tc of this.turnToolCalls) {
+                blocks.push({
+                    type: "toolCall",
+                    id: tc.id,
+                    name: tc.name,
+                    arguments: truncateJsonValue(tc.arguments, LIMITS.toolArgsMaxBytes).value,
+                });
+            }
         }
         this.streamText = "";
         this.streamThinking = "";
+        this.turnToolCalls = [];
         this.turnMessageStarted = false;
+        this.thinkingBlockIndex = null;
+        this.textBlockIndex = null;
+        this.nextContentIndex = 0;
+        if (!isRedacted && blocks.length === 0)
+            return;
         const msg = isRedacted ? { role: "assistant", timestamp: at } : { role: "assistant", timestamp: at, content: blocks };
         this.pushEntry({ eid: `acp:a:${this.seq + 1}`, kind: "assistant", at, msg });
         if (!isRedacted) {
@@ -651,12 +680,14 @@ export class AgyAcpSession {
             const delta = typeof content?.text === "string" ? content.text : typeof u.text === "string" ? u.text : "";
             if (!delta)
                 return;
+            if (this.textBlockIndex === null)
+                this.textBlockIndex = this.nextContentIndex++;
             this.streamText += delta;
             if (!isRedacted) {
                 this.ensureTurnMessageStarted();
                 this.sendEvent({
                     type: "message_delta",
-                    contentIndex: this.streamThinking ? 1 : 0,
+                    contentIndex: this.textBlockIndex,
                     kind: "text",
                     delta,
                 });
@@ -668,12 +699,14 @@ export class AgyAcpSession {
             const delta = typeof content?.text === "string" ? content.text : typeof u.text === "string" ? u.text : "";
             if (!delta)
                 return;
+            if (this.thinkingBlockIndex === null)
+                this.thinkingBlockIndex = this.nextContentIndex++;
             this.streamThinking += delta;
             if (!isRedacted) {
                 this.ensureTurnMessageStarted();
                 this.sendEvent({
                     type: "message_delta",
-                    contentIndex: 0,
+                    contentIndex: this.thinkingBlockIndex,
                     kind: "thinking",
                     delta,
                 });
@@ -684,6 +717,12 @@ export class AgyAcpSession {
             const toolCallId = String(u.toolCallId ?? newId());
             const toolName = isRedacted ? String(u.kind ?? "tool") : String(u.title ?? u.kind ?? "tool");
             const args = (u.rawInput && typeof u.rawInput === "object" ? u.rawInput : {});
+            const tcRecord = { id: toolCallId, name: toolName, arguments: isRedacted ? {} : args };
+            const existingIdx = this.turnToolCalls.findIndex((t) => t.id === toolCallId);
+            if (existingIdx >= 0)
+                this.turnToolCalls[existingIdx] = tcRecord;
+            else
+                this.turnToolCalls.push(tcRecord);
             this.sendEvent({
                 type: "tool_execution_start",
                 toolCallId,
@@ -703,6 +742,9 @@ export class AgyAcpSession {
                     ? JSON.stringify(u.rawOutput)
                     : "";
             if (status === "completed" || status === "failed") {
+                if (!this.turnToolCalls.some((t) => t.id === toolCallId)) {
+                    this.turnToolCalls.push({ id: toolCallId, name: toolName, arguments: {} });
+                }
                 const isError = status === "failed";
                 const content = isRedacted ? [] : [{ type: "text", text: truncateBytes(outText, LIMITS.resultMaxBytes).text }];
                 this.pushEntry({
@@ -803,31 +845,32 @@ export class AgyAcpSession {
         }
     }
     async handleUserMessage(b) {
-        if (this.disposed || !this.sessionId) {
+        const sendAck = (disposition, error = null) => {
             this.conn.send("user.message.ack", {
                 clientMsgId: b.clientMsgId,
-                disposition: "rejected",
+                disposition,
                 method: "api",
-                error: "agent_unavailable",
+                error,
             });
+        };
+        if (this.disposed || !this.sessionId) {
+            sendAck("rejected", "interactive_unavailable");
             return;
         }
         if (b.clientMsgId && this.seenClientMsgIds.has(b.clientMsgId)) {
-            this.conn.send("user.message.ack", {
-                clientMsgId: b.clientMsgId,
-                disposition: "typed",
-                method: "api",
-                error: null,
-            });
+            sendAck(b.asCommand ? "command" : "typed", null);
+            return;
+        }
+        const rawTrimmed = (b.text ?? "").trim();
+        if (b.asCommand && (rawTrimmed === "/quit" || rawTrimmed === "/exit")) {
+            if (b.clientMsgId)
+                this.seenClientMsgIds.add(b.clientMsgId);
+            sendAck("command", null);
+            this.closeWithReason("pane_closed");
             return;
         }
         if (this.promptInFlight) {
-            this.conn.send("user.message.ack", {
-                clientMsgId: b.clientMsgId,
-                disposition: "rejected",
-                method: "api",
-                error: "agent_blocked",
-            });
+            sendAck("rejected", "agent_blocked");
             return;
         }
         let text = b.text ?? "";
@@ -843,12 +886,7 @@ export class AgyAcpSession {
         }
         text = text.trim();
         if (!text) {
-            this.conn.send("user.message.ack", {
-                clientMsgId: b.clientMsgId,
-                disposition: "rejected",
-                method: "api",
-                error: "agent_unavailable",
-            });
+            sendAck("rejected", "interactive_unavailable");
             return;
         }
         if (b.clientMsgId)
@@ -862,12 +900,7 @@ export class AgyAcpSession {
         if (!isRedacted) {
             this.sendEvent({ type: "message_end", message: userMsg });
         }
-        this.conn.send("user.message.ack", {
-            clientMsgId: b.clientMsgId,
-            disposition: b.asCommand ? "command" : "typed",
-            method: "api",
-            error: null,
-        });
+        sendAck(b.asCommand ? "command" : "typed", null);
         this.promptInFlight = true;
         this.status = "working";
         this.syncStatus();

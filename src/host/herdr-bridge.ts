@@ -1394,12 +1394,23 @@ export class BridgedAgentSession {
     });
   }
 
-  private async deliverAgySlashCommand(cmd: string): Promise<boolean> {
+  private deliverAgySlashCommand(cmd: string): Promise<boolean> {
+    const run = this.deliveryTail.then(
+      () => this.doDeliverAgySlashCommand(cmd),
+      () => this.doDeliverAgySlashCommand(cmd),
+    );
+    this.deliveryTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async doDeliverAgySlashCommand(cmd: string): Promise<boolean> {
     if (this.disposed || !this.info.paneId) return false;
     const sent = await this.adapter.sendText(this.info.paneId, cmd, 5_000);
     if (!sent) return false;
-    await this.adapter.sendKeys(this.info.paneId, ["Enter"], 3_000);
-    return true;
+    return await this.adapter.sendKeys(this.info.paneId, ["Enter"], 3_000);
   }
 
   private buildAgyControlState() {
@@ -1474,7 +1485,9 @@ export class BridgedAgentSession {
         }
         case "set_model": {
           const modelId = validateAgyModelId(req.modelId);
-          updateAgySettingsKey("model", modelId, this.d.homeDir);
+          if (!updateAgySettingsKey("model", modelId, this.d.homeDir)) {
+            return reply({ ok: false, error: "failed to update agy settings.json" });
+          }
           const effortMatch = /-(low|medium|high|xhigh|max)$/i.exec(modelId);
           if (effortMatch && activeModelId && modelId.replace(/-(low|medium|high|xhigh|max)$/i, "") === activeModelId.replace(/-(low|medium|high|xhigh|max)$/i, "")) {
             await this.deliverAgySlashCommand(`/effort ${effortMatch[1]!.toLowerCase()}`);
@@ -1504,12 +1517,16 @@ export class BridgedAgentSession {
           const enabled = req.enabled === true;
           const sent = await this.deliverAgySlashCommand(`/thinking ${enabled ? "on" : "off"}`);
           if (!sent) return reply({ ok: false, error: "failed to deliver /thinking command" });
-          updateAgySettingsKey("showThinking", enabled, this.d.homeDir);
+          if (!updateAgySettingsKey("showThinking", enabled, this.d.homeDir)) {
+            return reply({ ok: false, error: "failed to update agy settings.json" });
+          }
           return reply({ ok: true, agy: { ...this.buildAgyControlState(), showThinking: enabled } });
         }
         case "set_agy_mode": {
           const mode = validateAgyMode(req.agyMode);
-          updateAgySettingsKey("agentMode", mode === "default" ? "" : mode, this.d.homeDir);
+          if (!updateAgySettingsKey("agentMode", mode === "default" ? "" : mode, this.d.homeDir)) {
+            return reply({ ok: false, error: "failed to update agy settings.json" });
+          }
           return reply({ ok: true, agy: { ...this.buildAgyControlState(), mode } });
         }
         case "rename_session": {

@@ -340,41 +340,54 @@ export class Broker {
     const p = this.open(req, false);
     const timeoutMs = req.opts?.timeout;
     const callerSignal = req.opts?.signal;
+    type Outcome = { src: "remote"; a: Answer } | { src: "timeout" } | { src: "cancelled" };
+    const racers: Promise<Outcome>[] = [p.remoteAnswer.then((a) => ({ src: "remote", a }) as Outcome)];
     let timer: NodeJS.Timeout | undefined;
-    const onAbort = () => {
-      if (!p.answered) {
-        p.answered = true;
-        p.cancelledBySystem = true;
-        p.resolveRemote({ cancelled: true });
-      }
-    };
-    if (callerSignal) {
-      if (callerSignal.aborted) onAbort();
-      else callerSignal.addEventListener("abort", onAbort, { once: true });
-    }
+    let onAbort: (() => void) | undefined;
     if (timeoutMs && timeoutMs > 0) {
-      timer = setTimeout(() => {
-        if (!p.answered) {
-          p.answered = true;
-          p.cancelledBySystem = true;
-          p.resolveRemote({ cancelled: true });
-        }
-      }, timeoutMs);
-      timer.unref?.();
+      racers.push(
+        new Promise<Outcome>((r) => {
+          timer = setTimeout(() => r({ src: "timeout" }), timeoutMs);
+          timer.unref?.();
+        }),
+      );
     }
+    if (callerSignal) {
+      racers.push(
+        new Promise<Outcome>((r) => {
+          if (callerSignal.aborted) r({ src: "cancelled" });
+          else {
+            onAbort = () => r({ src: "cancelled" });
+            callerSignal.addEventListener("abort", onAbort, { once: true });
+          }
+        }),
+      );
+    }
+    let w: Outcome;
     try {
-      const answer = await p.remoteAnswer;
-      const cancelled = Boolean((answer as { cancelled?: boolean })?.cancelled);
-      if (!p.cancelledBySystem) {
-        this.ack(p.id, !cancelled);
-      }
-      this.resolved(p, cancelled ? (p.cancelledBySystem ? "timeout" : "cancelled") : "remote", cancelled ? null : answer);
-      return cancelled ? null : answer;
+      w = await Promise.race(racers);
+    } catch (e) {
+      if (!p.closed) this.resolved(p, "cancelled", null);
+      this.close(p);
+      throw e;
     } finally {
       if (timer) clearTimeout(timer);
-      if (callerSignal) callerSignal.removeEventListener("abort", onAbort);
-      this.close(p);
+      if (callerSignal && onAbort) callerSignal.removeEventListener("abort", onAbort);
     }
+
+    if (w.src === "remote") {
+      if (!p.cancelledBySystem) this.ack(p.id, true);
+      this.close(p);
+      return (w.a as { cancelled?: boolean })?.cancelled ? null : w.a;
+    }
+    if (w.src === "timeout") {
+      if (!p.closed) this.resolved(p, "timeout", null);
+      this.close(p);
+      return null;
+    }
+    if (!p.closed) this.resolved(p, "cancelled", null);
+    this.close(p);
+    return null;
   }
 
   shutdown(opts: { keepLocal?: boolean } = {}): void {

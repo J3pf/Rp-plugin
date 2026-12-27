@@ -2,7 +2,9 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { Broker } from "../src/extension/prompts/broker.ts";
+import { Classifier } from "../src/extension/prompts/classify.ts";
 import {
   installAgyHooks,
   matchesAgyToolPattern,
@@ -257,6 +259,72 @@ describe("Phase 4: AGY extended hooks, HMAC overwrite, lifecycle events & swarm/
       }
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("JD-02: Broker.raceRaw matches Broker.race protocol for remote answer, remote cancel, caller abort, and timeout", async () => {
+    const mkBroker = () => {
+      const sent: Array<[string, any]> = [];
+      const broker = new Broker({
+        agentId: "M1:agy",
+        send: (t, d) => sent.push([t, d]),
+        hasUI: false,
+        classifier: new Classifier(),
+        herdr: null,
+      });
+      const of = (t: string) => sent.filter((s) => s[0] === t).map((s) => s[1]);
+      return { broker, of };
+    };
+
+    // 1) Remote answer: ack(true), NO prompt.resolved (never leaks plaintext edited command / reason)
+    {
+      const { broker, of } = mkBroker();
+      const p = broker.raceRaw({ kind: "select", title: "Approve", options: ["Allow", "Deny"], allowFreeText: true });
+      const open = of("prompt.open")[0];
+      expect(broker.handleAnswer(open.promptId, { optionIds: ["0"], text: "echo edited" })).toBe(true);
+      await expect(p).resolves.toEqual({ optionIds: ["0"], text: "echo edited" });
+      expect(of("prompt.ack")).toEqual([{ promptId: open.promptId, accepted: true }]);
+      expect(of("prompt.resolved")).toHaveLength(0);
+      expect(broker.openCount).toBe(0);
+    }
+
+    // 2) User-initiated remote cancel ({ cancelled: true }): ack(true), NO prompt.resolved, returns null
+    {
+      const { broker, of } = mkBroker();
+      const p = broker.raceRaw({ kind: "select", title: "Approve", options: ["Allow", "Deny"] });
+      const open = of("prompt.open")[0];
+      expect(broker.handleAnswer(open.promptId, { cancelled: true })).toBe(true);
+      await expect(p).resolves.toBeNull();
+      expect(of("prompt.ack")).toEqual([{ promptId: open.promptId, accepted: true }]);
+      expect(of("prompt.resolved")).toHaveLength(0);
+    }
+
+    // 3) Caller signal abort: resolves with by:"cancelled" (NOT "timeout"), returns null
+    {
+      const { broker, of } = mkBroker();
+      const ac = new AbortController();
+      const p = broker.raceRaw({ kind: "select", title: "Approve", options: ["Allow", "Deny"], opts: { signal: ac.signal, timeout: 60_000 } });
+      const open = of("prompt.open")[0];
+      ac.abort();
+      await expect(p).resolves.toBeNull();
+      expect(of("prompt.ack")).toHaveLength(0);
+      expect(of("prompt.resolved")).toEqual([{ promptId: open.promptId, by: "cancelled", answer: null }]);
+    }
+
+    // 4) Timer expiry: resolves with by:"timeout", returns null
+    {
+      vi.useFakeTimers();
+      try {
+        const { broker, of } = mkBroker();
+        const p = broker.raceRaw({ kind: "select", title: "Approve", options: ["Allow", "Deny"], opts: { timeout: 250 } });
+        const open = of("prompt.open")[0];
+        await vi.advanceTimersByTimeAsync(250);
+        await expect(p).resolves.toBeNull();
+        expect(of("prompt.ack")).toHaveLength(0);
+        expect(of("prompt.resolved")).toEqual([{ promptId: open.promptId, by: "timeout", answer: null }]);
+      } finally {
+        vi.useRealTimers();
+      }
     }
   });
 });

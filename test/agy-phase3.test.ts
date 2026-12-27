@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { DEFAULT_CONFIG } from "../src/extension/config.ts";
 import {
   handleHostAgyArtifacts,
   handleHostAgyCatalog,
@@ -9,7 +10,8 @@ import {
   parseAgyConversationsOutput,
   parseAgyModelsOutput,
 } from "../src/host/agy-catalog.ts";
-import { buildLauncherCommand } from "../src/host/manager.ts";
+import { BridgedAgentSession } from "../src/host/herdr-bridge.ts";
+import { buildLauncherArgs, buildLauncherCommand } from "../src/host/manager.ts";
 import {
   validateAgyAgentName,
   validateAgyConversationId,
@@ -50,6 +52,16 @@ describe("AGY Phase 3 validators & buildLauncherCommand", () => {
 
   it("omits --mode when mode is default", () => {
     expect(buildLauncherCommand("agy", { mode: "default" })).toBe("agy");
+  });
+
+  it("INFO-01: suppresses --conversation and --continue when hasWorktree is true", () => {
+    const args = buildLauncherArgs("agy", {
+      hasWorktree: true,
+      continueLast: true,
+      resumeConversationId: "714f3508-72d1-45fb-bae6-89ddfec13d7a",
+      model: "gemini-4-neon-high",
+    });
+    expect(args).toEqual(["agy", "--model", "gemini-4-neon-high"]);
   });
 
   it("rejects option injection and invalid values", () => {
@@ -128,5 +140,80 @@ describe("AGY Phase 3 catalog parsers & confined Brain artifacts", () => {
     expect(res.serverRunning).toBe(true);
     expect(res.models).toHaveLength(1);
     expect(res.agents).toEqual(["jd-judge-a"]);
+  });
+
+  it("JD-06 & SUSP-02: BridgedAgentSession reports ok:false when settings update fails and checks sendKeys Enter return", async () => {
+    const home = makeTmpHome(); // intentionally no .gemini/antigravity-cli dir so updateAgySettingsKey returns false
+    const sentResults: any[] = [];
+    let sendKeysReturn = true;
+    const callOrder: string[] = [];
+
+    const session = new BridgedAgentSession(
+      {
+        agent: "agy",
+        sessionId: "714f3508-72d1-45fb-bae6-89ddfec13d7a",
+        status: "idle",
+        cwd: home,
+        paneId: "w1:p1",
+        tabId: null,
+        workspaceId: null,
+        title: null,
+        stateChangeSeq: 1,
+      },
+      {
+        relayUrl: "https://relay.example.com",
+        machineId: "M1",
+        token: "T1",
+        cfg: { ...DEFAULT_CONFIG, e2e: false },
+        homeDir: home,
+        herdrSession: null,
+        runner: async () => ({ code: 0, stdout: "{}", stderr: "" }),
+      },
+    );
+
+    try {
+      (session as any).conn = {
+        connected: true,
+        send: (t: string, d: any) => {
+          if (t === "agent.control.result") sentResults.push(d);
+        },
+        sendDirect: () => {},
+        stop: () => {},
+      };
+      (session as any).adapter = {
+        name: "herdr",
+        sendText: async (_paneId: string, text: string) => {
+          callOrder.push(`text:${text}`);
+          return true;
+        },
+        sendKeys: async (_paneId: string, keys: string[]) => {
+          callOrder.push(`keys:${keys.join(",")}`);
+          return sendKeysReturn;
+        },
+      };
+
+      // JD-06: set_model, set_agy_mode, and set_thinking fail with ok:false when settings.json dir is missing
+      await (session as any).handleAgentControl({ reqId: "r1", action: "set_model", modelId: "gemini-4-neon-high" });
+      await (session as any).handleAgentControl({ reqId: "r2", action: "set_agy_mode", agyMode: "plan" });
+      await (session as any).handleAgentControl({ reqId: "r3", action: "set_thinking", enabled: true });
+
+      expect(sentResults).toEqual([
+        { reqId: "r1", action: "set_model", ok: false, error: "failed to update agy settings.json" },
+        { reqId: "r2", action: "set_agy_mode", ok: false, error: "failed to update agy settings.json" },
+        { reqId: "r3", action: "set_thinking", ok: false, error: "failed to update agy settings.json" },
+      ]);
+
+      // SUSP-02: sendKeys(["Enter"]) returning false propagates failure in set_effort
+      sendKeysReturn = false;
+      await (session as any).handleAgentControl({ reqId: "r4", action: "set_effort", effort: "high" });
+      expect(sentResults[3]).toEqual({
+        reqId: "r4",
+        action: "set_effort",
+        ok: false,
+        error: "failed to deliver /effort command",
+      });
+    } finally {
+      session.stop();
+    }
   });
 });

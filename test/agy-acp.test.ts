@@ -3,6 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { DEFAULT_CONFIG } from "../src/extension/config.ts";
+import { createSealer } from "../src/extension/sealing.ts";
+import { generateMachineIdentity } from "../src/shared/e2e/identity.ts";
+import { CAP_ENC, isSealed } from "../src/shared/e2e/seal.ts";
 import { AgyAcpBackend, AgyAcpClient, AgyAcpSession, buildAgyAcpArgs } from "../src/host/backends/agy-acp.ts";
 import { wtArgs } from "../src/host/backends/windows.ts";
 import { DEFAULT_HOST_CONFIG } from "../src/host/config.ts";
@@ -62,6 +65,55 @@ rl.on("line", async (line) => {
   }
   if (msg.method === "session/prompt") {
     const text = msg.params.prompt?.[0]?.text || "";
+    if (text === "TOOL_AND_THOUGHT_AFTER_TEXT") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "First text. " } },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Late thought." } },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-acp-1",
+            title: "read_file",
+            kind: "read",
+            rawInput: { path: "README.md" },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-acp-1",
+            title: "read_file",
+            kind: "read",
+            status: "completed",
+            rawOutput: "hello readme",
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
     if (text === "ASK_PERM") {
       const reqId = nextServerReq++;
       const permPromise = new Promise((r) => (pendingPermResolve = r));
@@ -370,5 +422,277 @@ describe("Phase 5: Hybrid agy acp JSON-RPC backend", () => {
         spawnId: "01ABCDEF1234567890ABCDEF12",
       }),
     ).toThrow(/not supported by Windows Terminal/);
+  });
+
+  it("JD-01: AgyAcpSession.applyDeviceDirectory preserves caps so pinned enc1 devices pass and openPrompts seal", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rp-agy-acp-jd01-"));
+    const script = writeMockAcpServer(tmp);
+    const machineId = generateMachineIdentity();
+    const deviceIdObj = generateMachineIdentity();
+    const pins = [{ deviceId: "dev-1", pubkey: deviceIdObj.pubkey }];
+    const sealer = createSealer({
+      identity: machineId,
+      pins,
+      savePins: () => {},
+      ctx: () => ({
+        agentId: "M1:acp-sp-jd01",
+        agentLabel: "ACP E2E",
+        machineId: "M1",
+        machineName: "devbox",
+        machineContext: "personal",
+      }),
+    });
+
+    let capturedOnWelcome: ((w: any) => void) | undefined;
+    const session = new AgyAcpSession({
+      spawnId: "sp-jd01",
+      cwd: tmp,
+      name: "ACP E2E",
+      relayUrl: "https://relay.example.com",
+      machineId: "M1",
+      token: "T1",
+      cfg: DEFAULT_CONFIG,
+      command: process.execPath,
+      prefixArgs: [script],
+      sealer,
+      connectionFactory: (o) => {
+        capturedOnWelcome = o.onWelcome;
+        return {
+          connected: true,
+          transportName: "ws",
+          start() {},
+          stop() {},
+          send() {},
+          sendDirect() {},
+          whenConnected: async () => true,
+        } as any;
+      },
+    });
+
+    try {
+      await session.start();
+      capturedOnWelcome?.({
+        devices: [
+          {
+            deviceId: "dev-1",
+            pubkey: deviceIdObj.pubkey,
+            keyId: deviceIdObj.keyId,
+            keyVersion: 1,
+            caps: [CAP_ENC],
+          },
+        ],
+      });
+      expect(sealer.issues()).toEqual([]);
+      expect(sealer.devices()).toHaveLength(1);
+      expect(sealer.devices()[0]!.caps).toContain(CAP_ENC);
+
+      // Open a prompt on the internal broker and verify makeHello().openPrompts seals it
+      const broker = (session as any).broker;
+      const p = broker.open({ kind: "select", title: "Secret command", options: ["Allow", "Deny"] }, false);
+      const hello = session.makeHello();
+      expect(hello.openPrompts).toHaveLength(1);
+      expect(isSealed(hello.openPrompts![0]!.title)).toBe(true);
+      broker.close(p);
+    } finally {
+      session.stop();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("JD-03: AgyAcpSession emits only schema-valid DeliveryError values in user.message.ack", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rp-agy-acp-jd03-"));
+    const script = writeMockAcpServer(tmp);
+    const validErrors = new Set([null, "agent_blocked", "herdr_unavailable", "interactive_unavailable", "e2e_unseal_failed"]);
+    const acks: any[] = [];
+    let capturedOnMessage: ((env: any) => void) | undefined;
+
+    const session = new AgyAcpSession({
+      spawnId: "sp-jd03",
+      cwd: tmp,
+      name: "ACP Ack Test",
+      relayUrl: "https://relay.example.com",
+      machineId: "M1",
+      token: "T1",
+      cfg: DEFAULT_CONFIG,
+      command: process.execPath,
+      prefixArgs: [script],
+      sealer: null,
+      connectionFactory: (o) => {
+        capturedOnMessage = o.onMessage;
+        return {
+          connected: true,
+          transportName: "ws",
+          start() {},
+          stop() {},
+          send(t: string, d: any) {
+            if (t === "user.message.ack") acks.push(d);
+          },
+          sendDirect() {},
+          whenConnected: async () => true,
+        } as any;
+      },
+    });
+
+    try {
+      // Before start() -> sessionId is null
+      capturedOnMessage?.({
+        v: 1,
+        t: "user.message",
+        ts: Date.now(),
+        d: { clientMsgId: "m-uninit", text: "hello" },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+
+      await session.start();
+      // Empty text message
+      capturedOnMessage?.({
+        v: 1,
+        t: "user.message",
+        ts: Date.now(),
+        d: { clientMsgId: "m-empty", text: "   " },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(acks).toHaveLength(2);
+      expect(acks[0]).toMatchObject({ clientMsgId: "m-uninit", disposition: "rejected", error: "interactive_unavailable" });
+      expect(acks[1]).toMatchObject({ clientMsgId: "m-empty", disposition: "rejected", error: "interactive_unavailable" });
+      for (const ack of acks) {
+        expect(validErrors.has(ack.error)).toBe(true);
+      }
+    } finally {
+      session.stop();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("SUSP-01: AgyAcpSession allocates non-colliding contentIndex for thought-after-text and emits toolCall blocks", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rp-agy-acp-susp01-"));
+    const script = writeMockAcpServer(tmp);
+    const sentFrames: Array<{ t: string; d: any }> = [];
+    let capturedOnMessage: ((env: any) => void) | undefined;
+
+    const session = new AgyAcpSession({
+      spawnId: "sp-susp01",
+      cwd: tmp,
+      name: "ACP ToolCall Test",
+      relayUrl: "https://relay.example.com",
+      machineId: "M1",
+      token: "T1",
+      cfg: DEFAULT_CONFIG,
+      command: process.execPath,
+      prefixArgs: [script],
+      sealer: null,
+      connectionFactory: (o) => {
+        capturedOnMessage = o.onMessage;
+        return {
+          connected: true,
+          transportName: "ws",
+          start() {},
+          stop() {},
+          send(t: string, d: any) {
+            sentFrames.push({ t, d });
+          },
+          sendDirect(t: string, d: any) {
+            sentFrames.push({ t, d });
+          },
+          whenConnected: async () => true,
+        } as any;
+      },
+    });
+
+    try {
+      await session.start();
+      capturedOnMessage?.({
+        v: 1,
+        t: "user.message",
+        ts: Date.now(),
+        d: { clientMsgId: "m-tc", text: "TOOL_AND_THOUGHT_AFTER_TEXT" },
+      });
+      await new Promise((r) => setTimeout(r, 300));
+
+      const deltas = sentFrames
+        .filter((f) => f.t === "agent.event" && f.d.e.type === "message_delta")
+        .map((f) => f.d.e);
+      const textDelta = deltas.find((d) => d.kind === "text");
+      const thoughtDelta = deltas.find((d) => d.kind === "thinking");
+      expect(textDelta?.contentIndex).toBe(0);
+      expect(thoughtDelta?.contentIndex).toBe(1);
+
+      const assistantEnd = sentFrames
+        .filter((f) => f.t === "agent.event" && f.d.e.type === "message_end" && f.d.e.message?.role === "assistant")
+        .map((f) => f.d.e.message)
+        .pop();
+      expect(assistantEnd).toBeDefined();
+      expect(assistantEnd.content).toEqual([
+        { type: "text", text: "First text." },
+        { type: "thinking", thinking: "Late thought." },
+        { type: "toolCall", id: "tc-acp-1", name: "read_file", arguments: { path: "README.md" } },
+      ]);
+    } finally {
+      session.stop();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("SUSP-03: AgyAcpSession intercepts /quit and /exit commands, acks disposition:command, and closes session", async () => {
+    for (const cmd of ["/quit", "/exit"]) {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rp-agy-acp-susp03-"));
+      const script = writeMockAcpServer(tmp);
+      const sentFrames: Array<{ t: string; d: any }> = [];
+      let capturedOnMessage: ((env: any) => void) | undefined;
+      let endedId: string | null = null;
+
+      const session = new AgyAcpSession({
+        spawnId: `sp-${cmd.slice(1)}`,
+        cwd: tmp,
+        name: "ACP Quit Test",
+        relayUrl: "https://relay.example.com",
+        machineId: "M1",
+        token: "T1",
+        cfg: DEFAULT_CONFIG,
+        command: process.execPath,
+        prefixArgs: [script],
+        sealer: null,
+        onEnded: (id) => {
+          endedId = id;
+        },
+        connectionFactory: (o) => {
+          capturedOnMessage = o.onMessage;
+          return {
+            connected: true,
+            transportName: "ws",
+            start() {},
+            stop() {},
+            send(t: string, d: any) {
+              sentFrames.push({ t, d });
+            },
+            sendDirect(t: string, d: any) {
+              sentFrames.push({ t, d });
+            },
+            whenConnected: async () => true,
+          } as any;
+        },
+      });
+
+      try {
+        await session.start();
+        capturedOnMessage?.({
+          v: 1,
+          t: "user.message",
+          ts: Date.now(),
+          d: { clientMsgId: `m-${cmd}`, text: cmd, asCommand: true },
+        });
+        await new Promise((r) => setTimeout(r, 80));
+
+        const ack = sentFrames.find((f) => f.t === "user.message.ack")?.d;
+        expect(ack).toMatchObject({ clientMsgId: `m-${cmd}`, disposition: "command", method: "api", error: null });
+        const closed = sentFrames.find((f) => f.t === "agent.closed")?.d;
+        expect(closed).toEqual({ reason: "pane_closed" });
+        expect(endedId).toBe(`sp-${cmd.slice(1)}`);
+      } finally {
+        session.stop();
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    }
   });
 });

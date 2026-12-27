@@ -38,7 +38,7 @@ export function buildLauncherArgs(baseCommand, opts = {}) {
     const isExternalCli = isExternalCliLauncher(parts);
     if (bin === "agy") {
         const extra = [];
-        if (opts.resumeConversationId && !parts.includes("--conversation") && !parts.includes("-r") && !parts.includes("--resume")) {
+        if (opts.resumeConversationId && !opts.hasWorktree && !parts.includes("--conversation") && !parts.includes("-r") && !parts.includes("--resume")) {
             extra.push("--conversation", validateAgyConversationId(opts.resumeConversationId));
         }
         else if (opts.continueLast && !opts.hasWorktree && !parts.includes("--continue") && !parts.includes("-c") && !parts.includes("resume")) {
@@ -295,7 +295,7 @@ export class HostManager {
                     sandbox: p.sandbox === true,
                     agent: p.agent,
                     addDirs: validatedAddDirs,
-                    resumeConversationId: p.resumeConversationId,
+                    resumeConversationId: p.worktree ? undefined : p.resumeConversationId,
                 },
             });
         }
