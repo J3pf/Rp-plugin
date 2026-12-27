@@ -57,7 +57,7 @@ export interface SpawnParams {
   resumeConversationId?: string;
 }
 
-const WIN_SHELL_META_RE = /[&|<>^%\r\n\0"!]/;
+const WIN_SHELL_META_RE = /[&|<>^%\r\n\0"!;`$]/;
 
 function quoteCliDir(dir: string, platform: NodeJS.Platform = process.platform): string {
   if (/[\r\n\0]/.test(dir)) {

@@ -13,7 +13,7 @@ import { run as realRun } from "./runner.js";
 import { HostError, isExternalCliLauncher, resolveLauncher, resolveWithinRoots, sanitizeLabel, validateAgyAgentName, validateAgyConversationId, validateAgyEffort, validateAgyMode, validateAgyModelId, validatePaneId, validateSessionId, validateSpawnId, } from "./validate.js";
 import { createGitWorktree, removeGitWorktree } from "./git.js";
 import { QuotaCollector } from "./quota.js";
-const WIN_SHELL_META_RE = /[&|<>^%\r\n\0"!]/;
+const WIN_SHELL_META_RE = /[&|<>^%\r\n\0"!;`$]/;
 function quoteCliDir(dir, platform = process.platform) {
     if (/[\r\n\0]/.test(dir)) {
         throw new HostError("bad_request", "directory path contains control characters");

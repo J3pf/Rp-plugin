@@ -767,7 +767,7 @@ export class AgyAcpSession {
         this.ensureTurnMessageStarted();
         this.sendEvent({
           type: "message_delta",
-          contentIndex: 0,
+          contentIndex: this.streamThinking ? 1 : 0,
           kind: "text",
           delta,
         });
