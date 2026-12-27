@@ -458,6 +458,7 @@ export class AgyAcpSession {
   private status: AgentStatus = "idle";
   private seq = 0;
   private disposed = false;
+  private closeTimer: NodeJS.Timeout | null = null;
   private entries: SnapshotEntry[] = [];
   private todos: TodoTask[] = [];
   private activeModelId: string | null = null;
@@ -527,7 +528,7 @@ export class AgyAcpSession {
       onUpdate: (params) => this.handleAcpUpdate(params),
       onPermissionRequest: (params, signal) => this.handlePermissionRequest(params, signal),
       onExit: (code, signal) => {
-        if (this.disposed) return;
+        if (this.disposed || this.closeTimer) return;
         this.d.onLog?.(`[${this.agentId}] agy-acp exited (code=${code}, signal=${signal})`);
         this.closeWithReason("pane_closed");
       },
@@ -592,7 +593,7 @@ export class AgyAcpSession {
   }
 
   private syncStatus(detail?: string | null): void {
-    if (this.disposed || !this.conn.connected) return;
+    if (this.disposed || this.closeTimer || !this.conn.connected) return;
     const status = this.effectiveStatus();
     this.conn.sendDirect("agent.status", { status, ...(detail ? { detail } : {}) });
   }
@@ -605,7 +606,7 @@ export class AgyAcpSession {
   }
 
   private sendEvent(e: Record<string, unknown>): void {
-    if (this.disposed) return;
+    if (this.disposed || this.closeTimer) return;
     this.seq += 1;
     this.conn.send("agent.event", { epoch: this.epoch, seq: this.seq, e });
   }
@@ -917,7 +918,7 @@ export class AgyAcpSession {
     params: AcpPermissionRequestParams,
     signal: AbortSignal,
   ): Promise<AcpPermissionOutcome> {
-    if (this.disposed) return { outcome: "cancelled" };
+    if (this.disposed || this.closeTimer) return { outcome: "cancelled" };
     if (!this.conn.connected && !(await this.conn.whenConnected(this.d.cfg.gate.approverWaitMs))) {
       return { outcome: "cancelled" };
     }
@@ -975,7 +976,7 @@ export class AgyAcpSession {
       });
     };
 
-    if (this.disposed || !this.sessionId) {
+    if (this.disposed || this.closeTimer || !this.sessionId) {
       sendAck("rejected", "interactive_unavailable");
       return;
     }
@@ -1067,7 +1068,7 @@ export class AgyAcpSession {
   }
 
   private async handleAgentControl(req: AgentControlRequestBody): Promise<void> {
-    if (this.disposed) return;
+    if (this.disposed || this.closeTimer) return;
     const reply = (body: Omit<AgentControlResultBody, "reqId" | "action">) => {
       this.conn.send("agent.control.result", { reqId: req.reqId, action: req.action, ...body });
     };
@@ -1165,17 +1166,29 @@ export class AgyAcpSession {
     }
   }
 
-  private closeWithReason(reason: AgentClosedReason): void {
-    if (this.disposed) return;
+  private closeWithReason(reason: AgentClosedReason, graceMs = 250): void {
+    if (this.disposed || this.closeTimer) return;
+    this.broker.shutdown();
+    this.client.stop();
     if (this.conn.connected) {
       this.conn.sendDirect("agent.closed", { reason });
+      this.closeTimer = setTimeout(() => {
+        this.closeTimer = null;
+        this.stop();
+      }, graceMs);
+      this.closeTimer.unref?.();
+    } else {
+      this.stop();
     }
-    this.stop();
   }
 
   stop(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.closeTimer) {
+      clearTimeout(this.closeTimer);
+      this.closeTimer = null;
+    }
     this.broker.shutdown();
     this.client.stop();
     this.conn.stop();

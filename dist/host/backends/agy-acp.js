@@ -341,6 +341,7 @@ export class AgyAcpSession {
     status = "idle";
     seq = 0;
     disposed = false;
+    closeTimer = null;
     entries = [];
     todos = [];
     activeModelId = null;
@@ -411,7 +412,7 @@ export class AgyAcpSession {
             onUpdate: (params) => this.handleAcpUpdate(params),
             onPermissionRequest: (params, signal) => this.handlePermissionRequest(params, signal),
             onExit: (code, signal) => {
-                if (this.disposed)
+                if (this.disposed || this.closeTimer)
                     return;
                 this.d.onLog?.(`[${this.agentId}] agy-acp exited (code=${code}, signal=${signal})`);
                 this.closeWithReason("pane_closed");
@@ -472,7 +473,7 @@ export class AgyAcpSession {
         return this.status;
     }
     syncStatus(detail) {
-        if (this.disposed || !this.conn.connected)
+        if (this.disposed || this.closeTimer || !this.conn.connected)
             return;
         const status = this.effectiveStatus();
         this.conn.sendDirect("agent.status", { status, ...(detail ? { detail } : {}) });
@@ -484,7 +485,7 @@ export class AgyAcpSession {
         }
     }
     sendEvent(e) {
-        if (this.disposed)
+        if (this.disposed || this.closeTimer)
             return;
         this.seq += 1;
         this.conn.send("agent.event", { epoch: this.epoch, seq: this.seq, e });
@@ -800,7 +801,7 @@ export class AgyAcpSession {
         }
     }
     async handlePermissionRequest(params, signal) {
-        if (this.disposed)
+        if (this.disposed || this.closeTimer)
             return { outcome: "cancelled" };
         if (!this.conn.connected && !(await this.conn.whenConnected(this.d.cfg.gate.approverWaitMs))) {
             return { outcome: "cancelled" };
@@ -853,7 +854,7 @@ export class AgyAcpSession {
                 error,
             });
         };
-        if (this.disposed || !this.sessionId) {
+        if (this.disposed || this.closeTimer || !this.sessionId) {
             sendAck("rejected", "interactive_unavailable");
             return;
         }
@@ -942,7 +943,7 @@ export class AgyAcpSession {
         };
     }
     async handleAgentControl(req) {
-        if (this.disposed)
+        if (this.disposed || this.closeTimer)
             return;
         const reply = (body) => {
             this.conn.send("agent.control.result", { reqId: req.reqId, action: req.action, ...body });
@@ -1043,18 +1044,31 @@ export class AgyAcpSession {
             return reply({ ok: false, error: errMsg(e) });
         }
     }
-    closeWithReason(reason) {
-        if (this.disposed)
+    closeWithReason(reason, graceMs = 250) {
+        if (this.disposed || this.closeTimer)
             return;
+        this.broker.shutdown();
+        this.client.stop();
         if (this.conn.connected) {
             this.conn.sendDirect("agent.closed", { reason });
+            this.closeTimer = setTimeout(() => {
+                this.closeTimer = null;
+                this.stop();
+            }, graceMs);
+            this.closeTimer.unref?.();
         }
-        this.stop();
+        else {
+            this.stop();
+        }
     }
     stop() {
         if (this.disposed)
             return;
         this.disposed = true;
+        if (this.closeTimer) {
+            clearTimeout(this.closeTimer);
+            this.closeTimer = null;
+        }
         this.broker.shutdown();
         this.client.stop();
         this.conn.stop();

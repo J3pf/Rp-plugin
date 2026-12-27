@@ -634,13 +634,16 @@ describe("Phase 5: Hybrid agy acp JSON-RPC backend", () => {
     }
   });
 
-  it("SUSP-03: AgyAcpSession intercepts /quit and /exit commands, acks disposition:command, and closes session", async () => {
+  it("SUSP-03: AgyAcpSession intercepts /quit and /exit commands, flushes ack + agent.closed before conn.stop(), and cancels grace timer on explicit stop()", async () => {
     for (const cmd of ["/quit", "/exit"]) {
       const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rp-agy-acp-susp03-"));
       const script = writeMockAcpServer(tmp);
       const sentFrames: Array<{ t: string; d: any }> = [];
+      const timeline: string[] = [];
       let capturedOnMessage: ((env: any) => void) | undefined;
+      let connStopCalls = 0;
       let endedId: string | null = null;
+      let endedCount = 0;
 
       const session = new AgyAcpSession({
         spawnId: `sp-${cmd.slice(1)}`,
@@ -655,6 +658,8 @@ describe("Phase 5: Hybrid agy acp JSON-RPC backend", () => {
         sealer: null,
         onEnded: (id) => {
           endedId = id;
+          endedCount++;
+          timeline.push("onEnded");
         },
         connectionFactory: (o) => {
           capturedOnMessage = o.onMessage;
@@ -662,12 +667,17 @@ describe("Phase 5: Hybrid agy acp JSON-RPC backend", () => {
             connected: true,
             transportName: "ws",
             start() {},
-            stop() {},
+            stop() {
+              connStopCalls++;
+              timeline.push("conn.stop");
+            },
             send(t: string, d: any) {
               sentFrames.push({ t, d });
+              timeline.push(`send:${t}`);
             },
             sendDirect(t: string, d: any) {
               sentFrames.push({ t, d });
+              timeline.push(`sendDirect:${t}`);
             },
             whenConnected: async () => true,
           } as any;
@@ -682,17 +692,102 @@ describe("Phase 5: Hybrid agy acp JSON-RPC backend", () => {
           ts: Date.now(),
           d: { clientMsgId: `m-${cmd}`, text: cmd, asCommand: true },
         });
-        await new Promise((r) => setTimeout(r, 80));
+        await new Promise((r) => setTimeout(r, 40));
 
+        // Both frames emitted while connection is still open for grace flush
         const ack = sentFrames.find((f) => f.t === "user.message.ack")?.d;
         expect(ack).toMatchObject({ clientMsgId: `m-${cmd}`, disposition: "command", method: "api", error: null });
         const closed = sentFrames.find((f) => f.t === "agent.closed")?.d;
         expect(closed).toEqual({ reason: "pane_closed" });
+        expect(connStopCalls).toBe(0);
+        expect(endedId).toBeNull();
+
+        // After grace window elapses, conn.stop() and onEnded fire
+        await new Promise((r) => setTimeout(r, 300));
+        expect(connStopCalls).toBe(1);
         expect(endedId).toBe(`sp-${cmd.slice(1)}`);
+        expect(endedCount).toBe(1);
+
+        const ackIdx = timeline.indexOf("send:user.message.ack");
+        const closedIdx = timeline.indexOf("sendDirect:agent.closed");
+        const stopIdx = timeline.indexOf("conn.stop");
+        const endedIdx = timeline.indexOf("onEnded");
+        expect(ackIdx).toBeGreaterThanOrEqual(0);
+        expect(closedIdx).toBeGreaterThan(ackIdx);
+        expect(stopIdx).toBeGreaterThan(closedIdx);
+        expect(endedIdx).toBeGreaterThan(stopIdx);
       } finally {
         session.stop();
         fs.rmSync(tmp, { recursive: true, force: true });
       }
+    }
+
+    // Explicit stop() during grace window cancels timer cleanly without double-ending
+    const tmpCancel = fs.mkdtempSync(path.join(os.tmpdir(), "rp-agy-acp-susp03-cancel-"));
+    const scriptCancel = writeMockAcpServer(tmpCancel);
+    let capturedOnMessageCancel: ((env: any) => void) | undefined;
+    let connStopCallsCancel = 0;
+    let endedCountCancel = 0;
+    const cancelFrames: Array<{ t: string; d: any }> = [];
+
+    const cancelSession = new AgyAcpSession({
+      spawnId: "sp-cancel",
+      cwd: tmpCancel,
+      name: "ACP Cancel Timer Test",
+      relayUrl: "https://relay.example.com",
+      machineId: "M1",
+      token: "T1",
+      cfg: DEFAULT_CONFIG,
+      command: process.execPath,
+      prefixArgs: [scriptCancel],
+      sealer: null,
+      onEnded: () => {
+        endedCountCancel++;
+      },
+      connectionFactory: (o) => {
+        capturedOnMessageCancel = o.onMessage;
+        return {
+          connected: true,
+          transportName: "ws",
+          start() {},
+          stop() {
+            connStopCallsCancel++;
+          },
+          send(t: string, d: any) {
+            cancelFrames.push({ t, d });
+          },
+          sendDirect(t: string, d: any) {
+            cancelFrames.push({ t, d });
+          },
+          whenConnected: async () => true,
+        } as any;
+      },
+    });
+
+    try {
+      await cancelSession.start();
+      capturedOnMessageCancel?.({
+        v: 1,
+        t: "user.message",
+        ts: Date.now(),
+        d: { clientMsgId: "m-cancel", text: "/quit", asCommand: true },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(cancelFrames.some((f) => f.t === "user.message.ack")).toBe(true);
+      expect(cancelFrames.some((f) => f.t === "agent.closed")).toBe(true);
+      expect(connStopCallsCancel).toBe(0);
+      expect(endedCountCancel).toBe(0);
+
+      cancelSession.stop();
+      expect(connStopCallsCancel).toBe(1);
+      expect(endedCountCancel).toBe(1);
+
+      await new Promise((r) => setTimeout(r, 300));
+      expect(connStopCallsCancel).toBe(1);
+      expect(endedCountCancel).toBe(1);
+    } finally {
+      cancelSession.stop();
+      fs.rmSync(tmpCancel, { recursive: true, force: true });
     }
   });
 });
