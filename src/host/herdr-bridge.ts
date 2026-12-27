@@ -18,6 +18,7 @@ import { pluginVersion } from "../extension/version.ts";
 import { parseJson } from "./backends/herdr.ts";
 import { run as realRun, type Runner } from "./runner.ts";
 import { AgyTranscriptReader, resolveAgyTranscriptPath, type ContextUsageInfo } from "./agy-transcript.ts";
+import { parseOsc94Progress } from "./bridge/agy-normalize.ts";
 import { resolveAgyRootConversationId } from "./bridge/agy-paths.ts";
 import { ClaudeTranscriptReader } from "./claude-transcript.ts";
 import { CodexTranscriptReader } from "./codex-transcript.ts";
@@ -815,6 +816,7 @@ export class BridgedAgentSession {
   makeHello(): AgentHelloBody {
     this.clearOrderHelloTimer();
     const subagents = this.transcriptReader?.getSubagents() ?? [];
+    const todos = this.transcriptReader?.getTodos?.() ?? [];
     const name = this.sessionDisplayName();
     this.lastSentName = name;
     const encodedTab = this.encodedTabId();
@@ -867,7 +869,7 @@ export class BridgedAgentSession {
       status: this.effectiveStatus(),
       caps: this.sealer?.caps ?? [],
       openPrompts: this.buildHelloOpenPrompts(),
-      todos: null,
+      todos: todos.length > 0 ? { tasks: todos } : null,
       ...(subagents.length > 0 ? { subagents } : {}),
     };
   }
@@ -963,6 +965,11 @@ export class BridgedAgentSession {
       const toolId = upd.toolCallId;
       if (typeof toolId === "string" && emittedUpdateToolIds.has(toolId)) continue;
       this.sendEvent(upd);
+    }
+
+    const todos = this.transcriptReader.getTodos?.() ?? [];
+    if (todos.length > 0 && !events.some((ev) => ev.type === "todo_update")) {
+      this.sendEvent({ type: "todo_update", tasks: todos });
     }
   }
 
@@ -1117,6 +1124,13 @@ export class BridgedAgentSession {
     if (meta.usage) {
       this.externalContextUsage = meta.usage;
       this.syncStatusesIfChanged();
+    }
+    if (this.info.progress == null) {
+      const oscProgress = parseOsc94Progress(terminalText);
+      if (oscProgress !== null) {
+        this.info.progress = oscProgress;
+        this.syncStatusesIfChanged();
+      }
     }
     this.applyExternalModel(meta.model, meta.uncertain);
   }

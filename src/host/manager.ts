@@ -57,9 +57,6 @@ export function buildLauncherCommand(
   if (bin === "codex") {
     return parts.slice(1).every((arg) => arg.startsWith("-")) ? `${baseCommand} resume --last` : baseCommand;
   }
-  if (bin === "agy") {
-    return baseCommand;
-  }
   return `${baseCommand} --continue`;
 }
 

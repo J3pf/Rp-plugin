@@ -7,7 +7,7 @@ import type { SnapshotEntry } from "../extension/snapshot.ts";
 import { SNAPSHOT_LIMIT } from "../extension/snapshot.ts";
 import { LIMITS } from "../extension/forwarder.ts";
 import { extractLocalImagePathsFromMarkdown, type ImageRef } from "../shared/media-upload.ts";
-import type { SubagentTokens, SubagentUpdateEvent } from "../shared/protocol.ts";
+import type { SubagentTokens, SubagentUpdateEvent, TodoTask } from "../shared/protocol.ts";
 import { SAFE_CONV_ID_RE, truncateBytes } from "../shared/util.ts";
 import {
   AGY_CLAUDE_CONTEXT_WINDOW,
@@ -24,6 +24,8 @@ import {
   normalizeAgyToolCall,
   normalizeAgyToolCalls,
   parseAgyArgs,
+  parseAgyScheduleInfo,
+  parseAgyUpdateSteps,
   parseBackgroundTaskAck,
   parseSpawnedSubagentRefs,
   parseSystemWakeups,
@@ -217,6 +219,8 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
   private convToTaskId = new Map<string, string>();
   private childCursors = new Map<string, ChildCursor>();
   private bgTasks = new Map<string, BackgroundTaskCursor>();
+  private todos: TodoTask[] = [];
+  private activeSchedule: { label: string; expiresAtMs?: number; isCron: boolean } | null = null;
   private lastTopic: string | null = null;
   private lastModel: string | null = null;
   private lastContextUsage: ContextUsageInfo | null = null;
@@ -404,6 +408,11 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
     return Array.from(this.subagents.values(), (sub) => this.cloneSubagent(sub, isRedacted));
   }
 
+  getTodos(): TodoTask[] {
+    if (this.redact()) return [];
+    return this.todos.map((t) => ({ ...t }));
+  }
+
   private cloneSubagent(sub: SubagentUpdateEvent, isRedacted = this.redact()): SubagentUpdateEvent {
     return cloneSubagentEvent(sub, isRedacted);
   }
@@ -470,6 +479,13 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
     if (runningSubs.length > 1) {
       return `${runningSubs.length} subagentes activos`;
     }
+    if (this.activeSchedule) {
+      if (this.activeSchedule.expiresAtMs && Date.now() >= this.activeSchedule.expiresAtMs) {
+        this.activeSchedule = null;
+      } else {
+        return this.activeSchedule.label;
+      }
+    }
     return null;
   }
 
@@ -500,6 +516,8 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
         this.convToTaskId.clear();
         this.childCursors.clear();
         this.bgTasks.clear();
+        this.todos = [];
+        this.activeSchedule = null;
         this.lastModel = null;
         this.lastContextUsage = null;
         this.fullStepsCache = null;
@@ -532,7 +550,9 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
             step.type === "PLANNER_RESPONSE" &&
             Boolean(truncFields?.includes("tool_calls")) &&
             Array.isArray(step.tool_calls) &&
-            step.tool_calls.some((tc) => tc?.name === "invoke_subagent" || isAgyAskQuestionToolName(tc?.name));
+            step.tool_calls.some(
+              (tc) => tc?.name === "invoke_subagent" || isAgyAskQuestionToolName(tc?.name) || tc?.name === "update_steps",
+            );
 
           if (hasTrunc && (isTailPlannerOrSys || needsFullToolCalls)) {
             if (fullStepsMap === undefined) {
@@ -912,6 +932,8 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
       this.handleSystemMessageStep(step, eid, at, isRedacted, outEvents);
     } else if (step.type === "CHECKPOINT") {
       this.handleCheckpointStep(step, eid, at, isRedacted, outEvents);
+    } else if (step.type === "ERROR_MESSAGE") {
+      this.handleErrorMessageStep(step, eid, at, isRedacted, outEvents);
     } else if (step.type === "PLANNER_RESPONSE") {
       this.handlePlannerResponseStep(step, stepIndex, eid, at, isRedacted, outEvents);
     } else if (step.type === "GENERIC" && this.pendingTools.length > 0) {
@@ -937,6 +959,30 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
     outEvents.push({ type: "session_compact", ...(isRedacted ? {} : { summary }) });
   }
 
+  private handleErrorMessageStep(
+    step: AgyStepRaw,
+    eid: string,
+    at: number,
+    isRedacted: boolean,
+    outEvents: Record<string, unknown>[],
+  ): void {
+    const raw =
+      typeof step.error === "string" && step.error.trim()
+        ? step.error.trim()
+        : typeof step.content === "string" && step.content.trim()
+          ? step.content.trim()
+          : "";
+    if (!raw) return;
+    const text = isRedacted ? "[redacted]" : truncateBytes(raw, 2048).text;
+    this.entries.push({
+      eid,
+      kind: "custom",
+      at,
+      msg: { kind: "error", text, error: text },
+    });
+    outEvents.push({ type: "error", message: text });
+  }
+
   private handleUserInputStep(
     step: AgyStepRaw,
     eid: string,
@@ -946,6 +992,7 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
   ): void {
     // Flush any unmatched pending tools before a new user turn
     this.pendingTools = [];
+    this.activeSchedule = null;
     if (typeof step.content === "string") {
       const modelChange = MODEL_CHANGE_RE.exec(step.content);
       if (modelChange?.[1]?.trim()) {
@@ -1083,6 +1130,7 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
       const wakeupEid = wi === 0 ? eid : `${eid}:${wi}`;
 
       if (isServerRestartStopNotice(parsed.sender, parsed.content)) {
+        this.activeSchedule = null;
         this.stopAllRunningSubagents(at, isRedacted, outEvents);
         let bi = 0;
         for (const [taskSender, bg] of Array.from(this.bgTasks.entries())) {
@@ -1257,6 +1305,25 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
       const norms = expandedPerCall[ci]!;
       if (norms.length === 0) continue;
       const rawCall = calls[ci];
+      if (rawCall?.name === "update_steps") {
+        const parsedTodos = parseAgyUpdateSteps(rawCall.args ?? rawCall.arguments);
+        if (parsedTodos.length > 0) {
+          this.todos = parsedTodos;
+          outEvents.push({
+            type: "todo_update",
+            tasks: isRedacted ? [] : parsedTodos.map((t) => ({ ...t })),
+          });
+        }
+      } else if (rawCall?.name === "schedule") {
+        const sched = parseAgyScheduleInfo(rawCall.args ?? rawCall.arguments);
+        if (sched) {
+          this.activeSchedule = {
+            label: sched.label,
+            isCron: sched.isCron,
+            ...(sched.durationSec ? { expiresAtMs: at + sched.durationSec * 1000 } : {}),
+          };
+        }
+      }
       const first = norms[0]!;
       const subagentIds = norms.filter((n) => Boolean(n.subagentSpec)).map((n) => n.toolCallId);
       const askQuestionSpec =

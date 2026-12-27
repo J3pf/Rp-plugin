@@ -12,8 +12,10 @@ describe("buildLauncherCommand", () => {
     expect(buildLauncherCommand("codex --full-auto", { continueLast: true })).toBe("codex --full-auto resume --last");
   });
 
-  it("leaves agy unchanged because agy CLI has no --continue flag", () => {
-    expect(buildLauncherCommand("agy", { continueLast: true })).toBe("agy");
+  it("appends --continue for agy CLI v1.6.4+", () => {
+    expect(buildLauncherCommand("agy", { continueLast: true })).toBe("agy --continue");
+    expect(buildLauncherCommand("agy --continue", { continueLast: true })).toBe("agy --continue");
+    expect(buildLauncherCommand("agy -c", { continueLast: true })).toBe("agy -c");
   });
 
   it("does not duplicate --continue or conflict with sessionId or worktree", () => {

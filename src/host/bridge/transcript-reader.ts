@@ -5,7 +5,7 @@ import path from "node:path";
 import { IMAGE_MIMES, lookupInboxBlobMeta, parseMobileAttachmentPaths } from "../../extension/attachments.ts";
 import { MAX_SNAPSHOT_BYTES, SNAPSHOT_LIMIT, type SnapshotEntry } from "../../extension/snapshot.ts";
 import { extractLocalImagePathsFromMarkdown, type ImageRef } from "../../shared/media-upload.ts";
-import type { SubagentUpdateEvent } from "../../shared/protocol.ts";
+import type { SubagentUpdateEvent, TodoTask } from "../../shared/protocol.ts";
 import { truncateBytes } from "../../shared/util.ts";
 import type { PendingAgyAskQuestion } from "./agy-ask-question.ts";
 import type { ContextUsageInfo } from "./agy-paths.ts";
@@ -34,6 +34,7 @@ export interface AgentTranscriptReader {
   getLastModel(): string | null;
   getContextUsage(): ContextUsageInfo | null;
   getSubagents(): SubagentUpdateEvent[];
+  getTodos?(): TodoTask[];
   hasRunningSubagents(): boolean;
   hasRunningBackgroundTasks(): boolean;
   hasRunningWork(): boolean;

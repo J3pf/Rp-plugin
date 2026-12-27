@@ -16,6 +16,7 @@ import { collectSnapshotToolCallIds } from "../extension/snapshot.js";
 import { pluginVersion } from "../extension/version.js";
 import { run as realRun } from "./runner.js";
 import { AgyTranscriptReader, resolveAgyTranscriptPath } from "./agy-transcript.js";
+import { parseOsc94Progress } from "./bridge/agy-normalize.js";
 import { resolveAgyRootConversationId } from "./bridge/agy-paths.js";
 import { ClaudeTranscriptReader } from "./claude-transcript.js";
 import { CodexTranscriptReader } from "./codex-transcript.js";
@@ -689,6 +690,7 @@ export class BridgedAgentSession {
     makeHello() {
         this.clearOrderHelloTimer();
         const subagents = this.transcriptReader?.getSubagents() ?? [];
+        const todos = this.transcriptReader?.getTodos?.() ?? [];
         const name = this.sessionDisplayName();
         this.lastSentName = name;
         const encodedTab = this.encodedTabId();
@@ -734,7 +736,7 @@ export class BridgedAgentSession {
             status: this.effectiveStatus(),
             caps: this.sealer?.caps ?? [],
             openPrompts: this.buildHelloOpenPrompts(),
-            todos: null,
+            todos: todos.length > 0 ? { tasks: todos } : null,
             ...(subagents.length > 0 ? { subagents } : {}),
         };
     }
@@ -825,6 +827,10 @@ export class BridgedAgentSession {
             if (typeof toolId === "string" && emittedUpdateToolIds.has(toolId))
                 continue;
             this.sendEvent(upd);
+        }
+        const todos = this.transcriptReader.getTodos?.() ?? [];
+        if (todos.length > 0 && !events.some((ev) => ev.type === "todo_update")) {
+            this.sendEvent({ type: "todo_update", tasks: todos });
         }
     }
     sendSnapshot(direct, skipHistoryReplay = direct) {
@@ -972,6 +978,13 @@ export class BridgedAgentSession {
         if (meta.usage) {
             this.externalContextUsage = meta.usage;
             this.syncStatusesIfChanged();
+        }
+        if (this.info.progress == null) {
+            const oscProgress = parseOsc94Progress(terminalText);
+            if (oscProgress !== null) {
+                this.info.progress = oscProgress;
+                this.syncStatusesIfChanged();
+            }
         }
         this.applyExternalModel(meta.model, meta.uncertain);
     }

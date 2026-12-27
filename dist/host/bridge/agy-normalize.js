@@ -333,8 +333,13 @@ export function normalizeAgyToolCalls(stepIndex, callIndex, rawCall) {
 }
 /** Produce a compact human-readable label for an active tool call. */
 export function summarizeAgyToolTask(name, args) {
+    if (name === "schedule") {
+        const sched = parseAgyScheduleInfo(args);
+        if (sched)
+            return sched.label;
+    }
     if (typeof args.toolSummary === "string" && args.toolSummary.trim()) {
-        return args.toolSummary.trim().slice(0, 80);
+        return unwrapAgyQuotedString(args.toolSummary).slice(0, 80);
     }
     if (name === "bash" && typeof args.command === "string" && args.command.trim()) {
         const firstLine = args.command.trim().split(/\r?\n/)[0].trim();
@@ -746,4 +751,117 @@ export function resolveAllowedFileUri(uri, isAllowed, buildFallback) {
     }
     const fallback = buildFallback();
     return fallback && isAllowed(fallback) ? fallback : null;
+}
+/** Unwrap extra JSON string quoting sometimes emitted in agy transcript tool args (e.g. `"\"hello\""`). */
+export function unwrapAgyQuotedString(raw) {
+    if (typeof raw !== "string")
+        return "";
+    const trimmed = raw.trim();
+    if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+        try {
+            const parsed = JSON.parse(trimmed);
+            if (typeof parsed === "string")
+                return parsed.trim();
+        }
+        catch {
+            /* keep trimmed */
+        }
+    }
+    return trimmed;
+}
+function mapAgyStepStatus(raw) {
+    const s = unwrapAgyQuotedString(raw).toLowerCase();
+    if (s === "in_progress" || s === "in-progress")
+        return "in_progress";
+    if (s === "done" || s === "completed")
+        return "done";
+    if (s === "skipped")
+        return "dropped";
+    if (s === "failed" || s === "blocked")
+        return "blocked";
+    return "pending";
+}
+/**
+ * Parse agy `update_steps` tool call arguments into RemotePi `TodoTask[]` with 1-based numeric IDs
+ * (compatible with Kotlin `TodoItem.id: Int`).
+ */
+export function parseAgyUpdateSteps(rawArgs) {
+    const parsed = parseAgyArgs(rawArgs);
+    let stepsVal = parsed.steps ?? parsed.Steps;
+    if (typeof stepsVal === "string") {
+        try {
+            stepsVal = JSON.parse(stepsVal);
+        }
+        catch {
+            return [];
+        }
+    }
+    if (!Array.isArray(stepsVal))
+        return [];
+    const tasks = [];
+    for (const item of stepsVal) {
+        if (!item || typeof item !== "object")
+            continue;
+        const obj = item;
+        const title = unwrapAgyQuotedString(obj.title ?? obj.Title);
+        if (!title)
+            continue;
+        tasks.push({
+            id: tasks.length + 1,
+            title: truncateBytes(title, 200).text,
+            status: mapAgyStepStatus(obj.status ?? obj.Status),
+        });
+    }
+    return tasks;
+}
+/** Parse agy `schedule` tool call arguments into a compact human-readable status label. */
+export function parseAgyScheduleInfo(rawArgs) {
+    const parsed = parseAgyArgs(rawArgs);
+    const rawDur = parsed.DurationSeconds ?? parsed.durationSeconds;
+    const durNum = typeof rawDur === "number" ? rawDur : typeof rawDur === "string" ? Number(unwrapAgyQuotedString(rawDur)) : NaN;
+    const durationSec = Number.isFinite(durNum) && durNum > 0 ? Math.round(durNum) : undefined;
+    const cron = unwrapAgyQuotedString(parsed.CronExpression ?? parsed.cronExpression);
+    const summary = unwrapAgyQuotedString(parsed.toolSummary ?? parsed.toolAction ?? parsed.Prompt ?? parsed.prompt) || "";
+    const isCron = Boolean(cron);
+    if (!durationSec && !isCron)
+        return null;
+    const prefix = isCron
+        ? `Cron (${cron.slice(0, 24)})`
+        : durationSec >= 60 && durationSec % 60 === 0
+            ? `Timer ${durationSec / 60}m`
+            : `Timer ${durationSec}s`;
+    const label = summary ? `${prefix}: ${summary}` : prefix;
+    return {
+        label: label.slice(0, 80),
+        ...(durationSec ? { durationSec } : {}),
+        isCron,
+    };
+}
+const OSC_9_4_RE = /\x1b\]9;4;(\d+)(?:;(\d+))?(?:\x07|\x1b\\)/g;
+/**
+ * Parse OSC 9;4 terminal progress sequences (`AGY_CLI_OSC94=on`), returning the latest 0..100
+ * percentage for active states (1=normal, 2=error, 4=paused) or `null` when cleared (state=0) / absent.
+ */
+export function parseOsc94Progress(text) {
+    if (!text || !text.includes("]9;4;"))
+        return null;
+    let last = null;
+    let matched = false;
+    OSC_9_4_RE.lastIndex = 0;
+    let m;
+    while ((m = OSC_9_4_RE.exec(text)) !== null) {
+        matched = true;
+        const state = Number(m[1]);
+        if (state === 0) {
+            last = null;
+            continue;
+        }
+        if ((state === 1 || state === 2 || state === 4) && m[2] !== undefined) {
+            const pct = Number(m[2]);
+            if (Number.isInteger(pct) && pct >= 0 && pct <= 100) {
+                last = pct;
+            }
+        }
+    }
+    return matched ? last : null;
 }
