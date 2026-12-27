@@ -9,17 +9,55 @@ import { RexBackend } from "./backends/rex.js";
 import { TmuxBackend } from "./backends/tmux.js";
 import { ConsoleBackend, WindowsTerminalBackend } from "./backends/windows.js";
 import { run as realRun } from "./runner.js";
-import { HostError, isExternalCliLauncher, resolveLauncher, resolveWithinRoots, sanitizeLabel, validatePaneId, validateSessionId, validateSpawnId } from "./validate.js";
+import { HostError, isExternalCliLauncher, resolveLauncher, resolveWithinRoots, sanitizeLabel, validateAgyAgentName, validateAgyConversationId, validateAgyEffort, validateAgyMode, validateAgyModelId, validatePaneId, validateSessionId, validateSpawnId, } from "./validate.js";
 import { createGitWorktree, removeGitWorktree } from "./git.js";
 import { QuotaCollector } from "./quota.js";
+function quoteCliDir(dir) {
+    if (/^[A-Za-z0-9_./:-]+$/.test(dir))
+        return dir;
+    return `'${dir.replace(/'/g, "'\\''")}'`;
+}
 /**
  * Builds the launcher command for a spawned session.
- * Only appends hardcoded flags (`--session <validatedId>`, `--continue`, or `resume --last`) — never raw user input.
+ * Only appends allowlist-validated flags — never unvalidated raw user input.
  */
 export function buildLauncherCommand(baseCommand, opts = {}) {
     const parts = splitCommand(baseCommand);
     const bin = path.basename(parts[0] ?? "").replace(/\.(?:exe|cmd|bat)$/i, "").toLowerCase();
     const isExternalCli = isExternalCliLauncher(parts);
+    if (bin === "agy") {
+        const extra = [];
+        if (opts.resumeConversationId && !parts.includes("--conversation") && !parts.includes("-r") && !parts.includes("--resume")) {
+            extra.push("--conversation", validateAgyConversationId(opts.resumeConversationId));
+        }
+        else if (opts.continueLast && !opts.hasWorktree && !parts.includes("--continue") && !parts.includes("-c") && !parts.includes("resume")) {
+            extra.push("--continue");
+        }
+        if (opts.model && !parts.includes("--model")) {
+            extra.push("--model", validateAgyModelId(opts.model));
+        }
+        if (opts.effort && !parts.includes("--effort")) {
+            extra.push("--effort", validateAgyEffort(opts.effort));
+        }
+        if (opts.mode && !parts.includes("--mode")) {
+            const m = validateAgyMode(opts.mode);
+            if (m !== "default")
+                extra.push("--mode", m);
+        }
+        if (opts.sandbox && !parts.includes("--sandbox")) {
+            extra.push("--sandbox");
+        }
+        if (opts.agent && !parts.includes("--agent")) {
+            extra.push("--agent", validateAgyAgentName(opts.agent));
+        }
+        if (Array.isArray(opts.addDirs)) {
+            for (const dir of opts.addDirs) {
+                if (dir)
+                    extra.push("--add-dir", quoteCliDir(dir));
+            }
+        }
+        return extra.length > 0 ? `${baseCommand} ${extra.join(" ")}` : baseCommand;
+    }
     if (opts.sessionId && !isExternalCli) {
         return `${baseCommand} --session ${opts.sessionId}`;
     }
@@ -166,10 +204,20 @@ export class HostManager {
         }
         const name = sanitizeLabel(p.name, worktreeBranch ? `${path.basename(p.cwd)}@${worktreeBranch}` : path.basename(cwd) || "agent");
         const spawnId = newId();
+        const validatedAddDirs = Array.isArray(p.addDirs)
+            ? p.addDirs.slice(0, 16).map((dir) => resolveWithinRoots(this.cfg, dir))
+            : undefined;
         const launcherCommand = buildLauncherCommand(launcher.command, {
             sessionId,
             continueLast: p.continueLast === true,
             hasWorktree: !!p.worktree,
+            model: p.model,
+            effort: p.effort,
+            mode: p.mode,
+            sandbox: p.sandbox === true,
+            agent: p.agent,
+            addDirs: validatedAddDirs,
+            resumeConversationId: p.resumeConversationId,
         });
         let spawned;
         try {

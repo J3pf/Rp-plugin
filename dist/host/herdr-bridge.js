@@ -15,6 +15,8 @@ import { ALLOW, ALLOW_SESSION, DENY, DENY_REASON, allowKey, compilePatterns, dec
 import { collectSnapshotToolCallIds } from "../extension/snapshot.js";
 import { pluginVersion } from "../extension/version.js";
 import { run as realRun } from "./runner.js";
+import { availableEffortsForAgyModel, compactAgyConversations, listAgyConversations, listAgyModels, readAgySettingsSummary, updateAgySettingsKey, } from "./agy-catalog.js";
+import { validateAgyEffort, validateAgyMode, validateAgyModelId } from "./validate.js";
 import { AgyTranscriptReader, resolveAgyTranscriptPath } from "./agy-transcript.js";
 import { parseOsc94Progress } from "./bridge/agy-normalize.js";
 import { inferAgyModelProvider, readAgyStatuslineTelemetry } from "./bridge/agy-statusline.js";
@@ -1240,12 +1242,165 @@ export class BridgedAgentSession {
     onRelayMessage(env) {
         routeInbound(env, {
             userMessage: (b) => void this.handleUserMessage(b),
+            agentControl: (req) => void this.handleAgentControl(req),
             abort: () => void this.handleAbort(),
             promptAnswer: (id, answer) => void this.broker.handleAnswer(id, answer),
             promptCancel: (id) => this.broker.handleCancel(id),
             resync: () => this.sendSnapshot(false),
             error: (code, message) => this.d.onLog?.(`[${this.agentId}] relay error ${code}: ${message}`),
         });
+    }
+    async deliverAgySlashCommand(cmd) {
+        if (this.disposed || !this.info.paneId)
+            return false;
+        const sent = await this.adapter.sendText(this.info.paneId, cmd, 5_000);
+        if (!sent)
+            return false;
+        await this.adapter.sendKeys(this.info.paneId, ["Enter"], 3_000);
+        return true;
+    }
+    buildAgyControlState() {
+        const live = this.readLiveAgyTelemetry();
+        const settings = readAgySettingsSummary(this.d.homeDir);
+        const activeModel = live?.modelId || live?.modelDisplayName || this.lastSentModelId || settings.model || null;
+        const rawEffort = (live?.effort ?? this.lastSentThinking);
+        return {
+            available: true,
+            effort: rawEffort,
+            availableEfforts: availableEffortsForAgyModel(activeModel),
+            showThinking: settings.showThinking,
+            mode: settings.agentMode ?? null,
+            conversationId: this.info.sessionId ?? live?.conversationId ?? null,
+            conversationTitle: this.d.cfg.redactContent ? "[redacted]" : (live?.conversationTitle ?? this.transcriptReader?.getSessionTopic() ?? null),
+            acpBacked: false,
+        };
+    }
+    async handleAgentControl(req) {
+        if (this.disposed)
+            return;
+        const reply = (body) => {
+            this.conn.send("agent.control.result", {
+                reqId: req.reqId,
+                action: req.action,
+                ...body,
+            });
+        };
+        if (this.info.agent !== "agy") {
+            return reply({ ok: false, error: `control unsupported for ${this.info.agent}` });
+        }
+        try {
+            const live = this.readLiveAgyTelemetry();
+            const activeModelId = live?.modelId || this.lastSentModelId || readAgySettingsSummary(this.d.homeDir).model || null;
+            const activeProvider = activeModelId ? inferAgyModelProvider(activeModelId) : "google";
+            switch (req.action) {
+                case "get_state": {
+                    const models = await listAgyModels();
+                    return reply({
+                        ok: true,
+                        agy: this.buildAgyControlState(),
+                        models: {
+                            available: models.length > 0,
+                            activeProvider,
+                            activeModelId,
+                            items: models.map((m) => ({ ...m, active: activeModelId !== null && m.id === activeModelId })),
+                        },
+                    });
+                }
+                case "list_models": {
+                    const models = await listAgyModels();
+                    return reply({
+                        ok: true,
+                        agy: this.buildAgyControlState(),
+                        models: {
+                            available: models.length > 0,
+                            activeProvider,
+                            activeModelId,
+                            items: models.map((m) => ({ ...m, active: activeModelId !== null && m.id === activeModelId })),
+                        },
+                    });
+                }
+                case "set_model": {
+                    const modelId = validateAgyModelId(req.modelId);
+                    updateAgySettingsKey("model", modelId, this.d.homeDir);
+                    const effortMatch = /-(low|medium|high|xhigh|max)$/i.exec(modelId);
+                    if (effortMatch && activeModelId && modelId.replace(/-(low|medium|high|xhigh|max)$/i, "") === activeModelId.replace(/-(low|medium|high|xhigh|max)$/i, "")) {
+                        await this.deliverAgySlashCommand(`/effort ${effortMatch[1].toLowerCase()}`);
+                    }
+                    const models = await listAgyModels();
+                    return reply({
+                        ok: true,
+                        agy: this.buildAgyControlState(),
+                        models: {
+                            available: models.length > 0,
+                            activeProvider: inferAgyModelProvider(modelId),
+                            activeModelId: modelId,
+                            items: models.map((m) => ({ ...m, active: m.id === modelId })),
+                        },
+                    });
+                }
+                case "set_effort": {
+                    const effort = validateAgyEffort(req.effort);
+                    const sent = await this.deliverAgySlashCommand(`/effort ${effort}`);
+                    if (!sent)
+                        return reply({ ok: false, error: "failed to deliver /effort command" });
+                    this.lastSentThinking = effort;
+                    this.conn.sendDirect("agent.hello", this.makeHello());
+                    this.sendEvent({ type: "thinking_level_select", level: effort });
+                    return reply({ ok: true, agy: { ...this.buildAgyControlState(), effort } });
+                }
+                case "set_thinking": {
+                    const enabled = req.enabled === true;
+                    const sent = await this.deliverAgySlashCommand(`/thinking ${enabled ? "on" : "off"}`);
+                    if (!sent)
+                        return reply({ ok: false, error: "failed to deliver /thinking command" });
+                    updateAgySettingsKey("showThinking", enabled, this.d.homeDir);
+                    return reply({ ok: true, agy: { ...this.buildAgyControlState(), showThinking: enabled } });
+                }
+                case "set_agy_mode": {
+                    const mode = validateAgyMode(req.agyMode);
+                    updateAgySettingsKey("agentMode", mode === "default" ? "" : mode, this.d.homeDir);
+                    return reply({ ok: true, agy: { ...this.buildAgyControlState(), mode } });
+                }
+                case "rename_session": {
+                    const rawName = typeof req.name === "string" ? req.name.replace(/[\r\n\x00-\x1f]/g, " ").trim() : "";
+                    if (!rawName || rawName.length > 120)
+                        return reply({ ok: false, error: "invalid session name" });
+                    const sent = await this.deliverAgySlashCommand(`/rename ${rawName}`);
+                    if (!sent)
+                        return reply({ ok: false, error: "failed to deliver /rename command" });
+                    return reply({ ok: true, agy: { ...this.buildAgyControlState(), conversationTitle: rawName } });
+                }
+                case "list_sessions": {
+                    const convs = await listAgyConversations({ redactContent: this.d.cfg.redactContent }, 30);
+                    return reply({
+                        ok: true,
+                        agy: this.buildAgyControlState(),
+                        sessions: {
+                            available: true,
+                            canSwitch: false,
+                            items: convs.map((c) => ({
+                                id: c.id,
+                                name: c.title,
+                                modified: c.modifiedAt ? Date.parse(c.modifiedAt.replace(" ", "T")) || 0 : 0,
+                                firstMessage: c.sizeLabel ? `${c.title} (${c.sizeLabel})` : c.title,
+                                project: this.info.cwd || "",
+                                current: c.id === this.info.sessionId,
+                            })),
+                        },
+                    });
+                }
+                case "compact_conversations": {
+                    const ids = Array.isArray(req.conversationIds) ? req.conversationIds : [];
+                    const res = await compactAgyConversations(ids);
+                    return reply({ ok: res.ok, ...(res.error ? { error: res.error } : {}), agy: this.buildAgyControlState() });
+                }
+                default:
+                    return reply({ ok: false, error: `action ${req.action} is not supported for agy` });
+            }
+        }
+        catch (e) {
+            return reply({ ok: false, error: errMsg(e) });
+        }
     }
     handleUserMessage(b) {
         const run = this.deliveryTail.then(() => this.deliverUserMessage(b), () => this.deliverUserMessage(b));

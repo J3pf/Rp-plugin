@@ -106,7 +106,27 @@ export type AgentControlAction =
   | "set_model"
   | "get_queue"
   | "edit_queued"
-  | "send_queued_now";
+  | "send_queued_now"
+  | "set_effort"
+  | "set_thinking"
+  | "set_agy_mode"
+  | "rename_session"
+  | "compact_conversations";
+
+export type AgyEffortLevel = "none" | "low" | "medium" | "high" | "xhigh" | "max";
+export type AgyExecutionMode = "default" | "accept-edits" | "auto" | "plan";
+
+export interface AgyControlState {
+  available: boolean;
+  effort?: AgyEffortLevel | null;
+  availableEfforts?: AgyEffortLevel[];
+  showThinking?: boolean;
+  mode?: AgyExecutionMode | null;
+  conversationId?: string | null;
+  conversationTitle?: string | null;
+  acpBacked?: boolean;
+  serverAvailable?: boolean;
+}
 
 export interface AgentControlRequestBody {
   reqId: string;
@@ -130,6 +150,10 @@ export interface AgentControlRequestBody {
   modelId?: string;
   queueKind?: AgentQueueKind;
   queueIndex?: number;
+  effort?: AgyEffortLevel;
+  agyMode?: AgyExecutionMode;
+  name?: string;
+  conversationIds?: string[];
 }
 
 export interface GentlePermissionsState {
@@ -363,7 +387,41 @@ export interface AgentControlResultBody {
   updateStatus?: GentleUpdateStatus;
   models?: AgentModelsState;
   queue?: AgentQueueState;
+  agy?: AgyControlState;
   desktopRpcAvailable?: boolean;
+  error?: string;
+}
+
+export interface HostAgyConversation {
+  id: string;
+  title: string;
+  status?: string | null;
+  sizeLabel?: string | null;
+  modifiedAt?: string | null;
+}
+
+export interface HostAgyCatalogResult {
+  available: boolean;
+  models: AgentModelInfo[];
+  agents: string[];
+  conversations: HostAgyConversation[];
+  acpAvailable?: boolean;
+  serverRunning?: boolean;
+  error?: string;
+}
+
+export interface HostAgyArtifact {
+  name: string;
+  path: string;
+  size: number;
+  mtimeMs: number;
+  kind: "markdown" | "image" | "other";
+}
+
+export interface HostAgyArtifactsResult {
+  available: boolean;
+  conversationId: string;
+  artifacts: HostAgyArtifact[];
   error?: string;
 }
 export type PromptKind = "confirm" | "select" | "input" | "questionnaire";
@@ -431,6 +489,8 @@ export interface SubagentUpdateEvent {
   error?: string;
   result?: string;
   tools?: string[];
+  swarmRole?: string;
+  workflowPhase?: string;
 }
 
 export interface PromptOption {
@@ -468,7 +528,7 @@ export interface PromptOpen {
 }
 
 export type Answer =
-  | { optionIds: string[] }
+  | { optionIds: string[]; text?: string }
   | { confirmed: boolean }
   | { text: string }
   | { cancelled: true }

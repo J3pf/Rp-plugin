@@ -11,7 +11,21 @@ import { RexBackend } from "./backends/rex.ts";
 import { TmuxBackend } from "./backends/tmux.ts";
 import { ConsoleBackend, WindowsTerminalBackend } from "./backends/windows.ts";
 import { run as realRun, type Runner } from "./runner.ts";
-import { HostError, isExternalCliLauncher, resolveLauncher, resolveWithinRoots, sanitizeLabel, validatePaneId, validateSessionId, validateSpawnId } from "./validate.ts";
+import {
+  HostError,
+  isExternalCliLauncher,
+  resolveLauncher,
+  resolveWithinRoots,
+  sanitizeLabel,
+  validateAgyAgentName,
+  validateAgyConversationId,
+  validateAgyEffort,
+  validateAgyMode,
+  validateAgyModelId,
+  validatePaneId,
+  validateSessionId,
+  validateSpawnId,
+} from "./validate.ts";
 import { createGitWorktree, removeGitWorktree, type GitWorktreeSpec } from "./git.ts";
 import { QuotaCollector } from "./quota.ts";
 
@@ -32,19 +46,74 @@ export interface SpawnParams {
   sessionId?: string;
   continueLast?: boolean;
   worktree?: GitWorktreeSpec;
+  model?: string;
+  effort?: string;
+  mode?: string;
+  sandbox?: boolean;
+  agent?: string;
+  addDirs?: string[];
+  resumeConversationId?: string;
+}
+
+function quoteCliDir(dir: string): string {
+  if (/^[A-Za-z0-9_./:-]+$/.test(dir)) return dir;
+  return `'${dir.replace(/'/g, "'\\''")}'`;
 }
 
 /**
  * Builds the launcher command for a spawned session.
- * Only appends hardcoded flags (`--session <validatedId>`, `--continue`, or `resume --last`) — never raw user input.
+ * Only appends allowlist-validated flags — never unvalidated raw user input.
  */
 export function buildLauncherCommand(
   baseCommand: string,
-  opts: { sessionId?: string; continueLast?: boolean; hasWorktree?: boolean } = {},
+  opts: {
+    sessionId?: string;
+    continueLast?: boolean;
+    hasWorktree?: boolean;
+    model?: string;
+    effort?: string;
+    mode?: string;
+    sandbox?: boolean;
+    agent?: string;
+    addDirs?: string[];
+    resumeConversationId?: string;
+  } = {},
 ): string {
   const parts = splitCommand(baseCommand);
   const bin = path.basename(parts[0] ?? "").replace(/\.(?:exe|cmd|bat)$/i, "").toLowerCase();
   const isExternalCli = isExternalCliLauncher(parts);
+
+  if (bin === "agy") {
+    const extra: string[] = [];
+    if (opts.resumeConversationId && !parts.includes("--conversation") && !parts.includes("-r") && !parts.includes("--resume")) {
+      extra.push("--conversation", validateAgyConversationId(opts.resumeConversationId));
+    } else if (opts.continueLast && !opts.hasWorktree && !parts.includes("--continue") && !parts.includes("-c") && !parts.includes("resume")) {
+      extra.push("--continue");
+    }
+    if (opts.model && !parts.includes("--model")) {
+      extra.push("--model", validateAgyModelId(opts.model));
+    }
+    if (opts.effort && !parts.includes("--effort")) {
+      extra.push("--effort", validateAgyEffort(opts.effort));
+    }
+    if (opts.mode && !parts.includes("--mode")) {
+      const m = validateAgyMode(opts.mode);
+      if (m !== "default") extra.push("--mode", m);
+    }
+    if (opts.sandbox && !parts.includes("--sandbox")) {
+      extra.push("--sandbox");
+    }
+    if (opts.agent && !parts.includes("--agent")) {
+      extra.push("--agent", validateAgyAgentName(opts.agent));
+    }
+    if (Array.isArray(opts.addDirs)) {
+      for (const dir of opts.addDirs) {
+        if (dir) extra.push("--add-dir", quoteCliDir(dir));
+      }
+    }
+    return extra.length > 0 ? `${baseCommand} ${extra.join(" ")}` : baseCommand;
+  }
+
   if (opts.sessionId && !isExternalCli) {
     return `${baseCommand} --session ${opts.sessionId}`;
   }
@@ -197,10 +266,20 @@ export class HostManager {
     }
     const name = sanitizeLabel(p.name, worktreeBranch ? `${path.basename(p.cwd)}@${worktreeBranch}` : path.basename(cwd) || "agent");
     const spawnId = newId();
+    const validatedAddDirs = Array.isArray(p.addDirs)
+      ? p.addDirs.slice(0, 16).map((dir) => resolveWithinRoots(this.cfg, dir))
+      : undefined;
     const launcherCommand = buildLauncherCommand(launcher.command, {
       sessionId,
       continueLast: p.continueLast === true,
       hasWorktree: !!p.worktree,
+      model: p.model,
+      effort: p.effort,
+      mode: p.mode,
+      sandbox: p.sandbox === true,
+      agent: p.agent,
+      addDirs: validatedAddDirs,
+      resumeConversationId: p.resumeConversationId,
     });
     let spawned: SpawnRecord;
     try {

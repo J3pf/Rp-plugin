@@ -10,6 +10,7 @@ import { HostError, listDirs, validateSessionId } from "./validate.ts";
 import { exportHostFile, type ExportHostFileOptions, type HostFileExportResult } from "./file-export.ts";
 import { listHostFiles, readHostFile } from "./files.ts";
 import { handleHostGentleBots, handleHostGentleSessions } from "./gentle-shell-server.ts";
+import { handleHostAgyArtifacts, handleHostAgyCatalog } from "./agy-catalog.ts";
 import { queryHostMemory } from "./memory.ts";
 import { createWorkspaceDiscoverer } from "./workspaces.ts";
 import { cleanupHostWorktree, gitDiff, gitDiscard } from "./git.ts";
@@ -556,6 +557,17 @@ export class HostConnection {
             sessionId: typeof d.sessionId === "string" && d.sessionId.trim() ? d.sessionId.trim() : undefined,
             ...(d.continueLast === true ? { continueLast: true } : {}),
             ...(wt ? { worktree: wt } : {}),
+            ...(typeof d.model === "string" && d.model.trim() ? { model: d.model.trim() } : {}),
+            ...(typeof d.effort === "string" && d.effort.trim() ? { effort: d.effort.trim() } : {}),
+            ...(typeof d.mode === "string" && d.mode.trim() ? { mode: d.mode.trim() } : {}),
+            ...(d.sandbox === true ? { sandbox: true } : {}),
+            ...(typeof d.agent === "string" && d.agent.trim() ? { agent: d.agent.trim() } : {}),
+            ...(Array.isArray(d.addDirs)
+              ? { addDirs: d.addDirs.filter((x: unknown): x is string => typeof x === "string" && x.trim().length > 0) }
+              : {}),
+            ...(typeof d.resumeConversationId === "string" && d.resumeConversationId.trim()
+              ? { resumeConversationId: d.resumeConversationId.trim() }
+              : {}),
           });
           return reply("host.spawned", {
             spawnId: rec.spawnId,
@@ -590,6 +602,19 @@ export class HostConnection {
             redactContent: !!this.o.redactContent,
           });
           return reply("host.gentle_bots.result", res);
+        }
+        case "host.agy_catalog": {
+          const res = await handleHostAgyCatalog(
+            { refresh: d.refresh === true },
+            { redactContent: !!this.o.redactContent },
+          );
+          return reply("host.agy_catalog.result", res);
+        }
+        case "host.agy_artifacts": {
+          const res = handleHostAgyArtifacts(d, {
+            redactContent: !!this.o.redactContent,
+          });
+          return reply("host.agy_artifacts.result", res);
         }
         default:
           return;

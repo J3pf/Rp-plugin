@@ -246,9 +246,9 @@ export function resolveFileWithinRoots(cfg, cwd, requestedPath, maxBytes = MAX_E
         ino: st.ino,
     };
 }
-const AGY_ARTIFACT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const AGY_ARTIFACT_MD_RE = /\.mdx?$/i;
-const AGY_ARTIFACT_EXPORT_RE = /\.(?:mdx?|png|jpe?g|webp|gif)$/i;
+export const AGY_ARTIFACT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const AGY_ARTIFACT_MD_RE = /\.mdx?$/i;
+export const AGY_ARTIFACT_EXPORT_RE = /\.(?:mdx?|png|jpe?g|webp|gif)$/i;
 /**
  * Narrow read-only fallback for Antigravity artifacts stored directly under
  * `<homeDir>/.gemini/antigravity-cli/brain/<uuid>/<name>`.
@@ -400,6 +400,55 @@ export function validateGitRefName(ref, label = "branch") {
         trimmed.includes(".lock/") ||
         trimmed.includes("@{")) {
         throw new HostError("bad_request", `invalid git ${label}`);
+    }
+    return trimmed;
+}
+const AGY_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
+const AGY_AGENT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const AGY_EFFORTS = new Set(["none", "low", "medium", "high", "xhigh", "max"]);
+const AGY_MODES = new Set(["default", "accept-edits", "auto", "plan"]);
+export function validateAgyModelId(v) {
+    if (typeof v !== "string")
+        throw new HostError("bad_request", "invalid agy model");
+    const trimmed = v.trim();
+    if (!AGY_MODEL_ID_RE.test(trimmed) || trimmed.includes("..")) {
+        throw new HostError("bad_request", "invalid agy model");
+    }
+    return trimmed;
+}
+export function validateAgyEffort(v) {
+    if (typeof v !== "string")
+        throw new HostError("bad_request", "invalid agy effort");
+    const trimmed = v.trim().toLowerCase();
+    if (!AGY_EFFORTS.has(trimmed)) {
+        throw new HostError("bad_request", "invalid agy effort");
+    }
+    return trimmed;
+}
+export function validateAgyMode(v) {
+    if (typeof v !== "string")
+        throw new HostError("bad_request", "invalid agy mode");
+    const trimmed = v.trim().toLowerCase();
+    if (!AGY_MODES.has(trimmed)) {
+        throw new HostError("bad_request", "invalid agy mode");
+    }
+    return trimmed;
+}
+export function validateAgyAgentName(v) {
+    if (typeof v !== "string")
+        throw new HostError("bad_request", "invalid agy agent");
+    const trimmed = v.trim();
+    if (!AGY_AGENT_NAME_RE.test(trimmed) || trimmed.includes("..")) {
+        throw new HostError("bad_request", "invalid agy agent");
+    }
+    return trimmed;
+}
+export function validateAgyConversationId(v) {
+    if (typeof v !== "string")
+        throw new HostError("bad_request", "invalid conversationId");
+    const trimmed = v.trim();
+    if (!AGY_ARTIFACT_UUID_RE.test(trimmed)) {
+        throw new HostError("bad_request", "invalid conversationId");
     }
     return trimmed;
 }
