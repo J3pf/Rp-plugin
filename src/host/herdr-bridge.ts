@@ -19,6 +19,7 @@ import { parseJson } from "./backends/herdr.ts";
 import { run as realRun, type Runner } from "./runner.ts";
 import { AgyTranscriptReader, resolveAgyTranscriptPath, type ContextUsageInfo } from "./agy-transcript.ts";
 import { parseOsc94Progress } from "./bridge/agy-normalize.ts";
+import { inferAgyModelProvider, readAgyStatuslineTelemetry, type AgyStatuslineTelemetry } from "./bridge/agy-statusline.ts";
 import { resolveAgyRootConversationId } from "./bridge/agy-paths.ts";
 import { ClaudeTranscriptReader } from "./claude-transcript.ts";
 import { CodexTranscriptReader } from "./codex-transcript.ts";
@@ -165,6 +166,7 @@ export class BridgedAgentSession {
   private lastSentOrderIndex: number | undefined = undefined;
   private lastSentStatusesJson = "";
   private lastSentModelId = "";
+  private lastSentThinking: string | null = null;
   private lastSentModel: { provider: string; id: string } | null = null;
   private orderHelloTimer: NodeJS.Timeout | null = null;
   private gitRefreshTimer: NodeJS.Timeout | null = null;
@@ -524,7 +526,20 @@ export class BridgedAgentSession {
     return this.broker.openCount > 0;
   }
 
+  private readLiveAgyTelemetry(): AgyStatuslineTelemetry | null {
+    if (this.info.agent !== "agy" || !this.info.sessionId) return null;
+    return readAgyStatuslineTelemetry(this.info.sessionId, this.d.homeDir);
+  }
+
   getContextUsage(): ContextUsageInfo | null {
+    const live = this.readLiveAgyTelemetry();
+    if (live && live.contextWindow && live.contextWindow > 0 && live.contextTokens !== undefined) {
+      return {
+        tokens: live.contextTokens,
+        contextWindow: live.contextWindow,
+        percent: live.usedPercent ?? Math.min(100, Math.max(0, Math.round((live.contextTokens / live.contextWindow) * 100))),
+      };
+    }
     return this.transcriptReader?.getContextUsage() ?? this.externalContextUsage;
   }
 
@@ -588,6 +603,8 @@ export class BridgedAgentSession {
   private sessionDisplayName(): string {
     if (this.d.cfg.redactContent) return "[redacted]";
     const base = path.basename(this.info.cwd || "") || this.info.paneId;
+    const liveTitle = this.readLiveAgyTelemetry()?.conversationTitle;
+    if (liveTitle) return `${base} · ${liveTitle}`;
     const topic = this.transcriptReader?.getSessionTopic();
     if (topic) return `${base} · ${topic}`;
     return `${base} (${this.info.agent})`;
@@ -613,6 +630,20 @@ export class BridgedAgentSession {
 
   private syncModelIfChanged(): void {
     if (!this.conn.connected || !this.initialSnapshotSent) return;
+    const live = this.readLiveAgyTelemetry();
+    if (live) {
+      const liveModelId = live.modelId || live.modelDisplayName;
+      if (liveModelId) {
+        this.applyExternalModel({ provider: inferAgyModelProvider(liveModelId), id: liveModelId }, false);
+      }
+      const nextThinking = live.effort ?? null;
+      if (nextThinking && nextThinking !== this.lastSentThinking) {
+        this.lastSentThinking = nextThinking;
+        this.conn.sendDirect("agent.hello", this.makeHello());
+        this.sendEvent({ type: "thinking_level_select", level: nextThinking });
+      }
+      if (liveModelId) return;
+    }
     const transcriptModel = this.transcriptReader?.getLastModel();
     if (transcriptModel && (this.info.agent === "claude" || this.info.agent === "codex")) {
       const provider = this.info.agent === "claude" ? "anthropic" : "openai";
@@ -827,7 +858,13 @@ export class BridgedAgentSession {
     const formattedBranch =
       rawBranch && gitDirty && !rawBranch.endsWith(" *") ? `${rawBranch} *` : rawBranch;
     let model = this.lastSentModel;
-    if (!model) {
+    const live = this.readLiveAgyTelemetry();
+    const liveModelId = live?.modelId || live?.modelDisplayName || null;
+    if (liveModelId) {
+      model = { provider: inferAgyModelProvider(liveModelId), id: liveModelId };
+      this.lastSentModel = model;
+      this.lastSentModelId = model.id;
+    } else if (!model) {
       model = readExternalAgentModel(
         this.info.agent,
         this.info.cwd,
@@ -838,6 +875,8 @@ export class BridgedAgentSession {
       this.lastSentModel = model;
       this.lastSentModelId = model.id;
     }
+    const thinking = live?.effort ?? this.lastSentThinking;
+    if (thinking) this.lastSentThinking = thinking;
     return {
       agentId: this.agentId,
       kind: this.info.agent,
@@ -865,7 +904,7 @@ export class BridgedAgentSession {
       spawnId: null,
       git: { branch: formattedBranch, dirty: gitDirty },
       model,
-      thinking: null,
+      thinking,
       status: this.effectiveStatus(),
       caps: this.sealer?.caps ?? [],
       openPrompts: this.buildHelloOpenPrompts(),

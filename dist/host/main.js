@@ -310,6 +310,16 @@ export async function main(argv, deps = {}) {
             process.stdout.write(JSON.stringify(decision) + "\n");
             return;
         }
+        case "agy-statusline": {
+            const [{ runAgyStatusline }, stdinText] = await Promise.all([
+                import("./bridge/agy-statusline.js"),
+                readStdinText(),
+            ]);
+            const out = runAgyStatusline(stdinText);
+            if (out)
+                process.stdout.write(out);
+            return;
+        }
         case "claude-hook": {
             const [{ runClaudeHook }, stdinText] = await Promise.all([
                 import("./bridge/claude-hooks.js"),
@@ -356,14 +366,21 @@ export async function main(argv, deps = {}) {
             throw new Error("usage: rp-host roots [list | add <path> | remove <path>]");
         }
         case "install": {
-            const [{ installService, resolveStableNodePath }, { installAgyHooks }, { installClaudeHooks }] = await Promise.all([
+            const [{ installService, resolveStableNodePath }, { installAgyHooks }, { installAgyStatusline }, { installClaudeHooks }] = await Promise.all([
                 import("./service.js"),
                 import("./bridge/agy-hooks.js"),
+                import("./bridge/agy-statusline.js"),
                 import("./bridge/claude-hooks.js"),
             ]);
             const stableNode = resolveStableNodePath(process.env, process.platform);
             try {
                 installAgyHooks(stableNode, scriptPath);
+            }
+            catch {
+                /* best effort */
+            }
+            try {
+                installAgyStatusline(stableNode, scriptPath);
             }
             catch {
                 /* best effort */

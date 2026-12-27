@@ -1,0 +1,337 @@
+// Antigravity CLI (agy v1.6.4+) statusLine telemetry capture, passive piquota ingestion,
+// and lossless user-script chaining.
+import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { SAFE_CONV_ID_RE } from "../../shared/util.js";
+import { bundledPiquotaScript } from "../quota.js";
+export const AGY_STATUSLINE_MAX_STDIN_BYTES = 64 * 1024;
+export const AGY_TELEMETRY_TTL_MS = 10 * 60 * 1000;
+export const AGY_TELEMETRY_PRUNE_MS = 30 * 60 * 1000;
+export function defaultRpConfigDir(home = os.homedir()) {
+    return path.join(home, ".config", "rp");
+}
+export function agyTelemetryDir(configDir = defaultRpConfigDir()) {
+    return path.join(configDir, "agy-telemetry");
+}
+export function agyStatuslineChainPath(configDir = defaultRpConfigDir()) {
+    return path.join(configDir, "agy-statusline-chain.json");
+}
+export function agySettingsPath(home = os.homedir()) {
+    return path.join(home, ".gemini", "antigravity-cli", "settings.json");
+}
+function quoteShellArg(arg, platform = process.platform) {
+    if (platform === "win32") {
+        return `"${arg.replace(/"/g, '\\"')}"`;
+    }
+    return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+export function formatAgyStatuslineCommand(nodePath, scriptPath, platform = process.platform) {
+    return `${quoteShellArg(nodePath, platform)} ${quoteShellArg(scriptPath, platform)} agy-statusline`;
+}
+export function isRpStatuslineCommand(cmd) {
+    if (typeof cmd !== "string")
+        return false;
+    return /\bagy-statusline\b/.test(cmd) && /(?:rp-host|Rp-plugin|pi-rp)/i.test(cmd);
+}
+function writeFileAtomic(filePath, content, mode = 0o600) {
+    const dir = path.dirname(filePath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    fs.writeFileSync(tmp, content, { encoding: "utf8", mode });
+    try {
+        fs.chmodSync(tmp, mode);
+    }
+    catch {
+        /* ignore on Windows */
+    }
+    fs.renameSync(tmp, filePath);
+}
+function toFiniteNonNeg(v) {
+    if (typeof v !== "number" || !Number.isFinite(v) || v < 0)
+        return undefined;
+    return Math.round(v);
+}
+function trimNonEmpty(v, maxLen = 256) {
+    if (typeof v !== "string")
+        return undefined;
+    const s = v.trim();
+    if (!s)
+        return undefined;
+    return s.length > maxLen ? s.slice(0, maxLen) : s;
+}
+export function parseAgyStatuslinePayload(stdinText, nowMs = Date.now()) {
+    if (!stdinText || Buffer.byteLength(stdinText, "utf8") > AGY_STATUSLINE_MAX_STDIN_BYTES) {
+        return { telemetry: null, hasQuota: false };
+    }
+    let raw;
+    try {
+        const parsed = JSON.parse(stdinText);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return { telemetry: null, hasQuota: false };
+        }
+        raw = parsed;
+    }
+    catch {
+        return { telemetry: null, hasQuota: false };
+    }
+    const hasQuota = Boolean(raw.quota && typeof raw.quota === "object" && !Array.isArray(raw.quota));
+    const convId = trimNonEmpty(raw.conversation_id ?? raw.session_id, 128);
+    if (!convId || !SAFE_CONV_ID_RE.test(convId)) {
+        return { telemetry: null, hasQuota };
+    }
+    const modelObj = raw.model && typeof raw.model === "object" && !Array.isArray(raw.model)
+        ? raw.model
+        : null;
+    const ctxObj = raw.context_window && typeof raw.context_window === "object" && !Array.isArray(raw.context_window)
+        ? raw.context_window
+        : null;
+    const agentObj = raw.agent && typeof raw.agent === "object" && !Array.isArray(raw.agent)
+        ? raw.agent
+        : null;
+    const modelId = trimNonEmpty(modelObj?.id, 128);
+    const modelDisplayName = trimNonEmpty(modelObj?.display_name, 128);
+    const effort = trimNonEmpty(modelObj?.effort, 32)?.toLowerCase();
+    const conversationTitle = trimNonEmpty(raw.conversation_title, 200);
+    const transcriptPath = trimNonEmpty(raw.transcript_path, 512);
+    const cwd = trimNonEmpty(raw.cwd, 512);
+    const agentName = trimNonEmpty(agentObj?.name, 128);
+    const exceeds200k = typeof raw.exceeds_200k_tokens === "boolean" ? raw.exceeds_200k_tokens : undefined;
+    let contextWindow;
+    let usedPercent;
+    let contextTokens;
+    if (ctxObj) {
+        const rawWin = toFiniteNonNeg(ctxObj.context_window_size);
+        if (rawWin && rawWin > 0)
+            contextWindow = rawWin;
+        const rawPct = typeof ctxObj.used_percentage === "number" && Number.isFinite(ctxObj.used_percentage)
+            ? Math.min(100, Math.max(0, Math.round(ctxObj.used_percentage)))
+            : undefined;
+        if (rawPct !== undefined)
+            usedPercent = rawPct;
+        const cur = ctxObj.current_usage && typeof ctxObj.current_usage === "object" && !Array.isArray(ctxObj.current_usage)
+            ? ctxObj.current_usage
+            : null;
+        if (cur) {
+            const sum = (toFiniteNonNeg(cur.input_tokens) ?? 0) +
+                (toFiniteNonNeg(cur.cache_creation_input_tokens) ?? 0) +
+                (toFiniteNonNeg(cur.cache_read_input_tokens) ?? 0) +
+                (toFiniteNonNeg(cur.output_tokens) ?? 0);
+            if (sum > 0)
+                contextTokens = sum;
+        }
+        if (contextTokens === undefined) {
+            const totalIn = toFiniteNonNeg(ctxObj.total_input_tokens) ?? 0;
+            const totalOut = toFiniteNonNeg(ctxObj.total_output_tokens) ?? 0;
+            if (totalIn + totalOut > 0) {
+                contextTokens = totalIn + totalOut;
+            }
+            else if (contextWindow && usedPercent !== undefined && usedPercent > 0) {
+                contextTokens = Math.round((contextWindow * usedPercent) / 100);
+            }
+        }
+        if (usedPercent === undefined && contextTokens !== undefined && contextWindow && contextWindow > 0) {
+            usedPercent = Math.min(100, Math.max(0, Math.round((contextTokens / contextWindow) * 100)));
+        }
+    }
+    return {
+        hasQuota,
+        telemetry: {
+            conversationId: convId,
+            ...(conversationTitle ? { conversationTitle } : {}),
+            ...(transcriptPath ? { transcriptPath } : {}),
+            ...(cwd ? { cwd } : {}),
+            ...(modelId ? { modelId } : {}),
+            ...(modelDisplayName ? { modelDisplayName } : {}),
+            ...(effort ? { effort } : {}),
+            ...(agentName ? { agentName } : {}),
+            ...(contextTokens !== undefined ? { contextTokens } : {}),
+            ...(contextWindow !== undefined ? { contextWindow } : {}),
+            ...(usedPercent !== undefined ? { usedPercent } : {}),
+            ...(exceeds200k !== undefined ? { exceeds200k } : {}),
+            updatedAt: nowMs,
+        },
+    };
+}
+export function writeAgyStatuslineTelemetry(telemetry, configDir = defaultRpConfigDir(), nowMs = Date.now()) {
+    if (!SAFE_CONV_ID_RE.test(telemetry.conversationId))
+        return null;
+    const dir = agyTelemetryDir(configDir);
+    const filePath = path.join(dir, `${telemetry.conversationId}.json`);
+    writeFileAtomic(filePath, JSON.stringify(telemetry) + "\n", 0o600);
+    pruneStaleAgyTelemetry(configDir, nowMs);
+    return filePath;
+}
+export function pruneStaleAgyTelemetry(configDir = defaultRpConfigDir(), nowMs = Date.now(), maxAgeMs = AGY_TELEMETRY_PRUNE_MS) {
+    const dir = agyTelemetryDir(configDir);
+    let entries;
+    try {
+        entries = fs.readdirSync(dir);
+    }
+    catch {
+        return 0;
+    }
+    let removed = 0;
+    for (const name of entries) {
+        if (!name.endsWith(".json") && !name.endsWith(".tmp"))
+            continue;
+        const full = path.join(dir, name);
+        try {
+            const st = fs.lstatSync(full);
+            if (st.isSymbolicLink() || !st.isFile())
+                continue;
+            if (nowMs - st.mtimeMs > maxAgeMs) {
+                fs.unlinkSync(full);
+                removed += 1;
+            }
+        }
+        catch {
+            /* ignore */
+        }
+    }
+    return removed;
+}
+export function readAgyStatuslineTelemetry(conversationId, home = os.homedir(), maxAgeMs = AGY_TELEMETRY_TTL_MS, nowMs = Date.now()) {
+    if (!conversationId || !SAFE_CONV_ID_RE.test(conversationId))
+        return null;
+    const filePath = path.join(agyTelemetryDir(defaultRpConfigDir(home)), `${conversationId}.json`);
+    try {
+        const st = fs.lstatSync(filePath);
+        if (st.isSymbolicLink() || !st.isFile() || st.size > AGY_STATUSLINE_MAX_STDIN_BYTES)
+            return null;
+        const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+        if (!raw || raw.conversationId !== conversationId)
+            return null;
+        if (typeof raw.updatedAt !== "number" || nowMs - raw.updatedAt > maxAgeMs)
+            return null;
+        return raw;
+    }
+    catch {
+        return null;
+    }
+}
+export function inferAgyModelProvider(modelId) {
+    const lower = (modelId ?? "").toLowerCase();
+    if (lower.includes("claude"))
+        return "anthropic";
+    if (lower.includes("gpt") || lower.includes("codex"))
+        return "openai";
+    return "google";
+}
+/**
+ * Configure `~/.gemini/antigravity-cli/settings.json` so `agy` pipes live statusLine JSON into
+ * `rp-host agy-statusline`, preserving AGY's built-in status line (`stack_with_default: true`)
+ * and chaining any pre-existing user custom statusLine command losslessly.
+ */
+export function installAgyStatusline(nodePath, scriptPath, home = os.homedir(), platform = process.platform) {
+    const sp = agySettingsPath(home);
+    const agyDir = path.dirname(sp);
+    const configDir = defaultRpConfigDir(home);
+    if (!fs.existsSync(agyDir)) {
+        return { installed: false, settingsPath: sp };
+    }
+    let settings = {};
+    if (fs.existsSync(sp)) {
+        try {
+            const parsed = JSON.parse(fs.readFileSync(sp, "utf8"));
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                return { installed: false, settingsPath: sp };
+            }
+            settings = parsed;
+        }
+        catch {
+            // Never overwrite corrupted user settings.json
+            return { installed: false, settingsPath: sp };
+        }
+    }
+    const rpCmd = formatAgyStatuslineCommand(nodePath, scriptPath, platform);
+    const existing = settings.statusLine && typeof settings.statusLine === "object" && !Array.isArray(settings.statusLine)
+        ? settings.statusLine
+        : null;
+    let chainedCommand;
+    const existingCmd = typeof existing?.command === "string" ? existing.command.trim() : "";
+    if (existingCmd && !isRpStatuslineCommand(existingCmd)) {
+        chainedCommand = existingCmd;
+        writeFileAtomic(agyStatuslineChainPath(configDir), JSON.stringify({ command: chainedCommand }, null, 2) + "\n", 0o600);
+    }
+    const nextStatusLine = {
+        ...(existing ?? {}),
+        type: "command",
+        command: rpCmd,
+        enabled: existing?.enabled === false ? false : true,
+        stack_with_default: chainedCommand !== undefined
+            ? (typeof existing?.stack_with_default === "boolean" ? existing.stack_with_default : false)
+            : (typeof existing?.stack_with_default === "boolean" ? existing.stack_with_default : true),
+    };
+    settings.statusLine = nextStatusLine;
+    writeFileAtomic(sp, JSON.stringify(settings, null, 2) + "\n", 0o600);
+    return {
+        installed: true,
+        ...(chainedCommand ? { chainedCommand } : {}),
+        settingsPath: sp,
+    };
+}
+/**
+ * Entry point for `rp-host agy-statusline`.
+ * Always fail-open (never throws) so `agy` never hits its 30-consecutive-failures latch.
+ */
+export function runAgyStatusline(stdinText, opts = {}) {
+    const home = opts.home ?? os.homedir();
+    const configDir = opts.configDir ?? defaultRpConfigDir(home);
+    const nowMs = opts.nowMs ?? Date.now();
+    const platform = opts.platform ?? process.platform;
+    try {
+        const { telemetry, hasQuota } = parseAgyStatuslinePayload(stdinText, nowMs);
+        if (telemetry) {
+            writeAgyStatuslineTelemetry(telemetry, configDir, nowMs);
+        }
+        if (hasQuota) {
+            const pq = opts.piquotaScript !== undefined ? opts.piquotaScript : bundledPiquotaScript();
+            if (pq) {
+                try {
+                    spawnSync(opts.nodePath ?? process.execPath, [pq, "ingest", "agy-statusline", "--quiet"], {
+                        input: stdinText,
+                        timeout: 1500,
+                        stdio: ["pipe", "ignore", "ignore"],
+                    });
+                }
+                catch {
+                    /* best effort */
+                }
+            }
+        }
+    }
+    catch {
+        /* fail open */
+    }
+    // Forward stdin to any pre-existing chained user statusLine script
+    try {
+        const chainFile = agyStatuslineChainPath(configDir);
+        if (fs.existsSync(chainFile)) {
+            const st = fs.lstatSync(chainFile);
+            if (!st.isSymbolicLink() && st.isFile()) {
+                const parsed = JSON.parse(fs.readFileSync(chainFile, "utf8"));
+                const cmd = typeof parsed?.command === "string" ? parsed.command.trim() : "";
+                if (cmd && !isRpStatuslineCommand(cmd)) {
+                    const shell = platform === "win32" ? "cmd" : "sh";
+                    const shellArgs = platform === "win32" ? ["/c", cmd] : ["-c", cmd];
+                    const res = spawnSync(shell, shellArgs, {
+                        input: stdinText,
+                        encoding: "utf8",
+                        timeout: 3000,
+                        maxBuffer: 64 * 1024,
+                    });
+                    if (res.status === 0 && typeof res.stdout === "string") {
+                        return res.stdout;
+                    }
+                }
+            }
+        }
+    }
+    catch {
+        /* fail open */
+    }
+    return "";
+}
