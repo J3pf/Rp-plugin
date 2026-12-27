@@ -4,7 +4,7 @@ import { atomicWriteFileSync, errMsg } from "../shared/util.ts";
 import { expandHome, hostConfigPath } from "../shared/platform.ts";
 import { type ServeConfig, TUNNEL_PROVIDERS } from "./serve/index.ts";
 
-export type BackendName = "herdr" | "rex" | "tmux" | "wt" | "console";
+export type BackendName = "herdr" | "rex" | "tmux" | "wt" | "console" | "acp";
 export type BackendSetting = "auto" | BackendName;
 
 export interface HostConfig {
@@ -43,7 +43,7 @@ export const DEFAULT_HOST_CONFIG: HostConfig = {
   },
 };
 
-const BACKENDS: BackendSetting[] = ["auto", "herdr", "rex", "tmux", "wt", "console"];
+const BACKENDS: BackendSetting[] = ["auto", "herdr", "rex", "tmux", "wt", "console", "acp"];
 
 /** Validate optional `rex hosts` server name for safe `-S <server>` CLI forwarding (rejects flag injection and control/whitespace chars). */
 export function sanitizeRexServer(raw: unknown): string | null {

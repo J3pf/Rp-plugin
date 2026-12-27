@@ -715,8 +715,9 @@ export interface HostHelloBody {
     tmux: string | null;
     wt?: boolean;
     console?: boolean;
+    acp?: string | null;
   };
-  defaultBackend?: "herdr" | "rex" | "tmux" | "wt" | "console";
+  defaultBackend?: "herdr" | "rex" | "tmux" | "wt" | "console" | "acp";
   launchers: string[];
   defaultLauncher?: string;
   quotas?: MachineQuota[];

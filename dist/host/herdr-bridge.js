@@ -20,6 +20,7 @@ import { validateAgyEffort, validateAgyMode, validateAgyModelId } from "./valida
 import { AgyTranscriptReader, resolveAgyTranscriptPath } from "./agy-transcript.js";
 import { parseOsc94Progress } from "./bridge/agy-normalize.js";
 import { inferAgyModelProvider, readAgyStatuslineTelemetry } from "./bridge/agy-statusline.js";
+import { createAgyServerClientFromEnv } from "./bridge/agy-server-client.js";
 import { resolveAgyRootConversationId } from "./bridge/agy-paths.js";
 import { ClaudeTranscriptReader } from "./claude-transcript.js";
 import { CodexTranscriptReader } from "./codex-transcript.js";
@@ -1365,6 +1366,16 @@ export class BridgedAgentSession {
                     const rawName = typeof req.name === "string" ? req.name.replace(/[\r\n\x00-\x1f]/g, " ").trim() : "";
                     if (!rawName || rawName.length > 120)
                         return reply({ ok: false, error: "invalid session name" });
+                    const serverClient = this.info.sessionId ? createAgyServerClientFromEnv() : null;
+                    if (serverClient && this.info.sessionId) {
+                        try {
+                            await serverClient.updateConversation(this.info.sessionId, { title: rawName });
+                            return reply({ ok: true, agy: { ...this.buildAgyControlState(), conversationTitle: rawName } });
+                        }
+                        catch {
+                            /* fall back to TUI /rename */
+                        }
+                    }
                     const sent = await this.deliverAgySlashCommand(`/rename ${rawName}`);
                     if (!sent)
                         return reply({ ok: false, error: "failed to deliver /rename command" });

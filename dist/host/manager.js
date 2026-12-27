@@ -8,6 +8,7 @@ import { HerdrBackend } from "./backends/herdr.js";
 import { RexBackend } from "./backends/rex.js";
 import { TmuxBackend } from "./backends/tmux.js";
 import { ConsoleBackend, WindowsTerminalBackend } from "./backends/windows.js";
+import { AgyAcpBackend } from "./backends/agy-acp.js";
 import { run as realRun } from "./runner.js";
 import { HostError, isExternalCliLauncher, resolveLauncher, resolveWithinRoots, sanitizeLabel, validateAgyAgentName, validateAgyConversationId, validateAgyEffort, validateAgyMode, validateAgyModelId, validatePaneId, validateSessionId, validateSpawnId, } from "./validate.js";
 import { createGitWorktree, removeGitWorktree } from "./git.js";
@@ -95,6 +96,12 @@ export class HostManager {
             tmux: new TmuxBackend(deps),
             wt: new WindowsTerminalBackend(deps),
             console: new ConsoleBackend(deps),
+            acp: new AgyAcpBackend({
+                ...deps,
+                relay: opts.acpRelay,
+                acpCommand: opts.acpCommand,
+                acpPrefixArgs: opts.acpPrefixArgs,
+            }),
         };
         this.storeFile = opts.storeFile ?? path.join(configDir(), "host-spawns.json");
         this.quotaCollector = opts.quotaCollector ?? new QuotaCollector({
@@ -146,12 +153,13 @@ export class HostManager {
     async detect(force = false) {
         if (this.report && !force)
             return this.report;
-        const [herdr, rex, tmux, wt, con] = await Promise.all([
+        const [herdr, rex, tmux, wt, con, acp] = await Promise.all([
             this.backends.herdr.detect(),
             this.backends.rex.detect(),
             this.backends.tmux.detect(),
             this.backends.wt.detect(),
             this.backends.console.detect(),
+            this.backends.acp.detect(),
         ]);
         this.report = {
             herdr: herdr ? String(herdr) : null,
@@ -159,13 +167,24 @@ export class HostManager {
             tmux: tmux ? String(tmux) : null,
             wt: !!wt,
             console: !!con,
+            acp: acp ? String(acp) : null,
         };
         return this.report;
     }
-    /** `auto`: herdr if present; else rex; else tmux on Linux/macOS, Windows Terminal then console on Windows. */
+    /** `auto`: herdr if present; else rex; else tmux on Linux/macOS, Windows Terminal then console on Windows. `acp` is opt-in. */
     async resolveBackend(requested) {
         const rep = await this.detect();
-        const avail = (b) => b === "herdr" ? !!rep.herdr : b === "rex" ? !!rep.rex : b === "tmux" ? !!rep.tmux : b === "wt" ? rep.wt : rep.console;
+        const avail = (b) => b === "herdr"
+            ? !!rep.herdr
+            : b === "rex"
+                ? !!rep.rex
+                : b === "tmux"
+                    ? !!rep.tmux
+                    : b === "wt"
+                        ? rep.wt
+                        : b === "acp"
+                            ? !!rep.acp
+                            : rep.console;
         const want = requested ?? (this.cfg.backend === "auto" ? undefined : this.cfg.backend);
         if (want) {
             if (!avail(want))
@@ -221,7 +240,23 @@ export class HostManager {
         });
         let spawned;
         try {
-            spawned = await this.backends[backendName].spawn({ cwd, name, launcherCommand, spawnId, herdrTarget: p.herdrTarget, sessionId });
+            spawned = await this.backends[backendName].spawn({
+                cwd,
+                name,
+                launcherCommand,
+                spawnId,
+                herdrTarget: p.herdrTarget,
+                sessionId,
+                agyOptions: {
+                    model: p.model,
+                    effort: p.effort,
+                    mode: p.mode,
+                    sandbox: p.sandbox === true,
+                    agent: p.agent,
+                    addDirs: validatedAddDirs,
+                    resumeConversationId: p.resumeConversationId,
+                },
+            });
         }
         catch (err) {
             if (worktreePath && worktreeBranch) {
@@ -274,6 +309,9 @@ export class HostManager {
             this.onPaneClosed?.(id);
         }
         return { paneId: id, ...result };
+    }
+    stopAllAcpSessions() {
+        this.backends.acp.stopAll();
     }
     list() {
         return [...this.records.values()];

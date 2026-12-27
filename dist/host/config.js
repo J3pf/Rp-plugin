@@ -25,7 +25,7 @@ export const DEFAULT_HOST_CONFIG = {
         tlsKey: null,
     },
 };
-const BACKENDS = ["auto", "herdr", "rex", "tmux", "wt", "console"];
+const BACKENDS = ["auto", "herdr", "rex", "tmux", "wt", "console", "acp"];
 /** Validate optional `rex hosts` server name for safe `-S <server>` CLI forwarding (rejects flag injection and control/whitespace chars). */
 export function sanitizeRexServer(raw) {
     if (typeof raw !== "string")

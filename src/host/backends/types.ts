@@ -3,6 +3,16 @@ import type { BackendName } from "../config.ts";
 
 export type HerdrTarget = { type: "workspace" } | { type: "tab"; workspaceId: string } | { type: "split"; paneId: string; direction: "right" | "down" };
 
+export interface AgySpawnOptions {
+  model?: string;
+  effort?: string;
+  mode?: string;
+  sandbox?: boolean;
+  agent?: string;
+  addDirs?: string[];
+  resumeConversationId?: string;
+}
+
 export interface SpawnRequest {
   cwd: string;
   name: string;
@@ -10,6 +20,7 @@ export interface SpawnRequest {
   spawnId: string;
   herdrTarget?: HerdrTarget;
   sessionId?: string;
+  agyOptions?: AgySpawnOptions;
 }
 
 export interface RexSpawnLocation {

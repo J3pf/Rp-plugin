@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { isBlockedSecretPath, isInside, realpathNative } from "../shared/path-guard.js";
 import { agySettingsPath, inferAgyModelProvider } from "./bridge/agy-statusline.js";
+import { createAgyServerClientFromEnv } from "./bridge/agy-server-client.js";
 import { AGY_ARTIFACT_EXPORT_RE, AGY_ARTIFACT_MD_RE, AGY_ARTIFACT_UUID_RE, validateAgyConversationId, } from "./validate.js";
 function defaultExecAgy(file, args, timeoutMs) {
     return new Promise((resolve) => {
@@ -89,6 +90,34 @@ export async function listAgyModels(deps = {}) {
     return parseAgyModelsOutput(res.stdout);
 }
 export async function listAgyConversations(deps = {}, limit = 30) {
+    if (!deps.exec) {
+        const serverClient = createAgyServerClientFromEnv();
+        if (serverClient) {
+            try {
+                const res = await serverClient.listConversations({ pageSize: Math.min(100, Math.max(1, limit)), includeArchived: false });
+                if (res.conversations.length > 0) {
+                    return res.conversations.slice(0, limit).map((c) => {
+                        const title = (c.annotations?.title || c.state?.summary || c.id.slice(0, 8)).trim();
+                        const runState = c.state?.runState ?? "";
+                        const status = runState === "RUN_STATE_RUNNING"
+                            ? "running"
+                            : runState === "RUN_STATE_CANCELLING"
+                                ? "cancelling"
+                                : "idle";
+                        return {
+                            id: c.id,
+                            title: deps.redactContent ? "[redacted]" : title,
+                            status,
+                            modifiedAt: c.state?.updateTime ?? null,
+                        };
+                    });
+                }
+            }
+            catch {
+                /* fall back to CLI */
+            }
+        }
+    }
     const exec = deps.exec ?? defaultExecAgy;
     const bin = deps.agyBin ?? "agy";
     const res = await exec(bin, ["conversations", "list", "--sort", "age", "--limit", String(limit)], 10_000);

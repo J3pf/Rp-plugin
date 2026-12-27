@@ -520,6 +520,13 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
         onSpawn: (rec) => {
           if (rec.backend === "herdr" || rec.backend === "rex") void bridge?.triggerPoll();
         },
+        acpRelay: {
+          relayUrl: cfg.relayUrl,
+          machineId: cfg.machineId,
+          token: cfg.machineToken,
+          rpCfg: cfg,
+          onLog: (m) => console.error(`[rp-host] ${m}`),
+        },
       });
       let stopping = false;
       let stop = (_exitCode = 0) => {};
@@ -556,6 +563,7 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
         stopping = true;
         clearTimeout(inboxInitialTimer);
         clearInterval(inboxCleanupTimer);
+        manager.stopAllAcpSessions();
         bridge?.stop();
         conn.stop();
         // Allow a brief flush window for final close/agent.closed frames before exit.

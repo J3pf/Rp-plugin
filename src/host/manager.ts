@@ -10,6 +10,7 @@ import { HerdrBackend } from "./backends/herdr.ts";
 import { RexBackend } from "./backends/rex.ts";
 import { TmuxBackend } from "./backends/tmux.ts";
 import { ConsoleBackend, WindowsTerminalBackend } from "./backends/windows.ts";
+import { AgyAcpBackend, type AgyAcpBackendDeps } from "./backends/agy-acp.ts";
 import { run as realRun, type Runner } from "./runner.ts";
 import {
   HostError,
@@ -35,6 +36,7 @@ export interface BackendReport {
   tmux: string | null;
   wt: boolean;
   console: boolean;
+  acp: string | null;
 }
 
 export interface SpawnParams {
@@ -148,6 +150,9 @@ export class HostManager {
       onLog?: (m: string) => void;
       onPaneClosed?: (paneId: string) => void;
       onSpawn?: (rec: SpawnRecord) => void;
+      acpRelay?: AgyAcpBackendDeps["relay"];
+      acpCommand?: string;
+      acpPrefixArgs?: string[];
     } = {},
   ) {
     const run = opts.run ?? realRun;
@@ -162,6 +167,12 @@ export class HostManager {
       tmux: new TmuxBackend(deps),
       wt: new WindowsTerminalBackend(deps),
       console: new ConsoleBackend(deps),
+      acp: new AgyAcpBackend({
+        ...deps,
+        relay: opts.acpRelay,
+        acpCommand: opts.acpCommand,
+        acpPrefixArgs: opts.acpPrefixArgs,
+      }),
     };
     this.storeFile = opts.storeFile ?? path.join(configDir(), "host-spawns.json");
     this.quotaCollector = opts.quotaCollector ?? new QuotaCollector({
@@ -208,12 +219,13 @@ export class HostManager {
 
   async detect(force = false): Promise<BackendReport> {
     if (this.report && !force) return this.report;
-    const [herdr, rex, tmux, wt, con] = await Promise.all([
+    const [herdr, rex, tmux, wt, con, acp] = await Promise.all([
       this.backends.herdr.detect(),
       this.backends.rex.detect(),
       this.backends.tmux.detect(),
       this.backends.wt.detect(),
       this.backends.console.detect(),
+      this.backends.acp.detect(),
     ]);
     this.report = {
       herdr: herdr ? String(herdr) : null,
@@ -221,15 +233,26 @@ export class HostManager {
       tmux: tmux ? String(tmux) : null,
       wt: !!wt,
       console: !!con,
+      acp: acp ? String(acp) : null,
     };
     return this.report;
   }
 
-  /** `auto`: herdr if present; else rex; else tmux on Linux/macOS, Windows Terminal then console on Windows. */
+  /** `auto`: herdr if present; else rex; else tmux on Linux/macOS, Windows Terminal then console on Windows. `acp` is opt-in. */
   async resolveBackend(requested?: BackendName): Promise<BackendName> {
     const rep = await this.detect();
     const avail = (b: BackendName) =>
-      b === "herdr" ? !!rep.herdr : b === "rex" ? !!rep.rex : b === "tmux" ? !!rep.tmux : b === "wt" ? rep.wt : rep.console;
+      b === "herdr"
+        ? !!rep.herdr
+        : b === "rex"
+          ? !!rep.rex
+          : b === "tmux"
+            ? !!rep.tmux
+            : b === "wt"
+              ? rep.wt
+              : b === "acp"
+                ? !!rep.acp
+                : rep.console;
     const want = requested ?? (this.cfg.backend === "auto" ? undefined : this.cfg.backend);
     if (want) {
       if (!avail(want)) throw new HostError("bad_request", `backend "${want}" is not available on this machine`);
@@ -283,7 +306,23 @@ export class HostManager {
     });
     let spawned: SpawnRecord;
     try {
-      spawned = await this.backends[backendName].spawn({ cwd, name, launcherCommand, spawnId, herdrTarget: p.herdrTarget, sessionId });
+      spawned = await this.backends[backendName].spawn({
+        cwd,
+        name,
+        launcherCommand,
+        spawnId,
+        herdrTarget: p.herdrTarget,
+        sessionId,
+        agyOptions: {
+          model: p.model,
+          effort: p.effort,
+          mode: p.mode,
+          sandbox: p.sandbox === true,
+          agent: p.agent,
+          addDirs: validatedAddDirs,
+          resumeConversationId: p.resumeConversationId,
+        },
+      });
     } catch (err) {
       if (worktreePath && worktreeBranch) {
         await removeGitWorktree(this.cfg, origCwd, worktreePath, worktreeBranch).catch(() => {});
@@ -334,6 +373,10 @@ export class HostManager {
       this.onPaneClosed?.(id);
     }
     return { paneId: id, ...result };
+  }
+
+  stopAllAcpSessions(): void {
+    (this.backends.acp as AgyAcpBackend).stopAll();
   }
 
   list(): SpawnRecord[] {

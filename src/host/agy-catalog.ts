@@ -16,6 +16,7 @@ import type {
 } from "../shared/protocol.ts";
 import { isBlockedSecretPath, isInside, realpathNative } from "../shared/path-guard.ts";
 import { agySettingsPath, inferAgyModelProvider } from "./bridge/agy-statusline.ts";
+import { createAgyServerClientFromEnv } from "./bridge/agy-server-client.ts";
 import {
   AGY_ARTIFACT_EXPORT_RE,
   AGY_ARTIFACT_MD_RE,
@@ -120,6 +121,34 @@ export async function listAgyModels(deps: AgyCatalogDeps = {}): Promise<AgentMod
 }
 
 export async function listAgyConversations(deps: AgyCatalogDeps = {}, limit = 30): Promise<HostAgyConversation[]> {
+  if (!deps.exec) {
+    const serverClient = createAgyServerClientFromEnv();
+    if (serverClient) {
+      try {
+        const res = await serverClient.listConversations({ pageSize: Math.min(100, Math.max(1, limit)), includeArchived: false });
+        if (res.conversations.length > 0) {
+          return res.conversations.slice(0, limit).map((c) => {
+            const title = (c.annotations?.title || c.state?.summary || c.id.slice(0, 8)).trim();
+            const runState = c.state?.runState ?? "";
+            const status =
+              runState === "RUN_STATE_RUNNING"
+                ? "running"
+                : runState === "RUN_STATE_CANCELLING"
+                  ? "cancelling"
+                  : "idle";
+            return {
+              id: c.id,
+              title: deps.redactContent ? "[redacted]" : title,
+              status,
+              modifiedAt: c.state?.updateTime ?? null,
+            };
+          });
+        }
+      } catch {
+        /* fall back to CLI */
+      }
+    }
+  }
   const exec = deps.exec ?? defaultExecAgy;
   const bin = deps.agyBin ?? "agy";
   const res = await exec(bin, ["conversations", "list", "--sort", "age", "--limit", String(limit)], 10_000);
