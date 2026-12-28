@@ -690,6 +690,25 @@ export class Connection {
         return;
       }
     }
+    if (env.t === "agent.history.earlier") {
+      const d = (env.d ?? {}) as { reqId?: unknown; deviceId?: unknown };
+      const senderDeviceId = typeof d.deviceId === "string" && d.deviceId ? d.deviceId : undefined;
+      const blockedReason = this.checkInboundControlAllowed(senderDeviceId);
+      if (blockedReason) {
+        const reqId = typeof d.reqId === "string" ? d.reqId : "";
+        this.log(`e2e: rejecting inbound agent.history.earlier: ${blockedReason}`);
+        this.o.onSealFailure?.(`RP: se rechazó agent.history.earlier entrante (${blockedReason})`);
+        if (reqId) {
+          this.sendDirect("agent.history.earlier.result", {
+            reqId,
+            entries: [],
+            hasMore: false,
+            error: "device_not_trusted",
+          });
+        }
+        return;
+      }
+    }
     this.o.onMessage(env);
   }
 
@@ -714,7 +733,7 @@ export class Connection {
     return `${t.deviceId}:${t.pubkey}`;
   }
 
-  private checkInboundControlAllowed(senderDeviceId?: string): string | null {
+  checkInboundControlAllowed(senderDeviceId?: string): string | null {
     const sealer = this.o.sealer;
     if (!sealer) return null;
     this.tryRecoverSealFailure();

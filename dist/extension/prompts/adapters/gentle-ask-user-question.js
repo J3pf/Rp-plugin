@@ -1,4 +1,5 @@
 import { parseOptionIndex } from "../broker.js";
+import { extractPromptContext } from "./gentle-ask-user-choice.js";
 export const gentleAskUserQuestion = {
     tool: "ask_user_question",
     extension: "gentle-pi",
@@ -13,9 +14,11 @@ export const gentleAskUserQuestion = {
     toPrompt(args) {
         const a = args;
         const first = a.questions[0];
+        const context = extractPromptContext(a.context);
         return {
             kind: "questionnaire",
             title: a.questions.length === 1 ? first.question : `${a.questions.length} preguntas`,
+            ...(context ? { context } : {}),
             questions: a.questions.map((q) => ({
                 question: q.question,
                 header: q.header,

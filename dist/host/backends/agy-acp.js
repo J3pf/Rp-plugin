@@ -23,8 +23,11 @@ import { LruSet, errMsg, safeUser, splitCommand, truncateBytes } from "../../sha
 import { availableEffortsForAgyModel, compactAgyConversations, listAgyConversations, listAgyModels, readAgySettingsSummary, } from "../agy-catalog.js";
 import { createAgyServerClientFromEnv } from "../bridge/agy-server-client.js";
 import { inferAgyModelProvider } from "../bridge/agy-statusline.js";
+import { realpathOrNull, resolveSafeFileCandidate } from "../bridge/agy-normalize.js";
+import { resolveAgyTranscriptPath } from "../bridge/agy-paths.js";
+import { readEarlierTranscriptPage } from "../bridge/earlier-history.js";
 import { readGitHeadAndDirty } from "../git.js";
-import { HostError, validateAgyAgentName, validateAgyConversationId, validateAgyMode, validateAgyModelId, } from "../validate.js";
+import { HostError, isInside, validateAgyAgentName, validateAgyConversationId, validateAgyMode, validateAgyModelId, } from "../validate.js";
 const MAX_ACP_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_ACP_STDERR_BYTES = 16 * 1024;
 const DEFAULT_RPC_TIMEOUT_MS = 60_000;
@@ -339,10 +342,12 @@ export class AgyAcpSession {
     sealer;
     sessionId = null;
     status = "idle";
+    lastError = null;
     seq = 0;
     disposed = false;
     closeTimer = null;
     entries = [];
+    entriesTruncated = false;
     todos = [];
     activeModelId = null;
     activeMode = null;
@@ -481,7 +486,44 @@ export class AgyAcpSession {
     pushEntry(entry) {
         this.entries.push(entry);
         if (this.entries.length > MAX_SNAPSHOT_ENTRIES) {
+            this.entriesTruncated = true;
             this.entries.splice(0, this.entries.length - MAX_SNAPSHOT_ENTRIES);
+        }
+    }
+    resolveConfinedBrainTranscriptPath() {
+        if (!this.sessionId)
+            return null;
+        const home = this.d.homeDir ?? os.homedir();
+        let candidate;
+        try {
+            candidate = resolveAgyTranscriptPath(this.sessionId, home);
+        }
+        catch {
+            return null;
+        }
+        const brainRoot = path.resolve(home, ".gemini", "antigravity-cli", "brain");
+        const realBrainRoot = realpathOrNull(brainRoot);
+        if (!realBrainRoot)
+            return null;
+        const resolved = resolveSafeFileCandidate(candidate, true);
+        if (!resolved || !isInside(realBrainRoot, resolved.realPath))
+            return null;
+        return resolved.realPath;
+    }
+    resolveSnapshotHistoryBefore() {
+        if (!this.entriesTruncated)
+            return null;
+        const transcriptPath = this.resolveConfinedBrainTranscriptPath();
+        if (!transcriptPath)
+            return null;
+        try {
+            const st = fs.lstatSync(transcriptPath);
+            if (st.isSymbolicLink() || !st.isFile() || st.size <= 0)
+                return null;
+            return `off:${st.size}`;
+        }
+        catch {
+            return null;
         }
     }
     sendEvent(e) {
@@ -557,6 +599,7 @@ export class AgyAcpSession {
             model: modelId ? { provider: inferAgyModelProvider(modelId), id: modelId } : null,
             thinking: this.d.agyOptions?.effort ?? null,
             status: this.effectiveStatus(),
+            ...(this.lastError && !this.d.cfg.redactContent ? { lastError: this.lastError } : {}),
             caps: this.sealer?.caps ?? [],
             openPrompts: this.buildHelloOpenPrompts(),
             todos: this.todos.length > 0 ? { tasks: this.todos } : null,
@@ -564,14 +607,16 @@ export class AgyAcpSession {
     }
     onWelcome(w) {
         this.applyDeviceDirectory(w.devices);
+        const historyBefore = this.resolveSnapshotHistoryBefore();
         this.conn.sendDirect("agent.snapshot", {
             epoch: this.epoch,
             seq: this.seq,
             entries: this.entries,
-            truncated: false,
+            truncated: Boolean(historyBefore),
+            ...(historyBefore ? { historyBefore } : {}),
             lastActivityAt: Date.now(),
         });
-        this.syncStatus();
+        this.syncStatus(this.status === "error" && !this.d.cfg.redactContent ? this.lastError : null);
         for (const p of pendingAnswers(w)) {
             if (this.sealer) {
                 try {
@@ -591,6 +636,7 @@ export class AgyAcpSession {
         routeInbound(env, {
             userMessage: (b) => void this.handleUserMessage(b),
             agentControl: (req) => void this.handleAgentControl(req),
+            agentHistoryEarlier: (req) => this.handleEarlierHistory(req),
             abort: () => {
                 if (this.sessionId)
                     this.client.cancel(this.sessionId);
@@ -598,16 +644,56 @@ export class AgyAcpSession {
             promptAnswer: (id, answer) => void this.broker.handleAnswer(id, answer),
             promptCancel: (id) => this.broker.handleCancel(id),
             resync: () => {
+                const historyBefore = this.resolveSnapshotHistoryBefore();
                 this.conn.send("agent.snapshot", {
                     epoch: this.epoch,
                     seq: this.seq,
                     entries: this.entries,
-                    truncated: false,
+                    truncated: Boolean(historyBefore),
+                    ...(historyBefore ? { historyBefore } : {}),
                     lastActivityAt: Date.now(),
                 });
             },
             error: (code, message) => this.d.onLog?.(`[${this.agentId}] relay error ${code}: ${message}`),
         });
+    }
+    handleEarlierHistory(req) {
+        if (this.disposed || this.closeTimer)
+            return;
+        const transcriptPath = this.resolveConfinedBrainTranscriptPath();
+        if (!transcriptPath) {
+            this.conn.sendDirect("agent.history.earlier.result", {
+                reqId: req.reqId,
+                entries: [],
+                historyBefore: null,
+                hasMore: false,
+            });
+            return;
+        }
+        try {
+            const page = readEarlierTranscriptPage({
+                transcriptPath,
+                format: "agy",
+                beforeCursor: req.beforeCursor,
+                limit: req.limit,
+                redact: this.d.cfg.redactContent,
+            });
+            this.conn.sendDirect("agent.history.earlier.result", {
+                reqId: req.reqId,
+                entries: page.entries,
+                historyBefore: page.historyBefore,
+                hasMore: page.hasMore,
+            });
+        }
+        catch (e) {
+            this.d.onLog?.(`[${this.agentId}] earlier history read error: ${errMsg(e)}`);
+            this.conn.sendDirect("agent.history.earlier.result", {
+                reqId: req.reqId,
+                entries: [],
+                historyBefore: null,
+                hasMore: false,
+            });
+        }
     }
     flushAssistantTurn(at) {
         const hasContent = Boolean(this.streamText || this.streamThinking || this.turnToolCalls.length > 0);
@@ -903,6 +989,7 @@ export class AgyAcpSession {
         }
         sendAck(b.asCommand ? "command" : "typed", null);
         this.promptInFlight = true;
+        this.lastError = null;
         this.status = "working";
         this.syncStatus();
         try {
@@ -914,10 +1001,12 @@ export class AgyAcpSession {
         }
         catch (e) {
             this.flushAssistantTurn(Date.now());
-            const msg = isRedacted ? "[redacted]" : errMsg(e);
-            this.sendEvent({ type: "error", message: msg });
-            this.status = "idle";
-            this.syncStatus();
+            const rawDetail = errMsg(e).replace(/\s+/g, " ").trim().slice(0, 140) || "Prompt failed";
+            const detail = isRedacted ? null : rawDetail;
+            this.lastError = detail;
+            this.sendEvent({ type: "error", message: isRedacted ? "[redacted]" : rawDetail });
+            this.status = "error";
+            this.syncStatus(detail);
             this.sendEvent({ type: "agent_settled", aborted: true });
         }
         finally {

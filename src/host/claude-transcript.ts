@@ -25,6 +25,7 @@ import {
   type TranscriptMediaOptions,
   type TranscriptReaderSnapshot,
 } from "./bridge/transcript-reader.ts";
+import { readEarlierTranscriptPage, type EarlierHistoryPage } from "./bridge/earlier-history.ts";
 
 const MAX_SUBAGENTS = 100;
 const MAX_SUBAGENT_RESULT_BYTES = 4096;
@@ -274,6 +275,8 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
   private lastCompactBoundaryAt = 0;
   private seenIds = new LruSet<string>(MAX_SEEN_IDS);
   private entries: SnapshotEntry[] = [];
+  private entryByteOffsets = new Map<string, number>();
+  private hadEarlierBytesOnDisk = false;
   private pendingTools = new Map<string, PendingClaudeTool>();
   private subagents = new Map<string, SubagentUpdateEvent>();
   private subagentObservedAt = new Map<string, number>();
@@ -404,8 +407,30 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
 
   readSnapshot(): TranscriptReaderSnapshot {
     const events = this.pollNewEvents();
-    const { entries, truncated } = buildBoundedTranscriptSnapshot(this.entries, SNAPSHOT_LIMIT, MAX_SNAPSHOT_BYTES);
-    return { entries, truncated, events };
+    const { entries, truncated: snapTruncated } = buildBoundedTranscriptSnapshot(this.entries, SNAPSHOT_LIMIT, MAX_SNAPSHOT_BYTES);
+    const oldestEid = entries[0]?.eid ?? null;
+    const oldestByte = oldestEid ? this.entryByteOffsets.get(oldestEid) : undefined;
+    const hasEarlierOnDisk = this.hadEarlierBytesOnDisk && (oldestByte === undefined || oldestByte > 0);
+    const truncated = snapTruncated || hasEarlierOnDisk;
+    const historyBefore =
+      truncated && oldestEid
+        ? oldestByte !== undefined && oldestByte > 0
+          ? `off:${oldestByte}`
+          : oldestEid
+        : null;
+    return { entries, truncated, historyBefore, events };
+  }
+
+  /** Stateless backward page reader on this confined Claude transcript file; never mutates live reader state. */
+  readEarlierHistory(beforeCursor: string, limit?: number, maxBytes?: number): EarlierHistoryPage {
+    return readEarlierTranscriptPage({
+      transcriptPath: this.transcriptPath,
+      format: "claude",
+      beforeCursor,
+      limit,
+      maxBytes,
+      redact: this.redact(),
+    });
   }
 
   pollNewEvents(): Record<string, unknown>[] {
@@ -416,12 +441,15 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
     if (chunk.reset) {
       this.resetState();
     }
+    if (chunk.skippedLeadingBytes) {
+      this.hadEarlierBytesOnDisk = true;
+    }
     this.offset = chunk.nextOffset;
     this.remainder = chunk.nextRemainder;
 
     if (chunk.lines.length > 0) {
-      for (const rawLine of chunk.lines) {
-        const line = rawLine.trim();
+      for (let li = 0; li < chunk.lines.length; li++) {
+        const line = chunk.lines[li]!.trim();
         if (!line.startsWith("{")) continue;
         let entry: ClaudeEntryRaw;
         try {
@@ -444,10 +472,20 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
         if (this.seenIds.has(dedupeKey)) continue;
         this.seenIds.add(dedupeKey);
 
+        const beforeEntriesLen = this.entries.length;
         this.processEntry(entry, dedupeKey, liveEvents);
+        const lineByteStart = chunk.lineByteStarts[li];
+        if (typeof lineByteStart === "number") {
+          for (let ei = beforeEntriesLen; ei < this.entries.length; ei++) {
+            this.entryByteOffsets.set(this.entries[ei]!.eid, lineByteStart);
+          }
+        }
       }
 
       if (this.entries.length > SNAPSHOT_LIMIT * 2) {
+        this.hadEarlierBytesOnDisk = true;
+        const dropped = this.entries.slice(0, this.entries.length - SNAPSHOT_LIMIT - 20);
+        for (const d of dropped) this.entryByteOffsets.delete(d.eid);
         this.entries = this.entries.slice(this.entries.length - SNAPSHOT_LIMIT - 20);
       }
     }
@@ -462,6 +500,8 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
     this.lastEntryAt = 0;
     this.seenIds.clear();
     this.entries = [];
+    this.entryByteOffsets.clear();
+    this.hadEarlierBytesOnDisk = false;
     this.pendingTools.clear();
     this.subagents.clear();
     this.lastTopic = null;

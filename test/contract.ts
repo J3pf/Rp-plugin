@@ -51,7 +51,8 @@ export const isQuotaWindow = (w: unknown) =>
   optNullable((v) => typeof v === "string")(w.sparkline) &&
   optNullable((v) => typeof v === "number" && Number.isFinite(v))(w.burnPctPerHour) &&
   optNullable(paceStatus)(w.paceStatus) &&
-  optNullable((v) => typeof v === "number" && Number.isInteger(v))(w.runsOutInSec);
+  optNullable((v) => typeof v === "number" && Number.isInteger(v))(w.runsOutInSec) &&
+  (w.unlimited === undefined || isBool(w.unlimited));
 
 export const isMachineQuota = (q: unknown) =>
   isObj(q) &&
@@ -118,6 +119,13 @@ export const isTodoUpdateEvent = (v: unknown) =>
 
 const isSealed = (v: unknown) => isObj(v) && v.s === 1 && isStr(v.k) && isStr(v.n) && isStr(v.c);
 const isSealedText = (v: unknown) => typeof v === "string" || isSealed(v);
+const isPromptContext = (v: unknown) =>
+  isObj(v) &&
+  optNullable(isSealedText)(v.happening) &&
+  optNullable(isSealedText)(v.done) &&
+  optNullable(isSealedText)(v.risk) &&
+  optNullable(isSealedText)(v.recommendation) &&
+  optNullable(isSealedText)(v.ifUnanswered);
 
 export const promptOpenShape: Shape = {
   promptId: isStr,
@@ -126,6 +134,7 @@ export const promptOpenShape: Shape = {
   category,
   title: (v) => isStr(v) || isSealed(v),
   message: isSealedText,
+  context: nullable(isPromptContext),
   options: arrayOf((o) => isObj(o) && isStr(o.id) && isSealedText(o.label)),
   allowFreeText: isBool,
   placeholder: nullable((v) => typeof v === "string"),
@@ -172,12 +181,13 @@ export const validators: Record<string, (d: any) => string[]> = {
         model: nullable((v) => isObj(v) && isStr(v.provider) && isStr(v.id)),
         thinking: nullable(isStr),
         status,
-        openPrompts: arrayOf((p) => check(p, promptOpenShape, "openPrompts[]", ["message", "tool", "source", "options", "placeholder", "questions"]).length === 0),
+        lastError: nullable((v) => typeof v === "string"),
+        openPrompts: arrayOf((p) => check(p, promptOpenShape, "openPrompts[]", ["message", "context", "tool", "source", "options", "placeholder", "questions"]).length === 0),
         todos: nullable((v) => isObj(v) && Array.isArray(v.tasks)),
         subagents: arrayOf(isSubagentUpdateEvent),
       },
       "hello",
-      ["todos", "subagents"],
+      ["lastError", "todos", "subagents"],
     ),
   ],
   "agent.snapshot": (d) =>
@@ -188,8 +198,23 @@ export const validators: Record<string, (d: any) => string[]> = {
         seq: (v) => isNum(v) && (v as number) >= 0,
         entries: arrayOf((e: any) => isObj(e) && isStr(e.eid) && oneOf("user", "assistant", "tool_result", "bash", "custom", "compaction", "branch_summary", "model_change")(e.kind) && isNum(e.at) && "msg" in e),
         truncated: isBool,
+        historyBefore: nullable(isStr),
       },
       "snapshot",
+      ["historyBefore"],
+    ),
+  "agent.history.earlier.result": (d) =>
+    check(
+      d,
+      {
+        reqId: isStr,
+        entries: arrayOf((e: any) => isObj(e) && isStr(e.eid) && oneOf("user", "assistant", "tool_result", "bash", "custom", "compaction", "branch_summary", "model_change")(e.kind) && isNum(e.at) && "msg" in e),
+        historyBefore: nullable(isStr),
+        hasMore: isBool,
+        error: (v) => typeof v === "string",
+      },
+      "agent.history.earlier.result",
+      ["historyBefore", "error"],
     ),
   "agent.event": (d) =>
     check(
@@ -223,7 +248,7 @@ export const validators: Record<string, (d: any) => string[]> = {
     ),
   "agent.status": (d) => check(d, { status, detail: (v) => typeof v === "string" }, "status", ["detail"]),
   "agent.statuses": (d) => check(d, { items: (v) => isObj(v) && Object.values(v).every((x) => typeof x === "string") }, "statuses"),
-  "prompt.open": (d) => check(d, promptOpenShape, "prompt.open", ["message", "tool", "source", "options", "placeholder", "questions"]),
+  "prompt.open": (d) => check(d, promptOpenShape, "prompt.open", ["message", "context", "tool", "source", "options", "placeholder", "questions"]),
   "prompt.resolved": (d) => check(d, { promptId: isStr, by: oneOf("local", "remote", "timeout", "cancelled"), answer: nullable(answerOk) }, "prompt.resolved"),
   "prompt.ack": (d) => check(d, { promptId: isStr, accepted: isBool }, "prompt.ack"),
   "user.message.ack": (d) =>

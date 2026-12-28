@@ -1,10 +1,31 @@
-// gentle-pi 4.1.0 extensions/ask-user-choice.ts
-//   params : { question, options:[{label,description,value}] (2..4), allowCustomResponse? }
-//   result : { value, label, index /* 1-based */ } | { customResponse } | undefined (cancelled)
-// gentle-pi 5.0.0 keeps both shapes and flips the free-text default: the "Type your answer" row is
-// offered unless `allowCustomResponse` is false (4.x required true). `caps.freeTextByDefault` carries that.
 import { parseOptionIndex } from "../broker.js";
 import { DEFAULT_ADAPTER_CAPS } from "./types.js";
+const MAX_PROMPT_CONTEXT_FIELD_CHARS = 500;
+export function extractPromptContext(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw))
+        return undefined;
+    const obj = raw;
+    const clip = (val) => {
+        if (typeof val !== "string")
+            return undefined;
+        const trimmed = val.trim();
+        return trimmed ? trimmed.slice(0, MAX_PROMPT_CONTEXT_FIELD_CHARS) : undefined;
+    };
+    const happening = clip(obj.happening);
+    const done = clip(obj.done);
+    const risk = clip(obj.risk);
+    const recommendation = clip(obj.recommendation);
+    const ifUnanswered = clip(obj.ifUnanswered ?? obj.if_unanswered);
+    if (!happening && !done && !risk && !recommendation && !ifUnanswered)
+        return undefined;
+    return {
+        ...(happening ? { happening } : {}),
+        ...(done ? { done } : {}),
+        ...(risk ? { risk } : {}),
+        ...(recommendation ? { recommendation } : {}),
+        ...(ifUnanswered ? { ifUnanswered } : {}),
+    };
+}
 /** Mirrors the default the loaded gentle-pi applies for the free-text row. */
 function freeTextAllowed(a, caps) {
     return caps.freeTextByDefault ? a.allowCustomResponse !== false : a.allowCustomResponse === true;
@@ -22,9 +43,11 @@ export const gentleAskUserChoice = {
     },
     toPrompt(args, caps = DEFAULT_ADAPTER_CAPS) {
         const a = args;
+        const context = extractPromptContext(a.context);
         return {
             kind: "select",
             title: a.question,
+            ...(context ? { context } : {}),
             options: a.options.map((o, i) => ({ id: String(i), label: o.label, description: o.description })),
             allowFreeText: freeTextAllowed(a, caps),
             source: { extension: "gentle-pi", tool: "ask_user_choice", subagent: false },

@@ -521,8 +521,10 @@ export function readTranscriptChunk(filePath, offset, remainder) {
     }
     const deltaBytes = stat.size - curOffset;
     if (deltaBytes <= 0) {
-        return { reset, nextOffset: curOffset, nextRemainder: curRemainder, lines: [] };
+        return { reset, nextOffset: curOffset, nextRemainder: curRemainder, lines: [], lineByteStarts: [], skippedLeadingBytes: midLineSeek };
     }
+    const readStartOffset = curOffset;
+    const remainderBytes = Buffer.byteLength(curRemainder, "utf8");
     let chunk = "";
     try {
         const fd = fs.openSync(filePath, "r");
@@ -539,15 +541,23 @@ export function readTranscriptChunk(filePath, offset, remainder) {
     catch {
         return null;
     }
-    const lines = chunk.split("\n");
-    let nextRemainder = lines.pop() ?? "";
+    const rawParts = chunk.split("\n");
+    let nextRemainder = rawParts.pop() ?? "";
     if (Buffer.byteLength(nextRemainder, "utf8") > MAX_REMAINDER_BYTES) {
         nextRemainder = "";
     }
+    const lineByteStarts = [];
+    let cursorByte = Math.max(0, readStartOffset - remainderBytes);
+    for (const part of rawParts) {
+        lineByteStarts.push(cursorByte);
+        cursorByte += Buffer.byteLength(part, "utf8") + 1;
+    }
+    const lines = rawParts;
     if (midLineSeek && lines.length > 0) {
         lines.shift();
+        lineByteStarts.shift();
     }
-    return { reset, nextOffset: curOffset, nextRemainder, lines };
+    return { reset, nextOffset: curOffset, nextRemainder, lines, lineByteStarts, skippedLeadingBytes: midLineSeek };
 }
 function extractSpawnedRef(obj, out) {
     if (!obj || typeof obj !== "object")

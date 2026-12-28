@@ -108,6 +108,7 @@ export class Broker {
             category: spec.category ?? "question",
             title: redact ? "[redacted]" : spec.title,
             message: redact && spec.message ? "[redacted]" : spec.message,
+            ...(!redact && spec.context ? { context: spec.context } : {}),
             options: sanitizeOptions(spec.options),
             allowFreeText: !!spec.allowFreeText,
             placeholder: null,

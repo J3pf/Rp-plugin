@@ -69,6 +69,7 @@ import {
   type AgentTranscriptReader,
   type TranscriptMediaOptions,
 } from "./bridge/transcript-reader.ts";
+import { readEarlierTranscriptPage, type EarlierHistoryPage } from "./bridge/earlier-history.ts";
 import { isInside } from "./validate.ts";
 
 export {
@@ -222,6 +223,8 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
   private lastStepIndex = -1;
   private pendingTools: PendingTool[] = [];
   private entries: SnapshotEntry[] = [];
+  private entryByteOffsets = new Map<string, number>();
+  private hadEarlierBytesOnDisk = false;
   private subagents = new Map<string, SubagentUpdateEvent>();
   private subagentObservedAt = new Map<string, number>();
   private convToTaskId = new Map<string, string>();
@@ -503,10 +506,32 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
   }
 
   /** Load or refresh the transcript from disk and return the current snapshot (capped by count and byte budget). */
-  readSnapshot(): { entries: SnapshotEntry[]; truncated: boolean; events: Record<string, unknown>[] } {
+  readSnapshot(): { entries: SnapshotEntry[]; truncated: boolean; historyBefore: string | null; events: Record<string, unknown>[] } {
     const events = this.pollNewEvents();
-    const { entries, truncated } = buildBoundedTranscriptSnapshot(this.entries, SNAPSHOT_LIMIT, MAX_SNAPSHOT_BYTES);
-    return { entries, truncated, events };
+    const { entries, truncated: snapTruncated } = buildBoundedTranscriptSnapshot(this.entries, SNAPSHOT_LIMIT, MAX_SNAPSHOT_BYTES);
+    const oldestEid = entries[0]?.eid ?? null;
+    const oldestByte = oldestEid ? this.entryByteOffsets.get(oldestEid) : undefined;
+    const hasEarlierOnDisk = this.hadEarlierBytesOnDisk && (oldestByte === undefined || oldestByte > 0);
+    const truncated = snapTruncated || hasEarlierOnDisk;
+    const historyBefore =
+      truncated && oldestEid
+        ? oldestByte !== undefined && oldestByte > 0
+          ? `off:${oldestByte}`
+          : oldestEid
+        : null;
+    return { entries, truncated, historyBefore, events };
+  }
+
+  /** Stateless backward page reader on this confined transcript file; never mutates live reader state. */
+  readEarlierHistory(beforeCursor: string, limit?: number, maxBytes?: number): EarlierHistoryPage {
+    return readEarlierTranscriptPage({
+      transcriptPath: this.transcriptPath,
+      format: "agy",
+      beforeCursor,
+      limit,
+      maxBytes,
+      redact: this.redact(),
+    });
   }
 
   /** Read any newly appended lines from transcript.jsonl and active child transcripts, converting them into live events. */
@@ -519,6 +544,8 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
         this.lastStepIndex = -1;
         this.pendingTools = [];
         this.entries = [];
+        this.entryByteOffsets.clear();
+        this.hadEarlierBytesOnDisk = false;
         this.subagents.clear();
         this.subagentObservedAt.clear();
         this.convToTaskId.clear();
@@ -529,6 +556,9 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
         this.lastModel = null;
         this.lastContextUsage = null;
         this.fullStepsCache = null;
+      }
+      if (chunk.skippedLeadingBytes) {
+        this.hadEarlierBytesOnDisk = true;
       }
       this.offset = chunk.nextOffset;
       this.remainder = chunk.nextRemainder;
@@ -570,10 +600,20 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
             if (full) step = full;
           }
 
+          const beforeEntriesLen = this.entries.length;
           this.processStep(step, idx, liveEvents);
+          const lineByteStart = chunk.lineByteStarts[li];
+          if (typeof lineByteStart === "number") {
+            for (let ei = beforeEntriesLen; ei < this.entries.length; ei++) {
+              this.entryByteOffsets.set(this.entries[ei]!.eid, lineByteStart);
+            }
+          }
         }
 
         if (this.entries.length > SNAPSHOT_LIMIT * 2) {
+          this.hadEarlierBytesOnDisk = true;
+          const dropped = this.entries.slice(0, this.entries.length - SNAPSHOT_LIMIT - 20);
+          for (const d of dropped) this.entryByteOffsets.delete(d.eid);
           this.entries = this.entries.slice(this.entries.length - SNAPSHOT_LIMIT - 20);
         }
       }

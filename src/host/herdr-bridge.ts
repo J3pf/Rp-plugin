@@ -86,6 +86,7 @@ import {
   type AgentControlRequestBody,
   type AgentControlResultBody,
   type AgentHelloBody,
+  type AgentHistoryEarlierRequestBody,
   type AgentStatus,
   type Answer,
   type DeliveryError,
@@ -197,6 +198,7 @@ export class BridgedAgentSession {
   private deliveryTail: Promise<void> = Promise.resolve();
   private seenClientMsgIds = new LruSet(500);
   private lastActiveTask: string | null = null;
+  private lastError: string | null = null;
   private activeAskQuestion: {
     key: string;
     spec: AgyAskQuestionSpec;
@@ -751,11 +753,22 @@ export class BridgedAgentSession {
     this.optimisticTimer.unref?.();
   }
 
+  private resolveErrorDetail(): string | null {
+    if (this.d.cfg.redactContent) return null;
+    const raw = (this.info.errorDetail ?? this.lastError ?? "").replace(/\s+/g, " ").trim();
+    return raw ? raw.slice(0, 140) : null;
+  }
+
   private syncStatus(): void {
     if (this.disposed) return;
     const status = this.effectiveStatus();
-    const detail = status === "working" ? (this.transcriptReader?.getActiveTask() ?? null) : null;
-    this.lastActiveTask = detail;
+    const detail =
+      status === "working"
+        ? (this.transcriptReader?.getActiveTask() ?? null)
+        : status === "error"
+          ? this.resolveErrorDetail()
+          : null;
+    this.lastActiveTask = status === "working" ? detail : null;
     this.lastEmittedStatus = status;
     this.conn.send("agent.status", { status, ...(detail ? { detail } : {}) });
     this.scheduleNextPoll();
@@ -772,8 +785,10 @@ export class BridgedAgentSession {
       this.syncStatusesIfChanged(false);
     }
     if (next === "working" && prev !== "working") {
+      this.lastError = null;
       this.sendEvent({ type: "agent_start" });
     } else if ((prev === "working" || prev === "compacting") && (next === "idle" || next === "done")) {
+      this.lastError = null;
       void this.pollTranscriptNow();
       void this.refreshGit();
       this.sendEvent({ type: "agent_settled", aborted: false });
@@ -801,6 +816,13 @@ export class BridgedAgentSession {
       progress: next.progress ?? null,
     };
     this.currentStatus = next.status;
+    if (next.status === "error") {
+      if (!this.d.cfg.redactContent && typeof next.errorDetail === "string" && next.errorDetail.trim()) {
+        this.lastError = next.errorDetail.replace(/\s+/g, " ").trim().slice(0, 140);
+      }
+    } else if (next.status === "working" || next.status === "done") {
+      this.lastError = null;
+    }
 
     if (next.status !== "idle" && next.status !== "done") {
       this.clearOptimisticWorking();
@@ -918,10 +940,11 @@ export class BridgedAgentSession {
       model,
       thinking,
       status: this.effectiveStatus(),
+      ...(this.resolveErrorDetail() ? { lastError: this.resolveErrorDetail() } : {}),
       caps: this.sealer?.caps ?? [],
       openPrompts: this.buildHelloOpenPrompts(),
       todos: todos.length > 0 ? { tasks: todos } : null,
-      ...(subagents.length > 0 ? { subagents } : {}),
+      ...(subagents.length > 0 ? { subagents: subagents.slice(-20) } : {}),
     };
   }
 
@@ -938,8 +961,13 @@ export class BridgedAgentSession {
       this.sendSnapshot(true);
     }
     const status = this.effectiveStatus();
-    const detail = status === "working" ? (this.transcriptReader?.getActiveTask() ?? null) : null;
-    this.lastActiveTask = detail;
+    const detail =
+      status === "working"
+        ? (this.transcriptReader?.getActiveTask() ?? null)
+        : status === "error"
+          ? this.resolveErrorDetail()
+          : null;
+    this.lastActiveTask = status === "working" ? detail : null;
     this.lastEmittedStatus = status;
     this.conn.sendDirect("agent.status", { status, ...(detail ? { detail } : {}) });
     this.syncStatusesIfChanged(true, true);
@@ -1041,12 +1069,13 @@ export class BridgedAgentSession {
         this.sendSnapshotBody(direct, { epoch: this.epoch, seq: this.seq, entries: [], truncated: false });
         return;
       }
-      const { entries, truncated, events } = snap;
+      const { entries, truncated, historyBefore, events } = snap;
       this.sendSnapshotBody(direct, {
         epoch: this.epoch,
         seq: this.seq,
         entries,
         truncated,
+        ...(historyBefore ? { historyBefore } : {}),
         ...(lastActivityAt ? { lastActivityAt } : {}),
       });
       this.emitSnapshotFollowupEvents(skipHistoryReplay || prevOffset === 0, events, entries);
@@ -1212,6 +1241,11 @@ export class BridgedAgentSession {
     let sawCompact = false;
     for (const ev of events) {
       this.sendEvent(ev);
+      if (ev.type === "error" && !this.d.cfg.redactContent) {
+        const rawErr = typeof ev.message === "string" ? ev.message : typeof ev.error === "string" ? ev.error : "";
+        const cleaned = rawErr.replace(/\s+/g, " ").trim().slice(0, 140);
+        if (cleaned) this.lastError = cleaned;
+      }
       if (ev.type === "session_compact") {
         sawCompact = true;
       }
@@ -1386,12 +1420,43 @@ export class BridgedAgentSession {
     routeInbound(env, {
       userMessage: (b) => void this.handleUserMessage(b),
       agentControl: (req) => void this.handleAgentControl(req),
+      agentHistoryEarlier: (req) => this.handleEarlierHistory(req),
       abort: () => void this.handleAbort(),
       promptAnswer: (id, answer) => void this.broker.handleAnswer(id, answer),
       promptCancel: (id) => this.broker.handleCancel(id),
       resync: () => this.sendSnapshot(false),
       error: (code, message) => this.d.onLog?.(`[${this.agentId}] relay error ${code}: ${message}`),
     });
+  }
+
+  private handleEarlierHistory(req: AgentHistoryEarlierRequestBody): void {
+    if (this.disposed) return;
+    if (!this.transcriptReader?.readEarlierHistory) {
+      this.conn.sendDirect("agent.history.earlier.result", {
+        reqId: req.reqId,
+        entries: [],
+        historyBefore: null,
+        hasMore: false,
+      });
+      return;
+    }
+    try {
+      const page = this.transcriptReader.readEarlierHistory(req.beforeCursor, req.limit);
+      this.conn.sendDirect("agent.history.earlier.result", {
+        reqId: req.reqId,
+        entries: page.entries,
+        historyBefore: page.historyBefore,
+        hasMore: page.hasMore,
+      });
+    } catch (e) {
+      this.d.onLog?.(`[${this.agentId}] earlier history read error: ${errMsg(e)}`);
+      this.conn.sendDirect("agent.history.earlier.result", {
+        reqId: req.reqId,
+        entries: [],
+        historyBefore: null,
+        hasMore: false,
+      });
+    }
   }
 
   private deliverAgySlashCommand(cmd: string): Promise<boolean> {

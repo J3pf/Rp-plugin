@@ -100,3 +100,24 @@ export function openJson(key, value, aad) {
         return null;
     }
 }
+/** Checks whether a prompt payload carries any sealed field across title, message, context, options, questions, or sealedViews. */
+export function carriesSealedText(payload) {
+    if (Array.isArray(payload.sealedViews) && payload.sealedViews.length > 0)
+        return true;
+    if (isSealed(payload.title) || isSealed(payload.message))
+        return true;
+    if (payload.context && typeof payload.context === "object") {
+        const ctx = payload.context;
+        if (isSealed(ctx.happening) ||
+            isSealed(ctx.done) ||
+            isSealed(ctx.risk) ||
+            isSealed(ctx.recommendation) ||
+            isSealed(ctx.ifUnanswered)) {
+            return true;
+        }
+    }
+    if (Array.isArray(payload.options) && payload.options.some((o) => isSealed(o?.label)))
+        return true;
+    return (Array.isArray(payload.questions) &&
+        payload.questions.some((q) => isSealed(q?.question) || isSealed(q?.header) || (q?.options ?? []).some((o) => isSealed(o?.label))));
+}

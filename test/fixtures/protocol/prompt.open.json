@@ -1,9 +1,9 @@
 {
   "v": 1,
   "t": "prompt.open",
-  "ts": 1797566155391,
+  "ts": 1798428127140,
   "d": {
-    "promptId": "01MA3MNJKZ2HR4AJEQG5ZPA44Q",
+    "promptId": "01MAXAPVX4MG1SAFGAGXACR8QV",
     "agentId": "MACHINE1:sess1",
     "kind": "select",
     "category": "permission",

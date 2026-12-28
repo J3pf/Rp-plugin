@@ -58,6 +58,21 @@ function mapJobsData(data) {
         : [];
     return { available: true, running, recent };
 }
+function extractThinkingLevelMap(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw))
+        return undefined;
+    const out = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(raw)) {
+        if (count >= 32)
+            break;
+        if (typeof v === "string" && k.trim() && v.trim()) {
+            out[truncateStr(k.trim(), 32)] = truncateStr(v.trim(), 64);
+            count++;
+        }
+    }
+    return count > 0 ? out : undefined;
+}
 function listAvailableModels(context) {
     const ctx = context;
     const activeProvider = typeof ctx?.model?.provider === "string" ? ctx.model.provider : null;
@@ -75,11 +90,13 @@ function listAvailableModels(context) {
                 .slice(0, 500)
                 .map((m) => {
                 const cost = m.cost && typeof m.cost === "object" ? m.cost : undefined;
+                const thinkingLevelMap = extractThinkingLevelMap(m.thinkingLevelMap ?? m.thinking_level_map);
                 return {
                     provider: truncateStr(m.provider, 128),
                     id: truncateStr(m.id, 256),
                     name: truncateStr(typeof m.name === "string" && m.name ? m.name : m.id, 256),
                     ...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
+                    ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
                     ...(typeof cost?.input === "number" && Number.isFinite(cost.input) && cost.input >= 0 ? { inputCost: cost.input } : {}),
                     ...(typeof cost?.output === "number" && Number.isFinite(cost.output) && cost.output >= 0 ? { outputCost: cost.output } : {}),
                     ...(typeof cost?.cacheRead === "number" && Number.isFinite(cost.cacheRead) && cost.cacheRead >= 0 ? { cacheReadCost: cost.cacheRead } : {}),
@@ -226,7 +243,7 @@ function projectSubagentsRead(raw) {
     }
     return { available: true, items };
 }
-function readSavedProfilesSummary(env, homeDir) {
+function readSavedProfilesDisk(env, homeDir) {
     const candidates = [];
     const cfgHome = env.GENTLE_SHELL_CONFIG_HOME?.trim();
     if (cfgHome)
@@ -255,21 +272,87 @@ function readSavedProfilesSummary(env, homeDir) {
             if (!parsed || typeof parsed !== "object" || !parsed.profiles || typeof parsed.profiles !== "object" || Array.isArray(parsed.profiles)) {
                 continue;
             }
-            const items = Object.keys(parsed.profiles)
-                .map((k) => k.trim())
-                .filter((k) => k.length > 0 && k.length <= MAX_PROFILE_NAME_CHARS)
-                .sort((a, b) => a.localeCompare(b))
-                .slice(0, MAX_PROFILES);
+            const profiles = {};
+            for (const [k, v] of Object.entries(parsed.profiles)) {
+                const trimmed = k.trim();
+                if (!trimmed || trimmed.length > MAX_PROFILE_NAME_CHARS)
+                    continue;
+                profiles[trimmed] = v;
+                if (Object.keys(profiles).length >= 128)
+                    break;
+            }
             const active = typeof parsed.active === "string" && parsed.active.trim().length > 0 && parsed.active.trim().length <= MAX_PROFILE_NAME_CHARS
                 ? parsed.active.trim()
                 : null;
-            return { active, items };
+            return { active, profiles, workflow: parsed.workflow ?? null };
         }
         catch {
             continue;
         }
     }
-    return { active: null, items: [] };
+    return { active: null, profiles: {}, workflow: null };
+}
+function readSavedProfilesSummary(env, homeDir) {
+    const disk = readSavedProfilesDisk(env, homeDir);
+    const items = Object.keys(disk.profiles)
+        .sort((a, b) => a.localeCompare(b))
+        .slice(0, MAX_PROFILES);
+    return { active: disk.active, items };
+}
+function mapProfileBinding(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw))
+        return null;
+    const r = raw;
+    const opt = (val, max) => typeof val === "string" && val.trim() ? truncateStr(val.trim(), max) : null;
+    const session = opt(r.session ?? r.sessionProfile, 128);
+    const def = opt(r.default ?? r.defaultProfile, 128);
+    const repo = opt(r.repo ?? r.repoProfile, 128);
+    const effective = opt(r.effective ?? r.active, 128);
+    const source = opt(r.source, 64);
+    if (!session && !def && !repo && !effective && !source)
+        return null;
+    return { session, default: def, repo, effective, source };
+}
+function mapAgentDefinitions(raw) {
+    const list = Array.isArray(raw)
+        ? raw
+        : raw && typeof raw === "object"
+            ? Array.isArray(raw.definitions)
+                ? raw.definitions
+                : Array.isArray(raw.agents)
+                    ? raw.agents
+                    : []
+            : [];
+    const out = [];
+    for (const item of list) {
+        if (out.length >= 128)
+            break;
+        if (!item || typeof item !== "object" || Array.isArray(item))
+            continue;
+        const r = item;
+        const name = typeof r.name === "string" ? r.name.trim() : typeof r.id === "string" ? r.id.trim() : "";
+        if (!name)
+            continue;
+        const opt = (val, max) => typeof val === "string" && val.trim() ? truncateStr(val.trim(), max) : undefined;
+        const def = { name: truncateStr(name, 128) };
+        const role = opt(r.role, 128);
+        const description = opt(r.description, 500);
+        const job = opt(r.job, 64);
+        const defaultModel = opt(r.defaultModel ?? r.model, 256);
+        const defaultThinking = opt(r.defaultThinking ?? r.thinking, 32);
+        if (role)
+            def.role = role;
+        if (description)
+            def.description = description;
+        if (job)
+            def.job = job;
+        if (defaultModel)
+            def.defaultModel = defaultModel;
+        if (defaultThinking)
+            def.defaultThinking = defaultThinking;
+        out.push(def);
+    }
+    return out;
 }
 function projectProfileNotes(raw) {
     if (!Array.isArray(raw))
@@ -807,6 +890,189 @@ export async function handleGentleControl(pi, context, req, opts) {
             finally {
                 safeDispose(service);
             }
+        }
+        case "get_profile_editor": {
+            const models = listAvailableModels(context).items;
+            const rpc = opts.desktopRpc;
+            if (!rpc || !hasDesktopRpcCommand(pi)) {
+                const disk = readSavedProfilesDisk(env, homeDir);
+                const profileEditor = {
+                    canEdit: false,
+                    profiles: disk.profiles,
+                    workflow: disk.workflow,
+                    active: disk.active,
+                    binding: null,
+                    agentDefinitions: [],
+                    models,
+                    revision: null,
+                };
+                return { reqId, ok: true, action, profileEditor };
+            }
+            const [configRes, defsRes, bindingRes] = await Promise.all([
+                rpc.call(pi, "get_config", { store: "profiles" }),
+                rpc.call(pi, "list_agent_definitions", {}),
+                rpc.call(pi, "get_profile_binding", {}),
+            ]);
+            const binding = bindingRes?.ok ? mapProfileBinding(bindingRes.data) : null;
+            const agentDefinitions = defsRes?.ok ? mapAgentDefinitions(defsRes.data) : [];
+            if (configRes?.ok && configRes.data && typeof configRes.data === "object") {
+                const cfgData = configRes.data;
+                const rawStore = (cfgData.value && typeof cfgData.value === "object" && !Array.isArray(cfgData.value)
+                    ? cfgData.value
+                    : cfgData.config && typeof cfgData.config === "object" && !Array.isArray(cfgData.config)
+                        ? cfgData.config
+                        : cfgData);
+                const rawProfiles = rawStore.profiles && typeof rawStore.profiles === "object" && !Array.isArray(rawStore.profiles)
+                    ? rawStore.profiles
+                    : {};
+                const profiles = {};
+                for (const [k, v] of Object.entries(rawProfiles)) {
+                    const trimmed = k.trim();
+                    if (!trimmed || trimmed.length > MAX_PROFILE_NAME_CHARS)
+                        continue;
+                    profiles[trimmed] = v;
+                    if (Object.keys(profiles).length >= 128)
+                        break;
+                }
+                const active = typeof rawStore.active === "string" && rawStore.active.trim()
+                    ? truncateStr(rawStore.active.trim(), MAX_PROFILE_NAME_CHARS)
+                    : binding?.effective ?? null;
+                const revision = typeof cfgData.revision === "string" && cfgData.revision.trim()
+                    ? truncateStr(cfgData.revision.trim(), 128)
+                    : typeof cfgData.etag === "string" && cfgData.etag.trim()
+                        ? truncateStr(cfgData.etag.trim(), 128)
+                        : null;
+                const profileEditor = {
+                    canEdit: true,
+                    profiles,
+                    workflow: rawStore.workflow ?? cfgData.workflow ?? null,
+                    active,
+                    binding,
+                    agentDefinitions,
+                    models,
+                    revision,
+                };
+                return { reqId, ok: true, action, profileEditor };
+            }
+            // Clean fallback when `/gentle:desktop` timed out or returned `unsupported_method`
+            const disk = readSavedProfilesDisk(env, homeDir);
+            const profileEditor = {
+                canEdit: false,
+                profiles: disk.profiles,
+                workflow: disk.workflow,
+                active: disk.active ?? binding?.effective ?? null,
+                binding,
+                agentDefinitions,
+                models,
+                revision: null,
+            };
+            return { reqId, ok: true, action, profileEditor };
+        }
+        case "save_profile": {
+            const profile = typeof req.profile === "string" ? req.profile.trim() : "";
+            if (!profile || profile.length > MAX_PROFILE_NAME_CHARS) {
+                return { reqId, ok: false, action, error: "Invalid profile name" };
+            }
+            if (!req.profileDraft ||
+                typeof req.profileDraft !== "object" ||
+                Array.isArray(req.profileDraft) ||
+                !req.profileDraft.config ||
+                typeof req.profileDraft.config !== "object" ||
+                Array.isArray(req.profileDraft.config)) {
+                return { reqId, ok: false, action, error: "Invalid profileDraft" };
+            }
+            const rpc = opts.desktopRpc;
+            if (!rpc || !hasDesktopRpcCommand(pi)) {
+                const profileSave = {
+                    profile,
+                    status: "not_saved",
+                    notes: [{ level: "warning", text: "Desktop RPC unavailable" }],
+                };
+                return { reqId, ok: false, action, profileSave, error: "Desktop RPC unavailable" };
+            }
+            const draft = {
+                config: req.profileDraft.config,
+                ...(typeof req.profileDraft.orchestratorMode === "string"
+                    ? { orchestratorMode: truncateStr(req.profileDraft.orchestratorMode.trim(), 64) }
+                    : req.profileDraft.orchestratorMode === null
+                        ? { orchestratorMode: null }
+                        : {}),
+                ...(typeof req.profileDraft.controlledEngineering === "boolean"
+                    ? { controlledEngineering: req.profileDraft.controlledEngineering }
+                    : req.profileDraft.controlledEngineering === null
+                        ? { controlledEngineering: null }
+                        : {}),
+            };
+            const base = req.profileBase && typeof req.profileBase === "object" && !Array.isArray(req.profileBase)
+                ? req.profileBase
+                : undefined;
+            // Security invariant: NEVER forward `confirmation` from mobile so global routing refresh stays desktop-gated.
+            const res = await rpc.call(pi, "save_profile", {
+                profile,
+                draft,
+                ...(base ? { base } : {}),
+            });
+            if (!res) {
+                const profileSave = { profile, status: "not_saved" };
+                return { reqId, ok: false, action, profileSave, error: "Desktop RPC timed out or unavailable" };
+            }
+            if (!res.ok) {
+                const code = res.error?.code;
+                if (code === "unsupported_method") {
+                    const profileSave = {
+                        profile,
+                        status: "not_saved",
+                        notes: [{ level: "warning", text: "Gentle Shell does not support save_profile" }],
+                    };
+                    return { reqId, ok: false, action, profileSave, error: "unsupported_method" };
+                }
+                if (code === "stale") {
+                    const msg = truncateStr(res.error?.message ?? "Profile changed on disk", MAX_ERROR_CHARS);
+                    const profileSave = {
+                        profile,
+                        status: "stale",
+                        notes: [{ level: "warning", text: msg }],
+                    };
+                    return { reqId, ok: false, action, profileSave, error: msg };
+                }
+                const msg = truncateStr(res.error?.message ?? "save_profile failed", MAX_ERROR_CHARS);
+                const profileSave = {
+                    profile,
+                    status: "not_saved",
+                    notes: [{ level: "error", text: msg }],
+                };
+                return { reqId, ok: false, action, profileSave, error: msg };
+            }
+            const rawStatus = typeof res.data?.status === "string" ? res.data.status : "saved";
+            const notes = projectProfileNotes(res.data?.notes);
+            if (rawStatus === "saved") {
+                const profileSave = {
+                    profile,
+                    status: "saved",
+                    ...(notes.length > 0 ? { notes } : {}),
+                };
+                return { reqId, ok: true, action, profileSave };
+            }
+            if (rawStatus === "stale") {
+                const profileSave = {
+                    profile,
+                    status: "stale",
+                    ...(notes.length > 0 ? { notes } : {}),
+                };
+                return { reqId, ok: false, action, profileSave, error: "Profile changed on disk; reload before saving" };
+            }
+            const profileSave = {
+                profile,
+                status: "not_saved",
+                ...(notes.length > 0 ? { notes } : {}),
+            };
+            return {
+                reqId,
+                ok: false,
+                action,
+                profileSave,
+                error: truncateStr(String(res.data?.message ?? "Profile was not saved"), MAX_ERROR_CHARS),
+            };
         }
         case "list_sessions": {
             const scope = req.sessionScope === "all" ? "all" : "project";

@@ -192,6 +192,19 @@ export function createSealer(o: SealerOptions): Sealer {
     }));
   };
 
+  const sealContext = (context: unknown, device: DeviceKey, t: string, id?: string): unknown => {
+    if (!context || typeof context !== "object" || Array.isArray(context)) return context;
+    const src = context as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of ["happening", "done", "risk", "recommendation", "ifUnanswered"] as const) {
+      if (!(key in src)) continue;
+      const val = src[key];
+      if (val === undefined) continue;
+      out[key] = val === null ? null : sealString(val, device, t, id);
+    }
+    return out;
+  };
+
   const buildSealedViews = (d: Record<string, unknown>, promptId: string, targets: DeviceKey[]): Array<Record<string, unknown>> =>
     targets.map((device) => {
       const view: Record<string, unknown> = {
@@ -200,6 +213,9 @@ export function createSealer(o: SealerOptions): Sealer {
       };
       if (d.message !== undefined && d.message !== null) {
         view.message = sealString(d.message, device, "prompt.open", promptId);
+      }
+      if (d.context !== undefined && d.context !== null) {
+        view.context = sealContext(d.context, device, "prompt.open", promptId);
       }
       if (Array.isArray(d.options)) {
         view.options = sealOptions(d.options, device, "prompt.open", promptId);
@@ -228,6 +244,7 @@ export function createSealer(o: SealerOptions): Sealer {
       out.sealedFor = target.deviceId;
       out.title = sealString(d.title, target, "prompt.open", promptId);
       if (d.message !== undefined && d.message !== null) out.message = sealString(d.message, target, "prompt.open", promptId);
+      if (d.context !== undefined && d.context !== null) out.context = sealContext(d.context, target, "prompt.open", promptId);
       out.options = sealOptions(d.options, target, "prompt.open", promptId);
       if (Array.isArray(d.questions)) out.questions = sealQuestions(d.questions, target, "prompt.open", promptId);
       return out;
@@ -242,6 +259,7 @@ export function createSealer(o: SealerOptions): Sealer {
       delete out.placeholder;
       out.title = o.ctx().agentLabel;
       out.message = null;
+      if ("context" in out) out.context = null;
       out.options = [];
       out.questions = null;
       out.allowFreeText = false;

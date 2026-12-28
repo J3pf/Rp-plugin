@@ -5,6 +5,7 @@
 // The view always offers a free-text "Type something." row, so every question allows free text.
 import type { Answer } from "../../../shared/protocol.ts";
 import { parseOptionIndex } from "../broker.ts";
+import { extractPromptContext } from "./gentle-ask-user-choice.ts";
 import type { CustomDialogAdapter } from "./types.ts";
 
 interface QOption {
@@ -20,6 +21,7 @@ interface Question {
 }
 interface QArgs {
   questions: Question[];
+  context?: unknown;
 }
 interface AnswerRow {
   questionIndex: number;
@@ -46,9 +48,11 @@ export const gentleAskUserQuestion: CustomDialogAdapter = {
   toPrompt(args) {
     const a = args as QArgs;
     const first = a.questions[0]!;
+    const context = extractPromptContext(a.context);
     return {
       kind: "questionnaire",
       title: a.questions.length === 1 ? first.question : `${a.questions.length} preguntas`,
+      ...(context ? { context } : {}),
       questions: a.questions.map((q) => ({
         question: q.question,
         header: q.header,

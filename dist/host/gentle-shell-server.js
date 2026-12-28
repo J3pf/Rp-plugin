@@ -36,11 +36,53 @@ function isUnavailableErr(err) {
         code === "ECONNREFUSED" ||
         /ENOENT|not found|not running|no such file|connection refused/i.test(msg));
 }
+function validateSubagentId(raw) {
+    if (raw === undefined || raw === null || raw === "")
+        return undefined;
+    const s = typeof raw === "string" ? raw.trim() : "";
+    if (!s || s.length > 128 || /[\r\n\0]/.test(s)) {
+        throw new HostError("bad_request", "invalid gentle-shell subagentId");
+    }
+    return s;
+}
+function validateCloseAsleepSeconds(raw) {
+    if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > 604_800) {
+        throw new HostError("bad_request", "invalid close_asleep seconds (expected integer 0..=604800)");
+    }
+    return raw;
+}
+function extractCapabilities(hello) {
+    if (!hello || typeof hello !== "object")
+        return undefined;
+    const capsSrc = hello.capabilities && typeof hello.capabilities === "object" && !Array.isArray(hello.capabilities)
+        ? hello.capabilities
+        : hello;
+    const readBool = (camel, snake) => {
+        const v = capsSrc[camel] ?? capsSrc[snake] ?? hello[camel] ?? hello[snake];
+        return typeof v === "boolean" ? v : undefined;
+    };
+    const closeUndo = readBool("closeUndo", "close_undo");
+    const closeAsleep = readBool("closeAsleep", "close_asleep");
+    const holdsAsleep = readBool("holdsAsleep", "holds_asleep");
+    const restartIfIdle = readBool("restartIfIdle", "restart_if_idle");
+    if (closeUndo === undefined &&
+        closeAsleep === undefined &&
+        holdsAsleep === undefined &&
+        restartIfIdle === undefined) {
+        return undefined;
+    }
+    return {
+        ...(closeUndo !== undefined ? { closeUndo } : {}),
+        ...(closeAsleep !== undefined ? { closeAsleep } : {}),
+        ...(holdsAsleep !== undefined ? { holdsAsleep } : {}),
+        ...(restartIfIdle !== undefined ? { restartIfIdle } : {}),
+    };
+}
 /**
  * Opens a short-lived `gentle-shell-server stdio` pipe, sends one JSONL frame, and resolves with
  * the first frame matching [match] (or rejects on `error` / EOF / timeout). Always kills the child.
  */
-async function sendGentleServerFrame(frame, match, opts) {
+async function sendGentleServerFrame(frame, match, opts, extra) {
     const bin = resolveBinary(opts.binary);
     const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const child = opts.spawnStdio
@@ -52,8 +94,13 @@ async function sendGentleServerFrame(frame, match, opts) {
         let buf = "";
         let stderrTail = "";
         let killTimer = null;
+        let quietTimer = null;
         const cleanup = () => {
             clearTimeout(timer);
+            if (quietTimer) {
+                clearTimeout(quietTimer);
+                quietTimer = null;
+            }
             if (killTimer) {
                 clearTimeout(killTimer);
                 killTimer = null;
@@ -139,6 +186,9 @@ async function sendGentleServerFrame(frame, match, opts) {
                     continue;
                 }
                 if (parsed && typeof parsed === "object") {
+                    if (parsed.type === "hello") {
+                        extra?.onHello?.(parsed);
+                    }
                     if (parsed.type === "error") {
                         done(new HostError("bad_request", String(parsed.message ?? parsed.error ?? "gentle-shell-server error")));
                         return;
@@ -157,15 +207,110 @@ async function sendGentleServerFrame(frame, match, opts) {
                 return;
             }
             child.stdin.write(payload);
+            if (extra?.settleQuietMs && extra.settleQuietMs > 0) {
+                quietTimer = setTimeout(() => {
+                    done(null, { ok: true });
+                }, extra.settleQuietMs);
+                quietTimer.unref?.();
+            }
         }
         catch (err) {
             done(err instanceof Error ? err : new Error(String(err)));
         }
     });
 }
-function mapSessionItem(raw, redact) {
-    if (!raw || typeof raw.id !== "string" || !raw.id || raw.closed === true)
+function nonNegInt(val) {
+    return typeof val === "number" && Number.isFinite(val) && val >= 0 ? Math.floor(val) : 0;
+}
+function mapSessionTodo(raw, redact) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw))
         return null;
+    const obj = raw;
+    const done = nonNegInt(obj.done);
+    const doing = nonNegInt(obj.doing);
+    const blocked = nonNegInt(obj.blocked);
+    const total = Math.max(done + doing + blocked, nonNegInt(obj.total));
+    if (total === 0 && typeof obj.now !== "string")
+        return null;
+    return {
+        done,
+        doing,
+        blocked,
+        total,
+        now: !redact && typeof obj.now === "string" && obj.now.trim() ? obj.now.trim().slice(0, 256) : null,
+    };
+}
+function mapSessionQuestion(raw, redact) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw))
+        return null;
+    const obj = raw;
+    const id = typeof obj.id === "string" ? obj.id.trim().slice(0, 128) : "";
+    const method = typeof obj.method === "string" ? obj.method.trim().slice(0, 64) : "";
+    if (!id || !method)
+        return null;
+    return {
+        id,
+        method,
+        title: redact ? "[redacted]" : String(obj.title ?? "").slice(0, 256),
+    };
+}
+function mapSessionSubagents(raw, redact) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw))
+        return null;
+    const obj = raw;
+    const rawShown = Array.isArray(obj.shown) ? obj.shown : [];
+    const shown = [];
+    for (const item of rawShown) {
+        if (shown.length >= 20)
+            break;
+        if (!item || typeof item !== "object")
+            continue;
+        const s = item;
+        const id = typeof s.id === "string" ? s.id.trim().slice(0, 128) : "";
+        if (!id)
+            continue;
+        shown.push({
+            id,
+            name: redact ? "[redacted]" : String(s.name ?? s.agent ?? id).slice(0, 128),
+            agent: String(s.agent ?? s.name ?? "subagent").slice(0, 128),
+            state: String(s.state ?? s.status ?? "running").slice(0, 32),
+            task: !redact && typeof s.task === "string" && s.task.trim() ? s.task.trim().slice(0, 256) : null,
+        });
+    }
+    const more = nonNegInt(obj.more);
+    if (shown.length === 0 && more === 0)
+        return null;
+    return { shown, more };
+}
+function mapSessionDetails(raw) {
+    const asked = typeof raw.asked === "string" ? raw.asked.slice(0, 4000) : null;
+    const said = typeof raw.said === "string" ? raw.said.slice(0, 8000) : null;
+    const todo = mapSessionTodo(raw.todo, false);
+    const subagents = mapSessionSubagents(raw.subagents, false);
+    const question = mapSessionQuestion(raw.question, false);
+    return {
+        ...(asked !== null ? { asked } : { asked: null }),
+        ...(raw.did !== undefined ? { did: raw.did } : {}),
+        ...(said !== null ? { said } : { said: null }),
+        ...(raw.context !== undefined ? { context: raw.context } : {}),
+        ...(todo ? { todo } : {}),
+        ...(subagents ? { subagents } : {}),
+        ...(question ? { question } : {}),
+        ...(raw.dialog !== undefined ? { dialog: raw.dialog } : {}),
+        ...(raw.subagent !== undefined ? { subagent: raw.subagent } : {}),
+    };
+}
+function mapSessionItem(raw, redact) {
+    if (!raw || typeof raw.id !== "string" || !raw.id)
+        return null;
+    const failed = !redact && typeof raw.failed === "string" && raw.failed.trim()
+        ? raw.failed.trim().slice(0, 500)
+        : !redact && raw.failed === true && typeof raw.error === "string" && raw.error.trim()
+            ? raw.error.trim().slice(0, 500)
+            : null;
+    const todo = mapSessionTodo(raw.todo, redact);
+    const question = mapSessionQuestion(raw.question, redact);
+    const subagents = mapSessionSubagents(raw.subagents, redact);
     return {
         id: raw.id.slice(0, 256),
         title: redact ? "Redacted session" : String(raw.title ?? raw.id).slice(0, 256),
@@ -175,47 +320,154 @@ function mapSessionItem(raw, redact) {
         error: !redact && typeof raw.error === "string" ? raw.error.slice(0, 500) : null,
         hibernated: raw.hibernated === true,
         restored: raw.restored === true,
+        closed: raw.closed === true,
+        ...(failed !== null ? { failed } : {}),
+        ...(todo ? { todo } : {}),
+        ...(question ? { question } : {}),
+        ...(subagents ? { subagents } : {}),
         sessionFile: !redact && typeof raw.sessionFile === "string" ? raw.sessionFile.slice(0, 1024) : null,
     };
 }
 export async function handleHostGentleSessions(req, opts) {
     const action = req.action;
     const redact = !!opts.redactContent;
+    let helloFrame = null;
+    const onHello = (h) => {
+        helloFrame = h;
+    };
+    const capsField = () => {
+        const capabilities = extractCapabilities(helloFrame);
+        return capabilities ? { capabilities } : {};
+    };
     try {
         switch (action) {
             case "list": {
-                const res = await sendGentleServerFrame({ type: "list" }, (m) => m.type === "sessions", opts);
+                const res = await sendGentleServerFrame({ type: "list" }, (m) => m.type === "sessions", opts, { onHello });
                 const sessions = Array.isArray(res.sessions)
                     ? res.sessions
                         .map((item) => mapSessionItem(item, redact))
                         .filter((s) => s !== null)
                         .slice(0, 200)
                     : [];
-                return { available: true, ok: true, action, sessions };
+                return { available: true, ok: true, action, sessions, ...capsField() };
             }
-            case "wake": {
+            case "wake":
+            case "undo": {
+                // Upstream `gentle-shell-server` undoes an undoable close via `attach`.
                 const sessionId = validateSessionId(req.sessionId);
-                await sendGentleServerFrame({ type: "attach", session: sessionId }, (m) => m.type === "snapshot" && m.session === sessionId, opts);
-                return { available: true, ok: true, action, sessionId };
+                await sendGentleServerFrame({ type: "attach", session: sessionId }, (m) => (m.type === "snapshot" && m.session === sessionId) || (action === "undo" && m.type === "sessions"), opts, { onHello });
+                return { available: true, ok: true, action, sessionId, ...capsField() };
             }
             case "hibernate": {
                 const sessionId = validateSessionId(req.sessionId);
-                const res = await sendGentleServerFrame({ type: "hibernate", session: sessionId }, (m) => m.type === "sessions", opts);
+                const res = await sendGentleServerFrame({ type: "hibernate", session: sessionId }, (m) => m.type === "sessions", opts, { onHello });
                 const sessions = Array.isArray(res.sessions)
                     ? res.sessions
                         .map((item) => mapSessionItem(item, redact))
                         .filter((s) => s !== null)
                         .slice(0, 200)
                     : undefined;
-                return { available: true, ok: true, action, sessionId, ...(sessions ? { sessions } : {}) };
+                return { available: true, ok: true, action, sessionId, ...(sessions ? { sessions } : {}), ...capsField() };
             }
             case "close": {
                 const sessionId = validateSessionId(req.sessionId);
                 const undo = typeof req.undoSeconds === "number" && Number.isInteger(req.undoSeconds)
                     ? Math.max(1, Math.min(600, req.undoSeconds))
                     : undefined;
-                await sendGentleServerFrame({ type: "close", session: sessionId, ...(undo !== undefined ? { undo } : {}) }, (m) => (m.type === "detached" && m.session === sessionId) || m.type === "sessions", opts);
-                return { available: true, ok: true, action, sessionId };
+                await sendGentleServerFrame({ type: "close", session: sessionId, ...(undo !== undefined ? { undo } : {}) }, (m) => (m.type === "detached" && m.session === sessionId) || m.type === "sessions", opts, { onHello });
+                return { available: true, ok: true, action, sessionId, ...capsField() };
+            }
+            case "details": {
+                if (redact) {
+                    return {
+                        available: true,
+                        ok: false,
+                        action,
+                        ...(typeof req.sessionId === "string" ? { sessionId: req.sessionId.slice(0, 256) } : {}),
+                        error: "session details disabled while redactContent is enabled",
+                    };
+                }
+                const sessionId = validateSessionId(req.sessionId);
+                const subagent = validateSubagentId(req.subagentId);
+                const reqId = `rp-${crypto.randomBytes(6).toString("hex")}`;
+                const res = await sendGentleServerFrame({
+                    type: "request",
+                    session: sessionId,
+                    id: reqId,
+                    command: {
+                        type: "get_session_details",
+                        ...(subagent ? { subagent } : {}),
+                    },
+                }, (m) => (m.type === "response" || m.type === "session_details") && (m.id === reqId || m.requestId === reqId), opts, { onHello });
+                if (res.success === false || res.ok === false) {
+                    return {
+                        available: true,
+                        ok: false,
+                        action,
+                        sessionId,
+                        error: String(res.error ?? "get_session_details failed").slice(0, 500),
+                        ...capsField(),
+                    };
+                }
+                const payload = res.data && typeof res.data === "object" ? res.data : res;
+                return {
+                    available: true,
+                    ok: true,
+                    action,
+                    sessionId,
+                    details: mapSessionDetails(payload),
+                    ...capsField(),
+                };
+            }
+            case "get_close_asleep":
+            case "set_close_asleep": {
+                const reqId = `rp-${crypto.randomBytes(6).toString("hex")}`;
+                const seconds = action === "set_close_asleep" ? validateCloseAsleepSeconds(req.seconds) : undefined;
+                const res = await sendGentleServerFrame({ type: "close_asleep", id: reqId, ...(seconds !== undefined ? { seconds } : {}) }, (m) => m.type === "close_asleep" && (m.id === reqId || m.id === undefined), opts, { onHello });
+                const closeAsleepSeconds = typeof res.seconds === "number" && Number.isInteger(res.seconds) && res.seconds >= 0 && res.seconds <= 604_800
+                    ? res.seconds
+                    : seconds ?? null;
+                return {
+                    available: true,
+                    ok: true,
+                    action,
+                    closeAsleepSeconds,
+                    ...capsField(),
+                };
+            }
+            case "hold": {
+                const sessionId = validateSessionId(req.sessionId);
+                await sendGentleServerFrame({ type: "hold", session: sessionId }, (m) => (m.type === "held" && (!m.session || m.session === sessionId)) || m.type === "sessions" || m.type === "ack", opts, { onHello, settleQuietMs: 150 });
+                return { available: true, ok: true, action, sessionId, ...capsField() };
+            }
+            case "restart_if_idle": {
+                const sessionId = validateSessionId(req.sessionId);
+                // Resolve cwd and sessionFile strictly server-side from `list` (never trusting client-supplied paths).
+                const listed = await sendGentleServerFrame({ type: "list" }, (m) => m.type === "sessions", opts, { onHello });
+                const rawSessions = Array.isArray(listed.sessions) ? listed.sessions : [];
+                const match = rawSessions.find((s) => s && typeof s.id === "string" && s.id === sessionId);
+                if (!match || typeof match.cwd !== "string" || !match.cwd.trim()) {
+                    return {
+                        available: true,
+                        ok: false,
+                        action,
+                        sessionId,
+                        error: "session not found or missing cwd",
+                        ...capsField(),
+                    };
+                }
+                const safeCwd = resolveWithinRoots(opts.cfg, match.cwd);
+                const resume = typeof match.sessionFile === "string" && match.sessionFile.trim() ? match.sessionFile.trim() : undefined;
+                await sendGentleServerFrame({
+                    type: "restart",
+                    session: sessionId,
+                    cwd: safeCwd,
+                    ...(resume ? { resume } : {}),
+                    ifIdle: true,
+                }, (m) => (m.type === "restarted" && (!m.session || m.session === sessionId)) ||
+                    (m.type === "snapshot" && m.session === sessionId) ||
+                    m.type === "sessions", opts, { onHello });
+                return { available: true, ok: true, action, sessionId, ...capsField() };
             }
             default:
                 throw new HostError("bad_request", `unsupported gentle_sessions action: ${String(action)}`);

@@ -147,16 +147,19 @@ export function parseHerdrAgentList(stdout) {
         }
         const cwd = pick(item, ["foreground_cwd", "cwd"]) ?? process.cwd();
         const rawStatus = pick(item, ["agent_status", "status"]);
+        const mappedStatus = mapHerdrAgentStatus(rawStatus);
+        const rawError = mappedStatus === "error" ? pick(item, ["error_message", "error", "status_detail", "status_message"]) : null;
         out.push({
             agent,
             sessionId,
-            status: mapHerdrAgentStatus(rawStatus),
+            status: mappedStatus,
             cwd,
             paneId,
             tabId: pick(item, ["tab_id", "tabId"]),
             workspaceId: pick(item, ["workspace_id", "workspaceId"]),
             title,
             stateChangeSeq: typeof item.state_change_seq === "number" ? item.state_change_seq : 0,
+            ...(rawError ? { errorDetail: rawError } : {}),
         });
     }
     return out;

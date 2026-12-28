@@ -60,16 +60,32 @@ function createMockStdio(responder: (frame: Record<string, any>, emit: (obj: Rec
 }
 
 describe("gentle-shell-server host bridge", () => {
-  it("lists hibernated sessions, wakes a hibernated session, and filters closed sessions", async () => {
+  it("lists hibernated and recently closed sessions with enriched metadata and hello capabilities, and wakes/undoes via attach", async () => {
     const root = makeTmp("rp-gs-root-");
     const cfg = normalizeHostConfig({ roots: [root] });
     const mock = createMockStdio((frame, emit) => {
+      emit({
+        type: "hello",
+        capabilities: { closeUndo: true, closeAsleep: true, holdsAsleep: true, restartIfIdle: true },
+      });
       if (frame.type === "list") {
         emit({
           type: "sessions",
           sessions: [
-            { id: "s1", title: "RemotePi", cwd: root, state: "idle", hibernated: true },
-            { id: "s2", title: "Closed one", cwd: root, closed: true },
+            {
+              id: "s1",
+              title: "RemotePi",
+              cwd: root,
+              state: "idle",
+              hibernated: true,
+              todo: { done: 2, doing: 1, blocked: 0, total: 5, now: "Run tests" },
+              question: { id: "q1", method: "ask_user_choice", title: "Ship now?" },
+              subagents: {
+                shown: [{ id: "sub1", name: "Builder", agent: "build", state: "running", task: "Compile" }],
+                more: 1,
+              },
+            },
+            { id: "s2", title: "Closed one", cwd: root, closed: true, failed: "Exited with 1" },
           ],
         });
       } else if (frame.type === "attach") {
@@ -83,15 +99,149 @@ describe("gentle-shell-server host bridge", () => {
     );
     expect(listed.available).toBe(true);
     expect(listed.ok).toBe(true);
-    expect(listed.sessions).toHaveLength(1);
-    expect(listed.sessions?.[0]).toMatchObject({ id: "s1", hibernated: true });
+    expect(listed.capabilities).toEqual({
+      closeUndo: true,
+      closeAsleep: true,
+      holdsAsleep: true,
+      restartIfIdle: true,
+    });
+    expect(listed.sessions).toHaveLength(2);
+    expect(listed.sessions?.[0]).toMatchObject({
+      id: "s1",
+      hibernated: true,
+      closed: false,
+      todo: { done: 2, doing: 1, blocked: 0, total: 5, now: "Run tests" },
+      question: { id: "q1", method: "ask_user_choice", title: "Ship now?" },
+      subagents: { shown: [{ id: "sub1", name: "Builder", agent: "build", state: "running", task: "Compile" }], more: 1 },
+    });
+    expect(listed.sessions?.[1]).toMatchObject({ id: "s2", closed: true, failed: "Exited with 1" });
     expect(mock.wasKilled()).toBe(true);
 
     const woken = await handleHostGentleSessions(
       { machineId: "m1", action: "wake", sessionId: "s1" },
       { cfg, spawnStdio: mock.spawnStdio },
     );
-    expect(woken).toEqual({ available: true, ok: true, action: "wake", sessionId: "s1" });
+    expect(woken).toMatchObject({ available: true, ok: true, action: "wake", sessionId: "s1" });
+
+    const undone = await handleHostGentleSessions(
+      { machineId: "m1", action: "undo", sessionId: "s2" },
+      { cfg, spawnStdio: mock.spawnStdio },
+    );
+    expect(undone).toMatchObject({ available: true, ok: true, action: "undo", sessionId: "s2" });
+    expect(mock.sent[mock.sent.length - 1]).toEqual({ type: "attach", session: "s2" });
+  });
+
+  it("supports wake-free details (redaction-gated), close_asleep, hold, and server-resolved restart_if_idle", async () => {
+    const root = makeTmp("rp-gs-v139-root-");
+    const outside = makeTmp("rp-gs-v139-outside-");
+    const repo = path.join(root, "repo");
+    fs.mkdirSync(repo, { recursive: true });
+    const cfg = normalizeHostConfig({ roots: [root] });
+
+    const mock = createMockStdio((frame, emit) => {
+      if (frame.type === "request" && frame.command?.type === "get_session_details") {
+        emit({
+          type: "response",
+          id: frame.id,
+          success: true,
+          data: {
+            asked: "Fix the build",
+            said: "All tests pass now.",
+            todo: { done: 1, doing: 0, blocked: 0, total: 1, now: null },
+            subagent: frame.command.subagent ? { id: frame.command.subagent, state: "done" } : undefined,
+          },
+        });
+      } else if (frame.type === "close_asleep") {
+        emit({ type: "close_asleep", id: frame.id, seconds: frame.seconds ?? 7200 });
+      } else if (frame.type === "hold") {
+        emit({ type: "held", session: frame.session });
+      } else if (frame.type === "list") {
+        emit({
+          type: "sessions",
+          sessions: [
+            { id: "s-idle", title: "Idle", cwd: repo, sessionFile: "/tmp/session-1.jsonl", state: "idle" },
+            { id: "s-escape", title: "Escape", cwd: outside, state: "idle" },
+          ],
+        });
+      } else if (frame.type === "restart") {
+        emit({ type: "restarted", session: frame.session });
+      }
+    });
+
+    // Wake-free details (never sends attach)
+    const det = await handleHostGentleSessions(
+      { machineId: "m1", action: "details", sessionId: "s-idle", subagentId: "sub-9" },
+      { cfg, spawnStdio: mock.spawnStdio },
+    );
+    expect(det.ok).toBe(true);
+    expect(det.details).toMatchObject({ asked: "Fix the build", said: "All tests pass now.", subagent: { id: "sub-9" } });
+    expect(mock.sent[0]).toMatchObject({
+      type: "request",
+      session: "s-idle",
+      command: { type: "get_session_details", subagent: "sub-9" },
+    });
+
+    // Redact content refuses details without spawning
+    const sentBefore = mock.sent.length;
+    const redactedDet = await handleHostGentleSessions(
+      { machineId: "m1", action: "details", sessionId: "s-idle" },
+      { cfg, redactContent: true, spawnStdio: mock.spawnStdio },
+    );
+    expect(redactedDet.ok).toBe(false);
+    expect(mock.sent.length).toBe(sentBefore);
+
+    // get_close_asleep / set_close_asleep + validation
+    const gotClose = await handleHostGentleSessions(
+      { machineId: "m1", action: "get_close_asleep" },
+      { cfg, spawnStdio: mock.spawnStdio },
+    );
+    expect(gotClose.ok).toBe(true);
+    expect(gotClose.closeAsleepSeconds).toBe(7200);
+
+    const setClose = await handleHostGentleSessions(
+      { machineId: "m1", action: "set_close_asleep", seconds: 3600 },
+      { cfg, spawnStdio: mock.spawnStdio },
+    );
+    expect(setClose.ok).toBe(true);
+    expect(setClose.closeAsleepSeconds).toBe(3600);
+
+    await expect(
+      handleHostGentleSessions(
+        { machineId: "m1", action: "set_close_asleep", seconds: 604_801 },
+        { cfg, spawnStdio: mock.spawnStdio },
+      ),
+    ).rejects.toThrow(HostError);
+
+    // hold
+    const held = await handleHostGentleSessions(
+      { machineId: "m1", action: "hold", sessionId: "s-idle" },
+      { cfg, spawnStdio: mock.spawnStdio },
+    );
+    expect(held.ok).toBe(true);
+    expect(mock.sent[mock.sent.length - 1]).toEqual({ type: "hold", session: "s-idle" });
+
+    // restart_if_idle ignores client-supplied cwd/resume and resolves server-side
+    const restarted = await handleHostGentleSessions(
+      { machineId: "m1", action: "restart_if_idle", sessionId: "s-idle", cwd: outside, resume: "/etc/passwd" },
+      { cfg, spawnStdio: mock.spawnStdio },
+    );
+    expect(restarted.ok).toBe(true);
+    const restartFrame = mock.sent[mock.sent.length - 1];
+    expect(restartFrame).toEqual({
+      type: "restart",
+      session: "s-idle",
+      cwd: fs.realpathSync(repo),
+      resume: "/tmp/session-1.jsonl",
+      ifIdle: true,
+    });
+
+    // Rejects session whose server-side cwd escapes configured roots
+    await expect(
+      handleHostGentleSessions(
+        { machineId: "m1", action: "restart_if_idle", sessionId: "s-escape" },
+        { cfg, spawnStdio: mock.spawnStdio },
+      ),
+    ).rejects.toThrow(HostError);
   });
 
   it("returns available:false cleanly when gentle-shell-server binary is missing", async () => {

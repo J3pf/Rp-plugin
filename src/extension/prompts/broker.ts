@@ -1,5 +1,5 @@
 // "First answer wins": terminal dialog vs. phone answer (PLAN §8.2).
-import { newId, type Answer, type Danger, type PromptCategory, type PromptKind, type PromptOpen, type PromptOption, type PromptQuestion, type ResolvedBy } from "../../shared/protocol.ts";
+import { newId, type Answer, type Danger, type PromptCategory, type PromptContext, type PromptKind, type PromptOpen, type PromptOption, type PromptQuestion, type ResolvedBy } from "../../shared/protocol.ts";
 import type { Classification, Classifier } from "./classify.ts";
 import { GATE_TOOL_SOURCES } from "./gate.ts";
 import type { HerdrBlocker } from "../herdr.ts";
@@ -19,6 +19,7 @@ export interface AdapterPromptSpec {
   kind: PromptKind;
   title: string;
   message?: string;
+  context?: PromptContext | null;
   options?: PromptOption[];
   allowFreeText?: boolean;
   questions?: PromptQuestion[];
@@ -174,6 +175,7 @@ export class Broker {
       category: spec.category ?? "question",
       title: redact ? "[redacted]" : spec.title,
       message: redact && spec.message ? "[redacted]" : spec.message,
+      ...(!redact && spec.context ? { context: spec.context } : {}),
       options: sanitizeOptions(spec.options),
       allowFreeText: !!spec.allowFreeText,
       placeholder: null,

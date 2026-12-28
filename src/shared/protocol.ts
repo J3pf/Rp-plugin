@@ -91,6 +91,8 @@ export type AgentControlAction =
   | "cancel_subagent"
   | "apply_profile"
   | "clear_profile"
+  | "get_profile_editor"
+  | "save_profile"
   | "list_sessions"
   | "switch_session"
   | "list_jobs"
@@ -112,6 +114,12 @@ export type AgentControlAction =
   | "set_agy_mode"
   | "rename_session"
   | "compact_conversations";
+
+export interface GentleProfileDraft {
+  config: Record<string, unknown>;
+  orchestratorMode?: string | null;
+  controlledEngineering?: boolean | null;
+}
 
 export type AgyEffortLevel = "none" | "low" | "medium" | "high" | "xhigh" | "max";
 export type AgyExecutionMode = "default" | "accept-edits" | "auto" | "plan";
@@ -138,6 +146,8 @@ export interface AgentControlRequestBody {
   taskId?: string;
   profile?: string;
   profileMode?: GentleProfileMode;
+  profileDraft?: GentleProfileDraft;
+  profileBase?: Record<string, unknown> | null;
   confirmation?: string;
   sessionScope?: GentleSessionsScope;
   sessionId?: string;
@@ -344,11 +354,46 @@ export interface AgentModelInfo {
   id: string;
   name: string;
   reasoning?: boolean;
+  thinkingLevelMap?: Record<string, string> | null;
   inputCost?: number;
   outputCost?: number;
   cacheReadCost?: number;
   cacheWriteCost?: number;
   active?: boolean;
+}
+
+export interface GentleProfileBinding {
+  session?: string | null;
+  default?: string | null;
+  repo?: string | null;
+  effective?: string | null;
+  source?: string | null;
+}
+
+export interface GentleAgentDefinition {
+  name: string;
+  role?: string | null;
+  description?: string | null;
+  job?: string | null;
+  defaultModel?: string | null;
+  defaultThinking?: string | null;
+}
+
+export interface GentleProfileEditorState {
+  canEdit: boolean;
+  profiles: Record<string, unknown>;
+  workflow?: unknown;
+  active?: string | null;
+  binding?: GentleProfileBinding | null;
+  agentDefinitions?: GentleAgentDefinition[];
+  models?: AgentModelInfo[];
+  revision?: string | null;
+}
+
+export interface GentleProfileSaveResult {
+  profile?: string;
+  status: "saved" | "stale" | "not_saved";
+  notes?: GentleProfileNote[];
 }
 
 export interface AgentModelsState {
@@ -377,6 +422,8 @@ export interface AgentControlResultBody {
   cancelled?: GentleSubagentCancelResult;
   profiles?: GentleProfilesState;
   profileResult?: GentleProfileApplyResult;
+  profileEditor?: GentleProfileEditorState;
+  profileSave?: GentleProfileSaveResult;
   sessions?: GentleSessionsState;
   jobs?: GentleJobsState;
   jobOutput?: GentleJobOutput;
@@ -508,6 +555,14 @@ export interface PromptQuestion {
   options: PromptOption[];
 }
 
+export interface PromptContext {
+  happening?: string | null;
+  done?: string | null;
+  risk?: string | null;
+  recommendation?: string | null;
+  ifUnanswered?: string | null;
+}
+
 export interface PromptOpen {
   promptId: string;
   agentId: string;
@@ -515,6 +570,7 @@ export interface PromptOpen {
   category: PromptCategory;
   title: string;
   message?: string;
+  context?: PromptContext | null;
   options?: PromptOption[];
   allowFreeText?: boolean;
   placeholder?: string | null;
@@ -584,6 +640,30 @@ export interface AgentClosedBody {
   reason: AgentClosedReason;
 }
 
+export interface AgentSubagentSummary {
+  taskId: string;
+  agent: string;
+  label?: string | null;
+  status: string;
+  startedAt?: number | null;
+  endedAt?: number | null;
+}
+
+export interface AgentHistoryEarlierRequestBody {
+  reqId: string;
+  deviceId?: string;
+  beforeCursor: string;
+  limit?: number;
+}
+
+export interface AgentHistoryEarlierResultBody {
+  reqId: string;
+  entries: Array<{ eid: string; kind: string; at: number; msg: unknown }>;
+  historyBefore?: string | null;
+  hasMore: boolean;
+  error?: string;
+}
+
 export interface AgentHelloBody {
   agentId: string;
   kind: string;
@@ -606,6 +686,7 @@ export interface AgentHelloBody {
   model: { provider: string; id: string } | null;
   thinking: string | null;
   status: AgentStatus;
+  lastError?: string | null;
   openPrompts: PromptOpen[];
   todos?: { tasks: TodoTask[] } | null;
   subagents?: SubagentUpdateEvent[];
@@ -643,6 +724,10 @@ export interface AgentSummary {
   contextPercent?: number | null;
   devPorts?: DevPort[];
   progress?: number | null;
+  lastError?: string | null;
+  lastSeq?: number | null;
+  lastDoneSeq?: number | null;
+  subagentSummaries?: AgentSubagentSummary[];
   caps?: string[];
 }
 
@@ -684,6 +769,7 @@ export interface QuotaWindow {
   burnPctPerHour?: number | null;
   paceStatus?: QuotaPaceStatus | null;
   runsOutInSec?: number | null;
+  unlimited?: boolean;
 }
 
 export interface MachineQuota {
@@ -765,13 +851,54 @@ export interface HostFileExportResult {
   sha256: string;
 }
 
-export type HostGentleSessionsAction = "list" | "wake" | "hibernate" | "close";
+export type HostGentleSessionsAction =
+  | "list"
+  | "wake"
+  | "hibernate"
+  | "close"
+  | "undo"
+  | "details"
+  | "get_close_asleep"
+  | "set_close_asleep"
+  | "hold"
+  | "restart_if_idle";
 
 export interface HostGentleSessionsRequest {
   machineId: string;
   action: HostGentleSessionsAction;
   sessionId?: string;
   undoSeconds?: number;
+  seconds?: number;
+  subagentId?: string;
+  cwd?: string;
+  resume?: string;
+}
+
+export interface HostGentleSessionTodo {
+  done: number;
+  doing: number;
+  blocked: number;
+  total: number;
+  now?: string | null;
+}
+
+export interface HostGentleSessionQuestion {
+  id: string;
+  method: string;
+  title: string;
+}
+
+export interface HostGentleSessionSubagent {
+  id: string;
+  name: string;
+  agent: string;
+  state: string;
+  task?: string | null;
+}
+
+export interface HostGentleSessionSubagents {
+  shown: HostGentleSessionSubagent[];
+  more: number;
 }
 
 export interface HostGentleSessionItem {
@@ -783,7 +910,31 @@ export interface HostGentleSessionItem {
   error?: string | null;
   hibernated?: boolean;
   restored?: boolean;
+  closed?: boolean;
+  failed?: string | null;
+  todo?: HostGentleSessionTodo | null;
+  question?: HostGentleSessionQuestion | null;
+  subagents?: HostGentleSessionSubagents | null;
   sessionFile?: string | null;
+}
+
+export interface HostGentleSessionDetails {
+  asked?: string | null;
+  did?: unknown;
+  said?: string | null;
+  context?: unknown;
+  todo?: HostGentleSessionTodo | null;
+  subagents?: HostGentleSessionSubagents | null;
+  question?: HostGentleSessionQuestion | null;
+  dialog?: unknown;
+  subagent?: unknown;
+}
+
+export interface HostGentleSessionsCapabilities {
+  closeUndo?: boolean;
+  closeAsleep?: boolean;
+  holdsAsleep?: boolean;
+  restartIfIdle?: boolean;
 }
 
 export interface HostGentleSessionsResult {
@@ -792,6 +943,9 @@ export interface HostGentleSessionsResult {
   action: HostGentleSessionsAction;
   sessions?: HostGentleSessionItem[];
   sessionId?: string;
+  details?: HostGentleSessionDetails | null;
+  closeAsleepSeconds?: number | null;
+  capabilities?: HostGentleSessionsCapabilities;
   error?: string;
 }
 

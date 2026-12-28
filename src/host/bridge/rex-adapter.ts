@@ -557,6 +557,7 @@ export class RexAdapter implements MultiplexerAdapter {
         stateChangeSeq: mapped.stateChangeSeq,
         ...(devPorts.length > 0 ? { devPorts } : {}),
         ...(mapped.progress !== null ? { progress: mapped.progress } : {}),
+        ...(mapped.status === "error" && mapped.title ? { errorDetail: mapped.title } : {}),
       } satisfies HerdrDiscoveredAgent;
     });
 

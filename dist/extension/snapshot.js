@@ -3,6 +3,9 @@ import { LIMITS, normalizeContentBlock, normalizeMessage, truncateJsonValue } fr
 import { toEpochMs, truncateBytes } from "../shared/util.js";
 export const SNAPSHOT_LIMIT = 200;
 export const MAX_SNAPSHOT_BYTES = 220 * 1024;
+export const EARLIER_HISTORY_LIMIT = 50;
+export const MAX_EARLIER_HISTORY_LIMIT = 200;
+export const MAX_EARLIER_HISTORY_BYTES = 180_000;
 function at(entry) {
     const t = entry?.timestamp;
     if (typeof t === "number")
@@ -108,7 +111,62 @@ export function buildSnapshotEntries(branch, redact, maxBytes = MAX_SNAPSHOT_BYT
         totalBytes += extra;
     }
     picked.reverse();
-    return { entries: picked, truncated };
+    const historyBefore = truncated && picked.length > 0 && picked[0].eid ? picked[0].eid.slice(0, 256) : null;
+    return { entries: picked, truncated, historyBefore };
+}
+/**
+ * Stateless backward pager over Pi's `getBranch()` entries strictly before `beforeCursor` (`eid`).
+ * Preserves pre-compaction turns, honors `redact`, and caps count (<=200) and serialized bytes (<=180 KB).
+ */
+export function buildEarlierHistoryEntries(branch, beforeCursor, redact, limit = EARLIER_HISTORY_LIMIT, maxBytes = MAX_EARLIER_HISTORY_BYTES, opts) {
+    const cursor = typeof beforeCursor === "string" ? beforeCursor.trim() : "";
+    if (!cursor || !Array.isArray(branch) || branch.length === 0) {
+        return { entries: [], historyBefore: null, hasMore: false };
+    }
+    const cursorIdx = branch.findIndex((entry) => entry && typeof entry === "object" && String(entry.id ?? "") === cursor);
+    if (cursorIdx <= 0) {
+        return { entries: [], historyBefore: null, hasMore: false };
+    }
+    const maxItems = Math.min(MAX_EARLIER_HISTORY_LIMIT, Math.max(1, typeof limit === "number" && Number.isFinite(limit) ? Math.floor(limit) : EARLIER_HISTORY_LIMIT));
+    const byteBudget = Math.min(MAX_EARLIER_HISTORY_BYTES, Math.max(2048, maxBytes));
+    const picked = [];
+    let hasMore = false;
+    let totalBytes = 2; // []
+    for (let i = cursorIdx - 1; i >= 0; i--) {
+        const s = toSnapshotEntry(branch[i], redact, opts);
+        if (!s)
+            continue;
+        if (picked.length >= maxItems) {
+            hasMore = true;
+            break;
+        }
+        const serializedBytes = Buffer.byteLength(JSON.stringify(s), "utf8");
+        const extra = serializedBytes + (picked.length > 0 ? 1 : 0);
+        if (totalBytes + extra > byteBudget) {
+            if (picked.length === 0) {
+                const msgBudget = Math.max(512, byteBudget - 512);
+                const bounded = { ...s, msg: truncateJsonValue(s.msg, msgBudget).value };
+                if (totalBytes + Buffer.byteLength(JSON.stringify(bounded), "utf8") <= byteBudget) {
+                    picked.push(bounded);
+                }
+                for (let j = i - 1; j >= 0; j--) {
+                    if (toSnapshotEntry(branch[j], redact, opts)) {
+                        hasMore = true;
+                        break;
+                    }
+                }
+            }
+            else {
+                hasMore = true;
+            }
+            break;
+        }
+        picked.push(s);
+        totalBytes += extra;
+    }
+    picked.reverse();
+    const historyBefore = hasMore && picked.length > 0 && picked[0].eid ? picked[0].eid.slice(0, 256) : null;
+    return { entries: picked, historyBefore, hasMore: hasMore && historyBefore !== null };
 }
 /** Collect all toolCall/toolResult IDs present in a snapshot so subagent replay knows which finished tasks remain visible. */
 export function collectSnapshotToolCallIds(entries) {

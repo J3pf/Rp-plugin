@@ -44,7 +44,7 @@ export class StatusTracker {
 
   private push(): void {
     const status = this.current;
-    const detail = status === "working" ? this.detail : undefined;
+    const detail = status === "working" || status === "error" ? this.detail : undefined;
     if (this.last && this.last.status === status && this.last.detail === detail) {
       this.clearDetailTimer();
       return;
@@ -87,6 +87,12 @@ export class StatusTracker {
   working(detail?: string): void {
     this.compacting = false;
     this.base = "working";
+    this.detail = detail;
+    this.push();
+  }
+  error(detail?: string): void {
+    this.compacting = false;
+    this.base = "error";
     this.detail = detail;
     this.push();
   }

@@ -9,10 +9,12 @@ import type { SubagentUpdateEvent, TodoTask } from "../../shared/protocol.ts";
 import { truncateBytes } from "../../shared/util.ts";
 import type { PendingAgyAskQuestion } from "./agy-ask-question.ts";
 import type { ContextUsageInfo } from "./agy-paths.ts";
+import type { EarlierHistoryPage } from "./earlier-history.ts";
 
 export interface TranscriptReaderSnapshot {
   entries: SnapshotEntry[];
   truncated: boolean;
+  historyBefore?: string | null;
   events: Record<string, unknown>[];
 }
 
@@ -44,6 +46,7 @@ export interface AgentTranscriptReader {
   getPendingAskQuestion?(): PendingAgyAskQuestion | null;
   getConversationBrainDir?(): string | null;
   attachUploadedMedia?(eid: string, filePath: string, ref: ImageRef): Record<string, unknown> | null;
+  readEarlierHistory?(beforeCursor: string, limit?: number, maxBytes?: number): EarlierHistoryPage;
 }
 
 export function compactSnapshotEntry(entry: SnapshotEntry, isRecent: boolean): SnapshotEntry {

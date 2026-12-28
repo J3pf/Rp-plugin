@@ -25,6 +25,7 @@ import {
   type TranscriptMediaOptions,
   type TranscriptReaderSnapshot,
 } from "./bridge/transcript-reader.ts";
+import { readEarlierTranscriptPage, type EarlierHistoryPage } from "./bridge/earlier-history.ts";
 
 interface CodexTranscriptRecord {
   timestamp?: string | number;
@@ -287,6 +288,8 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
   private lastTimestampMs = 0;
   private lastCompactionAt = 0;
   private entries: SnapshotEntry[] = [];
+  private entryByteOffsets = new Map<string, number>();
+  private hadEarlierBytesOnDisk = false;
   private pendingTools = new Map<string, PendingCodexTool>();
   private lastTopic: string | null = null;
   private lastModel: string | null = null;
@@ -361,8 +364,30 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
 
   readSnapshot(): TranscriptReaderSnapshot {
     const events = this.pollNewEvents();
-    const { entries, truncated } = buildBoundedTranscriptSnapshot(this.entries, SNAPSHOT_LIMIT, MAX_SNAPSHOT_BYTES);
-    return { entries, truncated, events };
+    const { entries, truncated: snapTruncated } = buildBoundedTranscriptSnapshot(this.entries, SNAPSHOT_LIMIT, MAX_SNAPSHOT_BYTES);
+    const oldestEid = entries[0]?.eid ?? null;
+    const oldestByte = oldestEid ? this.entryByteOffsets.get(oldestEid) : undefined;
+    const hasEarlierOnDisk = this.hadEarlierBytesOnDisk && (oldestByte === undefined || oldestByte > 0);
+    const truncated = snapTruncated || hasEarlierOnDisk;
+    const historyBefore =
+      truncated && oldestEid
+        ? oldestByte !== undefined && oldestByte > 0
+          ? `off:${oldestByte}`
+          : oldestEid
+        : null;
+    return { entries, truncated, historyBefore, events };
+  }
+
+  /** Stateless backward page reader on this confined Codex transcript file; never mutates live reader state. */
+  readEarlierHistory(beforeCursor: string, limit?: number, maxBytes?: number): EarlierHistoryPage {
+    return readEarlierTranscriptPage({
+      transcriptPath: this.transcriptPath,
+      format: "codex",
+      beforeCursor,
+      limit,
+      maxBytes,
+      redact: this.redact(),
+    });
   }
 
   pollNewEvents(): Record<string, unknown>[] {
@@ -373,12 +398,15 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
     if (chunk.reset) {
       this.resetState();
     }
+    if (chunk.skippedLeadingBytes) {
+      this.hadEarlierBytesOnDisk = true;
+    }
     this.offset = chunk.nextOffset;
     this.remainder = chunk.nextRemainder;
 
     if (chunk.lines.length > 0) {
-      for (const rawLine of chunk.lines) {
-        const line = rawLine.trim();
+      for (let li = 0; li < chunk.lines.length; li++) {
+        const line = chunk.lines[li]!.trim();
         if (!line.startsWith("{")) continue;
         let rec: CodexTranscriptRecord;
         try {
@@ -388,10 +416,20 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
         }
         if (!rec || typeof rec !== "object") continue;
         const idx = this.lineIndex++;
+        const beforeEntriesLen = this.entries.length;
         this.processRecord(rec, idx, liveEvents);
+        const lineByteStart = chunk.lineByteStarts[li];
+        if (typeof lineByteStart === "number") {
+          for (let ei = beforeEntriesLen; ei < this.entries.length; ei++) {
+            this.entryByteOffsets.set(this.entries[ei]!.eid, lineByteStart);
+          }
+        }
       }
 
       if (this.entries.length > SNAPSHOT_LIMIT * 2) {
+        this.hadEarlierBytesOnDisk = true;
+        const dropped = this.entries.slice(0, this.entries.length - SNAPSHOT_LIMIT - 20);
+        for (const d of dropped) this.entryByteOffsets.delete(d.eid);
         this.entries = this.entries.slice(this.entries.length - SNAPSHOT_LIMIT - 20);
       }
     }
@@ -403,6 +441,8 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
     this.lineIndex = 0;
     this.lastTimestampMs = 0;
     this.entries = [];
+    this.entryByteOffsets.clear();
+    this.hadEarlierBytesOnDisk = false;
     this.pendingTools.clear();
     this.lastTopic = null;
     this.lastModel = null;

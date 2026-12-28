@@ -166,6 +166,8 @@ export function mapPiquotaJsonToMachineQuotas(raw) {
                 const burnPctPerHour = parseOptFinitePositive(w.recentBurnPctPerHour);
                 const paceStatus = parsePaceStatus(w.pace);
                 const runsOutInSec = parseRunsOutInSec(w.pace);
+                const note = parseOptStr(w.note);
+                const unlimited = w.unlimited === true || (typeof note === "string" && note.trim().toLowerCase() === "unlimited");
                 const win = {
                     id: String(w.id),
                     label: parseOptStr(w.label),
@@ -173,7 +175,7 @@ export function mapPiquotaJsonToMachineQuotas(raw) {
                     remainingPercent,
                     resetsAt: parseOptStr(w.resetsAt),
                     resetsInSec: parseOptInt(w.resetsInSec),
-                    note: parseOptStr(w.note),
+                    note,
                 };
                 if (sparkline !== null)
                     win.sparkline = sparkline;
@@ -183,6 +185,8 @@ export function mapPiquotaJsonToMachineQuotas(raw) {
                     win.paceStatus = paceStatus;
                 if (runsOutInSec !== null)
                     win.runsOutInSec = runsOutInSec;
+                if (unlimited)
+                    win.unlimited = true;
                 windows.push(win);
             }
         }

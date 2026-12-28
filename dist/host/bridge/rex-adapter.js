@@ -447,6 +447,7 @@ export class RexAdapter {
                 stateChangeSeq: mapped.stateChangeSeq,
                 ...(devPorts.length > 0 ? { devPorts } : {}),
                 ...(mapped.progress !== null ? { progress: mapped.progress } : {}),
+                ...(mapped.status === "error" && mapped.title ? { errorDetail: mapped.title } : {}),
             };
         });
         const discovered = inspected.filter((item) => item !== null);

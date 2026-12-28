@@ -1,9 +1,10 @@
 // Relay → plugin message routing (PLAN §9).
-import type { AgentControlRequestBody, Envelope, UserMessageBody, WelcomeBody, Answer } from "../shared/protocol.ts";
+import type { AgentControlRequestBody, AgentHistoryEarlierRequestBody, Envelope, UserMessageBody, WelcomeBody, Answer } from "../shared/protocol.ts";
 
 export interface InboundHandlers {
   userMessage(body: UserMessageBody): void;
   agentControl?(body: AgentControlRequestBody): void;
+  agentHistoryEarlier?(body: AgentHistoryEarlierRequestBody): void;
   abort(): void;
   promptAnswer(promptId: string, answer: Answer, deviceId?: string): void;
   promptCancel(promptId: string): void;
@@ -21,6 +22,10 @@ export function routeInbound(env: Envelope, h: InboundHandlers): boolean {
     case "agent.control":
       if (typeof d.reqId !== "string" || typeof d.action !== "string") return false;
       h.agentControl?.(d as AgentControlRequestBody);
+      return true;
+    case "agent.history.earlier":
+      if (typeof d.reqId !== "string" || typeof d.beforeCursor !== "string" || !d.beforeCursor) return false;
+      h.agentHistoryEarlier?.(d as AgentHistoryEarlierRequestBody);
       return true;
     case "agent.abort":
       h.abort();

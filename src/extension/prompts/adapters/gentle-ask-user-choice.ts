@@ -3,8 +3,34 @@
 //   result : { value, label, index /* 1-based */ } | { customResponse } | undefined (cancelled)
 // gentle-pi 5.0.0 keeps both shapes and flips the free-text default: the "Type your answer" row is
 // offered unless `allowCustomResponse` is false (4.x required true). `caps.freeTextByDefault` carries that.
+import type { PromptContext } from "../../../shared/protocol.ts";
 import { parseOptionIndex } from "../broker.ts";
 import { DEFAULT_ADAPTER_CAPS, type AdapterCaps, type CustomDialogAdapter } from "./types.ts";
+
+const MAX_PROMPT_CONTEXT_FIELD_CHARS = 500;
+
+export function extractPromptContext(raw: unknown): PromptContext | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const clip = (val: unknown): string | undefined => {
+    if (typeof val !== "string") return undefined;
+    const trimmed = val.trim();
+    return trimmed ? trimmed.slice(0, MAX_PROMPT_CONTEXT_FIELD_CHARS) : undefined;
+  };
+  const happening = clip(obj.happening);
+  const done = clip(obj.done);
+  const risk = clip(obj.risk);
+  const recommendation = clip(obj.recommendation);
+  const ifUnanswered = clip(obj.ifUnanswered ?? obj.if_unanswered);
+  if (!happening && !done && !risk && !recommendation && !ifUnanswered) return undefined;
+  return {
+    ...(happening ? { happening } : {}),
+    ...(done ? { done } : {}),
+    ...(risk ? { risk } : {}),
+    ...(recommendation ? { recommendation } : {}),
+    ...(ifUnanswered ? { ifUnanswered } : {}),
+  };
+}
 
 interface ChoiceOption {
   label: string;
@@ -15,6 +41,7 @@ interface ChoiceArgs {
   question: string;
   options: ChoiceOption[];
   allowCustomResponse?: boolean;
+  context?: unknown;
 }
 
 /** Mirrors the default the loaded gentle-pi applies for the free-text row. */
@@ -37,9 +64,11 @@ export const gentleAskUserChoice: CustomDialogAdapter = {
   },
   toPrompt(args, caps: AdapterCaps = DEFAULT_ADAPTER_CAPS) {
     const a = args as ChoiceArgs;
+    const context = extractPromptContext(a.context);
     return {
       kind: "select",
       title: a.question,
+      ...(context ? { context } : {}),
       options: a.options.map((o, i) => ({ id: String(i), label: o.label, description: o.description })),
       allowFreeText: freeTextAllowed(a, caps),
       source: { extension: "gentle-pi", tool: "ask_user_choice", subagent: false },

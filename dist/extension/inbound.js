@@ -11,6 +11,11 @@ export function routeInbound(env, h) {
                 return false;
             h.agentControl?.(d);
             return true;
+        case "agent.history.earlier":
+            if (typeof d.reqId !== "string" || typeof d.beforeCursor !== "string" || !d.beforeCursor)
+                return false;
+            h.agentHistoryEarlier?.(d);
+            return true;
         case "agent.abort":
             h.abort();
             return true;

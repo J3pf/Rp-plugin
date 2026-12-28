@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { CLOSE, newId, type AgentControlRequestBody, type AgentEventPayload, type AgentHelloBody, type AgentStatus, type Answer, type Envelope, type GentleMode, type PromptOpen, type TodoTask, type WelcomeBody } from "../shared/protocol.ts";
+import { CLOSE, newId, type AgentControlRequestBody, type AgentEventPayload, type AgentHelloBody, type AgentHistoryEarlierRequestBody, type AgentStatus, type Answer, type Envelope, type GentleMode, type PromptOpen, type TodoTask, type WelcomeBody } from "../shared/protocol.ts";
 import { hasSealed } from "../shared/e2e/seal.ts";
 import { parseTodoTasks, redactTodoTasks, replayTodoBranch } from "./todos.ts";
 import { LruSet, errMsg, preview, safeUser, sha256 } from "../shared/util.ts";
@@ -18,7 +18,7 @@ import type { DeviceKey } from "../shared/e2e/directory.ts";
 import { loadOrCreateMachineIdentity, readDevicePins, type DevicePin } from "../shared/e2e/identity.ts";
 import { machineKeyPath } from "../shared/platform.ts";
 import { Forwarder, type ForwardedEvent } from "./forwarder.ts";
-import { buildSnapshotEntries, collectSnapshotToolCallIds } from "./snapshot.ts";
+import { buildEarlierHistoryEntries, buildSnapshotEntries, collectSnapshotToolCallIds } from "./snapshot.ts";
 import { StatusTracker } from "./status.ts";
 import { HerdrBlocker, herdrHello } from "./herdr.ts";
 import { Osc7501Emitter } from "./osc7501.ts";
@@ -91,6 +91,7 @@ export class Runtime {
 
   private seq = 0;
   private disposed = false;
+  private lastError: string | null = null;
   private git: { branch: string | null; dirty: boolean } | null = null;
   private model: { provider: string; id: string } | null = null;
   private thinking: string | null = null;
@@ -200,7 +201,10 @@ export class Runtime {
       send: (e) => this.emitEvent(e),
       resolveImageBlock: (b) => this.resolvePiImageBlock(b),
       inboxDir: resolveInboxDir(cfg),
-      onAgentStart: () => this.statuses.working(),
+      onAgentStart: () => {
+        this.lastError = null;
+        this.statuses.working();
+      },
       onAgentSettled: (aborted) => {
         this.comm.onAgentSettled(aborted);
         this.subagents.onAgentSettled(aborted);
@@ -485,7 +489,19 @@ export class Runtime {
       this.syncContextUsage();
     }
     try {
-      if (name === "message_end") this.comm.onMessage(ev?.message);
+      if (name === "message_end") {
+        this.comm.onMessage(ev?.message);
+        const msg = ev?.message as { stopReason?: unknown; errorMessage?: unknown } | undefined;
+        if (msg && (msg.stopReason === "error" || (typeof msg.errorMessage === "string" && msg.errorMessage.trim()))) {
+          const rawErr =
+            typeof msg.errorMessage === "string" && msg.errorMessage.trim()
+              ? msg.errorMessage.replace(/\s+/g, " ").trim().slice(0, 140)
+              : "Agent error";
+          this.lastError = this.cfg.redactContent ? null : rawErr;
+          this.statuses.error(this.cfg.redactContent ? undefined : rawErr);
+          this.emitEvent({ type: "error", message: this.cfg.redactContent ? "[redacted]" : rawErr });
+        }
+      }
     } catch {
       /* message observation must never break Pi */
     }
@@ -566,6 +582,7 @@ export class Runtime {
     routeInbound(env, {
       userMessage: (b) => void this.deliverer.handle(b),
       agentControl: (b) => void this.handleControl(b),
+      agentHistoryEarlier: (req) => this.handleEarlierHistory(req),
       abort: () => {
         try {
           this.lastCtx.abort();
@@ -578,6 +595,29 @@ export class Runtime {
       resync: () => this.sendSnapshot(false),
       error: (code, message) => this.log(`relay error ${code}: ${message}`),
     });
+  }
+
+  private handleEarlierHistory(req: AgentHistoryEarlierRequestBody): void {
+    if (this.disposed) return;
+    const page = buildEarlierHistoryEntries(
+      this.safeBranch(),
+      req.beforeCursor,
+      this.cfg.redactContent,
+      req.limit,
+      undefined,
+      {
+        resolveImageBlock: (b) => this.resolvePiImageBlock(b),
+        inboxDir: resolveInboxDir(this.cfg),
+      },
+    );
+    if (this.conn?.connected) {
+      this.conn.sendDirect("agent.history.earlier.result", {
+        reqId: req.reqId,
+        entries: page.entries,
+        historyBefore: page.historyBefore,
+        hasMore: page.hasMore,
+      });
+    }
   }
 
   private async handleControl(req: AgentControlRequestBody): Promise<void> {
@@ -698,24 +738,25 @@ export class Runtime {
   }
 
   private sendSnapshot(direct: boolean, lastAckSeq?: number | null): void {
-    const { entries, truncated } = buildSnapshotEntries(this.safeBranch(), this.cfg.redactContent, undefined, {
+    const { entries, truncated, historyBefore } = buildSnapshotEntries(this.safeBranch(), this.cfg.redactContent, undefined, {
       resolveImageBlock: (b) => this.resolvePiImageBlock(b),
       inboxDir: resolveInboxDir(this.cfg),
     });
+    const extra = historyBefore ? { historyBefore } : {};
     if (direct) {
       if (this.conn.needsSnapshot) {
         this.conn.dropQueuedEventsUpTo(this.seq);
-        this.conn.sendDirect("agent.snapshot", { epoch: this.epoch, seq: this.seq, entries, truncated });
+        this.conn.sendDirect("agent.snapshot", { epoch: this.epoch, seq: this.seq, entries, truncated, ...extra });
       } else {
         if (typeof lastAckSeq === "number" && lastAckSeq > 0) {
           this.conn.dropQueuedEventsUpTo(Math.min(this.seq, lastAckSeq));
         }
         const minQueued = this.conn.minQueuedEventSeq();
         const snapSeq = minQueued !== null ? Math.max(0, minQueued - 1) : this.seq;
-        this.conn.sendDirect("agent.snapshot", { epoch: this.epoch, seq: snapSeq, entries, truncated });
+        this.conn.sendDirect("agent.snapshot", { epoch: this.epoch, seq: snapSeq, entries, truncated, ...extra });
       }
     } else {
-      this.conn.send("agent.snapshot", { epoch: this.epoch, seq: this.seq, entries, truncated });
+      this.conn.send("agent.snapshot", { epoch: this.epoch, seq: this.seq, entries, truncated, ...extra });
     }
     this.replaySubagentsAfterSnapshot(entries);
   }
@@ -927,10 +968,11 @@ export class Runtime {
       model: this.model,
       thinking: this.thinking,
       status: this.statuses.current as AgentStatus,
+      ...(this.lastError && !this.cfg.redactContent ? { lastError: this.lastError } : {}),
       caps: this.sealer?.caps ?? [],
       openPrompts: this.buildHelloOpenPrompts(),
       todos: this.currentTodos.length > 0 ? { tasks: this.cfg.redactContent ? redactTodoTasks(this.currentTodos) : this.currentTodos } : null,
-      subagents: subs.length > 0 ? subs : undefined,
+      subagents: subs.length > 0 ? subs.slice(-20) : undefined,
     };
   }
 

@@ -54,6 +54,7 @@ export function quotaSemanticSignature(quotas: MachineQuota[]): string {
         burnPctPerHour: w.burnPctPerHour ?? null,
         paceStatus: w.paceStatus ?? null,
         runsOutInSec: w.runsOutInSec ?? null,
+        unlimited: w.unlimited === true,
       })),
     })),
   );
