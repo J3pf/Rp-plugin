@@ -484,6 +484,7 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
         { RexAdapter },
         { run: realRun },
         { HostManager },
+        { disposeGentleServerHolds },
       ] = await Promise.all([
         import("./config.ts"),
         import("./connection.ts"),
@@ -492,6 +493,7 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
         import("./bridge/rex-adapter.ts"),
         import("./runner.ts"),
         import("./manager.ts"),
+        import("./gentle-shell-server.ts"),
       ]);
       const { cfg: host, path: hp, exists, error: hostCfgError } = loadHostConfig();
       if (hostCfgError) {
@@ -564,6 +566,7 @@ export async function main(argv: string[], deps: Partial<MainDeps> = {}): Promis
         clearTimeout(inboxInitialTimer);
         clearInterval(inboxCleanupTimer);
         manager.stopAllAcpSessions();
+        disposeGentleServerHolds();
         bridge?.stop();
         conn.stop();
         // Allow a brief flush window for final close/agent.closed frames before exit.

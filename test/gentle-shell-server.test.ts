@@ -6,6 +6,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { normalizeHostConfig } from "../src/host/config.ts";
 import {
+  disposeGentleServerHolds,
   handleHostGentleBots,
   handleHostGentleSessions,
   type StdioProcess,
@@ -20,6 +21,7 @@ function makeTmp(prefix: string): string {
 }
 
 afterEach(() => {
+  disposeGentleServerHolds();
   while (tempDirs.length > 0) {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -27,8 +29,11 @@ afterEach(() => {
 
 function createMockStdio(responder: (frame: Record<string, any>, emit: (obj: Record<string, unknown>) => void) => void) {
   const sent: Record<string, any>[] = [];
+  let spawnCount = 0;
   let killed = false;
+  let killedCount = 0;
   const spawnStdio = (): StdioProcess => {
+    spawnCount += 1;
     const proc = new EventEmitter() as StdioProcess;
     const stdin = new PassThrough();
     const stdout = new PassThrough();
@@ -36,11 +41,17 @@ function createMockStdio(responder: (frame: Record<string, any>, emit: (obj: Rec
     proc.stdin = stdin;
     proc.stdout = stdout;
     proc.stderr = stderr;
+    let procKilled = false;
     proc.kill = () => {
-      killed = true;
+      if (!procKilled) {
+        procKilled = true;
+        killed = true;
+        killedCount += 1;
+      }
       return true;
     };
     let buf = "";
+    let helloSeen = false;
     stdin.on("data", (chunk) => {
       buf += String(chunk);
       let nl = buf.indexOf("\n");
@@ -51,12 +62,25 @@ function createMockStdio(responder: (frame: Record<string, any>, emit: (obj: Rec
         if (!line) continue;
         const frame = JSON.parse(line);
         sent.push(frame);
+        if (!helloSeen) {
+          if (frame.type !== "hello" || frame.version !== 1) {
+            stdout.write(`${JSON.stringify({ type: "refused", message: "a client starts with hello in version 1" })}\n`);
+            continue;
+          }
+          helloSeen = true;
+        }
         responder(frame, (obj) => stdout.write(`${JSON.stringify(obj)}\n`));
       }
     });
     return proc;
   };
-  return { spawnStdio, sent, wasKilled: () => killed };
+  return {
+    spawnStdio,
+    sent,
+    wasKilled: () => killed,
+    spawnCount: () => spawnCount,
+    killedCount: () => killedCount,
+  };
 }
 
 describe("gentle-shell-server host bridge", () => {
@@ -168,14 +192,15 @@ describe("gentle-shell-server host bridge", () => {
       }
     });
 
-    // Wake-free details (never sends attach)
+    // Wake-free details (never sends attach; sends hello v1 first)
     const det = await handleHostGentleSessions(
       { machineId: "m1", action: "details", sessionId: "s-idle", subagentId: "sub-9" },
       { cfg, spawnStdio: mock.spawnStdio },
     );
     expect(det.ok).toBe(true);
     expect(det.details).toMatchObject({ asked: "Fix the build", said: "All tests pass now.", subagent: { id: "sub-9" } });
-    expect(mock.sent[0]).toMatchObject({
+    expect(mock.sent[0]).toEqual({ type: "hello", version: 1 });
+    expect(mock.sent[1]).toMatchObject({
       type: "request",
       session: "s-idle",
       command: { type: "get_session_details", subagent: "sub-9" },
@@ -212,20 +237,25 @@ describe("gentle-shell-server host bridge", () => {
       ),
     ).rejects.toThrow(HostError);
 
-    // hold
+    // hold keeps the stdio connection alive across return until released/TTL expires
+    const killsBeforeHold = mock.killedCount();
     const held = await handleHostGentleSessions(
       { machineId: "m1", action: "hold", sessionId: "s-idle" },
-      { cfg, spawnStdio: mock.spawnStdio },
+      { cfg, holdTtlMs: 60_000, spawnStdio: mock.spawnStdio },
     );
     expect(held.ok).toBe(true);
     expect(mock.sent[mock.sent.length - 1]).toEqual({ type: "hold", session: "s-idle" });
+    expect(mock.killedCount()).toBe(killsBeforeHold);
 
-    // restart_if_idle ignores client-supplied cwd/resume and resolves server-side
+    // restart_if_idle releases active hold, ignores client-supplied cwd/resume, and uses ONE stdio session
+    const spawnsBeforeRestart = mock.spawnCount();
     const restarted = await handleHostGentleSessions(
       { machineId: "m1", action: "restart_if_idle", sessionId: "s-idle", cwd: outside, resume: "/etc/passwd" },
       { cfg, spawnStdio: mock.spawnStdio },
     );
     expect(restarted.ok).toBe(true);
+    expect(mock.spawnCount() - spawnsBeforeRestart).toBe(1);
+    expect(mock.killedCount()).toBe(killsBeforeHold + 2); // prior hold + restart session closed
     const restartFrame = mock.sent[mock.sent.length - 1];
     expect(restartFrame).toEqual({
       type: "restart",

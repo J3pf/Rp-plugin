@@ -484,7 +484,7 @@ export async function main(argv, deps = {}) {
             const { cfg } = loadConfig();
             if (!cfg.relayUrl || !cfg.machineId || !cfg.machineToken)
                 throw new Error("this PC is not paired: run `/rp pair <url> <code>` inside Pi first");
-            const [{ loadHostConfig, writeDefaultHostConfig }, { HostConnection }, { HerdrAgentBridge }, { HerdrAdapter }, { RexAdapter }, { run: realRun }, { HostManager },] = await Promise.all([
+            const [{ loadHostConfig, writeDefaultHostConfig }, { HostConnection }, { HerdrAgentBridge }, { HerdrAdapter }, { RexAdapter }, { run: realRun }, { HostManager }, { disposeGentleServerHolds },] = await Promise.all([
                 import("./config.js"),
                 import("./connection.js"),
                 import("./herdr-bridge.js"),
@@ -492,6 +492,7 @@ export async function main(argv, deps = {}) {
                 import("./bridge/rex-adapter.js"),
                 import("./runner.js"),
                 import("./manager.js"),
+                import("./gentle-shell-server.js"),
             ]);
             const { cfg: host, path: hp, exists, error: hostCfgError } = loadHostConfig();
             if (hostCfgError) {
@@ -568,6 +569,7 @@ export async function main(argv, deps = {}) {
                 clearTimeout(inboxInitialTimer);
                 clearInterval(inboxCleanupTimer);
                 manager.stopAllAcpSessions();
+                disposeGentleServerHolds();
                 bridge?.stop();
                 conn.stop();
                 // Allow a brief flush window for final close/agent.closed frames before exit.
