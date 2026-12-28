@@ -496,8 +496,10 @@ describe("Phase 3 — Stateless Pre-Compaction Earlier History & Pinning Guard",
     });
     fs.writeFileSync(claudeFile, `${earlierLine}\n${multiBlockLine}\n${newestLine}\n`);
 
+    const multiBlockByteStart = Buffer.byteLength(`${earlierLine}\n`, "utf8");
+
     // Page 1 before newest entry with limit 2 cuts mid-line inside `u-multi`:
-    // MUST emit entry-ID cursor (not `off:<byteStart>`) so earlier siblings in `u-multi` are not dropped.
+    // MUST emit anchored `off:<byteStart>:<eid>` cursor so earlier siblings in `u-multi` are preserved without EOF scan.
     const page1 = readEarlierTranscriptPage({
       transcriptPath: claudeFile,
       format: "claude",
@@ -507,9 +509,9 @@ describe("Phase 3 — Stateless Pre-Compaction Earlier History & Pinning Guard",
     });
     expect(page1.entries.map((e) => e.eid)).toEqual(["claude:u-multi:tr:2", "claude:u-multi:txt:3"]);
     expect(page1.hasMore).toBe(true);
-    expect(page1.historyBefore).toBe("claude:u-multi:tr:2");
+    expect(page1.historyBefore).toBe(`off:${multiBlockByteStart}:claude:u-multi:tr:2`);
 
-    // Page 2 resumes from the mid-line eid cursor and yields the remaining 2 earlier siblings from `u-multi`.
+    // Page 2 resumes from the anchored mid-line cursor and yields the remaining 2 earlier siblings from `u-multi`.
     const page2 = readEarlierTranscriptPage({
       transcriptPath: claudeFile,
       format: "claude",
@@ -519,7 +521,7 @@ describe("Phase 3 — Stateless Pre-Compaction Earlier History & Pinning Guard",
     });
     expect(page2.entries.map((e) => e.eid)).toEqual(["claude:u-multi:tr:0", "claude:u-multi:tr:1"]);
     expect(page2.hasMore).toBe(true);
-    expect(page2.historyBefore).toMatch(/^off:\d+$/);
+    expect(page2.historyBefore).toBe(`off:${multiBlockByteStart}`);
 
     // Page 3 crosses to the earlier line at byteStart 0.
     const page3 = readEarlierTranscriptPage({
@@ -542,6 +544,101 @@ describe("Phase 3 — Stateless Pre-Compaction Earlier History & Pinning Guard",
       "claude:u-multi:tr:2",
       "claude:u-multi:txt:3",
     ]);
+  });
+
+  it("recovers earlier siblings and preceding history across a >8 MiB tail via anchored off:<byteStart>:<eid> cursor (R1-01)", () => {
+    const dir = makeTmp("rp-claude-multiblock-deep-");
+    const claudeFile = path.join(dir, "claude-deep.jsonl");
+    const earlierLine = JSON.stringify({
+      type: "user",
+      uuid: "u-earlier",
+      timestamp: "2026-01-01T00:00:01.000Z",
+      message: { role: "user", content: "Oldest prompt before deep tail" },
+    });
+    const multiBlockLine = JSON.stringify({
+      type: "user",
+      uuid: "u-multi",
+      timestamp: "2026-01-01T00:00:02.000Z",
+      message: {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "tc-1", content: "result 1" },
+          { type: "tool_result", tool_use_id: "tc-2", content: "result 2" },
+          { type: "tool_result", tool_use_id: "tc-3", content: "result 3" },
+          { type: "text", text: "Follow-up user text" },
+        ],
+      },
+    });
+    const prefix = `${earlierLine}\n${multiBlockLine}\n`;
+    const multiBlockByteStart = Buffer.byteLength(`${earlierLine}\n`, "utf8");
+    const afterMultiBlockOffset = Buffer.byteLength(prefix, "utf8");
+
+    // Append > 8 MiB (exceeding MAX_REVERSE_SCAN_BYTES) of newer padding after the multi-block line.
+    const padChunk = "P".repeat(128 * 1024);
+    const padLines: string[] = [];
+    for (let i = 0; i < 68; i++) {
+      padLines.push(
+        JSON.stringify({
+          type: "assistant",
+          uuid: `u-pad-${i}`,
+          timestamp: new Date(1_767_225_610_000 + i * 1000).toISOString(),
+          message: { role: "assistant", content: [{ type: "text", text: padChunk }] },
+        }),
+      );
+    }
+    const padding = padLines.join("\n") + "\n";
+    expect(Buffer.byteLength(padding, "utf8")).toBeGreaterThan(8 * 1024 * 1024);
+    fs.writeFileSync(claudeFile, prefix + padding);
+
+    // Confirm a bare eid cursor fails because the target line is > 8 MiB before EOF.
+    const bareScan = readEarlierTranscriptPage({
+      transcriptPath: claudeFile,
+      format: "claude",
+      beforeCursor: "claude:u-multi:tr:2",
+      limit: 10,
+      redact: false,
+    });
+    expect(bareScan).toEqual({ entries: [], historyBefore: null, hasMore: false });
+
+    // Page 1 starts just after the multi-block line with limit 2 -> cuts mid-line inside `u-multi`.
+    const page1 = readEarlierTranscriptPage({
+      transcriptPath: claudeFile,
+      format: "claude",
+      beforeCursor: `off:${afterMultiBlockOffset}`,
+      limit: 2,
+      redact: false,
+    });
+    expect(page1.entries.map((e) => e.eid)).toEqual(["claude:u-multi:tr:2", "claude:u-multi:txt:3"]);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.historyBefore).toBe(`off:${multiBlockByteStart}:claude:u-multi:tr:2`);
+    expect(Buffer.byteLength(page1.historyBefore!, "utf8")).toBeLessThanOrEqual(256);
+
+    // Next page using the anchored cursor directly reads the line at byteStart and recovers ALL earlier siblings + preceding history.
+    const page2 = readEarlierTranscriptPage({
+      transcriptPath: claudeFile,
+      format: "claude",
+      beforeCursor: page1.historyBefore!,
+      limit: 10,
+      redact: false,
+    });
+    expect(page2.entries.map((e) => e.eid)).toEqual([
+      "claude:u-earlier",
+      "claude:u-multi:tr:0",
+      "claude:u-multi:tr:1",
+    ]);
+    expect(page2.hasMore).toBe(false);
+    expect(page2.historyBefore).toBeNull();
+
+    // Missing eid in an anchored cursor falls back safely to reading strictly before byteStart.
+    const fallback = readEarlierTranscriptPage({
+      transcriptPath: claudeFile,
+      format: "claude",
+      beforeCursor: `off:${multiBlockByteStart}:claude:nonexistent`,
+      limit: 10,
+      redact: false,
+    });
+    expect(fallback.entries.map((e) => e.eid)).toEqual(["claude:u-earlier"]);
+    expect(fallback.hasMore).toBe(false);
   });
 
   it("OpenCode bridged session cleanly returns empty earlier history", () => {

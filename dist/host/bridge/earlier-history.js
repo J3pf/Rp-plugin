@@ -10,9 +10,11 @@ export const EARLIER_HISTORY_DEFAULT_LIMIT = 50;
 export const EARLIER_HISTORY_MAX_LIMIT = 200;
 export const EARLIER_HISTORY_MAX_BYTES = 180_000;
 const REVERSE_CHUNK_BYTES = 256 * 1024;
+const SINGLE_LINE_READ_CHUNK_BYTES = 64 * 1024;
 const MAX_SINGLE_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_REVERSE_SCAN_BYTES = 8 * 1024 * 1024;
-const OFFSET_CURSOR_RE = /^off:(\d+)$/;
+const MAX_CURSOR_BYTES = 256;
+const OFFSET_CURSOR_RE = /^off:(\d+)(?::(.+))?$/;
 const CLAUDE_CMD_TAG_RE = /<(?:command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>[\s\S]*?<\/(?:command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>/gi;
 const CLAUDE_IGNORED_TYPES = new Set([
     "queue-operation",
@@ -87,6 +89,51 @@ function readReverseLineChunk(fd, endOffset) {
         const nextEndOffset = start === 0 ? 0 : start + firstCompletePos;
         return { lines, nextEndOffset, bytesRead: totalRead };
     }
+}
+/**
+ * Read a single complete JSONL line starting at `byteStart` by scanning forward in chunks
+ * until `\n` or EOF, capped at `MAX_SINGLE_LINE_BYTES`.
+ */
+function readSingleLineAt(fd, byteStart, fileSize) {
+    if (byteStart < 0 || byteStart >= fileSize) {
+        return { line: null, bytesRead: 0 };
+    }
+    const chunks = [];
+    let totalRead = 0;
+    let offset = byteStart;
+    let byteEnd = byteStart;
+    let foundNewline = false;
+    while (offset < fileSize && totalRead < MAX_SINGLE_LINE_BYTES) {
+        const toRead = Math.min(SINGLE_LINE_READ_CHUNK_BYTES, fileSize - offset, MAX_SINGLE_LINE_BYTES - totalRead);
+        if (toRead <= 0)
+            break;
+        const buf = Buffer.allocUnsafe(toRead);
+        const n = fs.readSync(fd, buf, 0, toRead, offset);
+        if (n <= 0)
+            break;
+        totalRead += n;
+        const slice = n === toRead ? buf : buf.subarray(0, n);
+        const nl = slice.indexOf(0x0a);
+        if (nl >= 0) {
+            chunks.push(slice.subarray(0, nl));
+            byteEnd = offset + nl + 1;
+            foundNewline = true;
+            break;
+        }
+        chunks.push(slice);
+        offset += n;
+        byteEnd = offset;
+    }
+    if (!foundNewline && offset < fileSize) {
+        // Exceeded MAX_SINGLE_LINE_BYTES without reaching a line terminator or EOF.
+        return { line: null, bytesRead: totalRead };
+    }
+    if (chunks.length === 0 && !foundNewline) {
+        return { line: null, bytesRead: totalRead };
+    }
+    const raw = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+    const line = raw.toString("utf8").replace(/\r$/, "");
+    return { line: { line, byteStart, byteEnd }, bytesRead: totalRead };
 }
 function formatAgyCheckpointText(step) {
     const inTok = toNonNegInt(step.input_tokens);
@@ -628,7 +675,7 @@ function parseChunkByFormat(format, lines, redact, startAtByteZero) {
 }
 /**
  * Stateless reverse-chunk reader over a confined JSONL transcript file.
- * Supports both `off:<byteOffset>` cursors and entry-ID (`eid`) cursors.
+ * Supports `off:<byteOffset>`, anchored mid-line `off:<byteStart>:<eid>`, and entry-ID (`eid`) cursors.
  */
 export function readEarlierTranscriptPage(opts) {
     const cursor = typeof opts.beforeCursor === "string" ? opts.beforeCursor.trim() : "";
@@ -661,10 +708,30 @@ export function readEarlierTranscriptPage(opts) {
         const offsetMatch = OFFSET_CURSOR_RE.exec(cursor);
         if (offsetMatch) {
             const parsed = Number.parseInt(offsetMatch[1], 10);
-            if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-                return { entries: [], historyBefore: null, hasMore: false };
+            const anchorEid = offsetMatch[2];
+            if (anchorEid) {
+                if (!Number.isSafeInteger(parsed) || parsed < 0) {
+                    return { entries: [], historyBefore: null, hasMore: false };
+                }
+                if (parsed < st.size) {
+                    const single = readSingleLineAt(fd, parsed, st.size);
+                    scannedBytes += single.bytesRead;
+                    if (single.line) {
+                        const parsedLine = parseChunkByFormat(opts.format, [single.line], opts.redact, parsed === 0);
+                        const matchIdx = parsedLine.findIndex((p) => p.entry.eid === anchorEid);
+                        if (matchIdx >= 0) {
+                            tailPrefixEntries = parsedLine.slice(0, matchIdx);
+                        }
+                    }
+                }
+                endOffset = Math.min(parsed, st.size);
             }
-            endOffset = Math.min(parsed, st.size);
+            else {
+                if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+                    return { entries: [], historyBefore: null, hasMore: false };
+                }
+                endOffset = Math.min(parsed, st.size);
+            }
         }
         else {
             // Locate the cursor entry ID by walking backward from EOF.
@@ -762,7 +829,13 @@ export function readEarlierTranscriptPage(opts) {
                 historyBefore = `off:${oldest.byteStart}`;
             }
             else if (oldest.entry.eid) {
-                historyBefore = oldest.entry.eid;
+                if (cutMidLine && oldest.byteStart >= 0) {
+                    const anchored = `off:${oldest.byteStart}:${oldest.entry.eid}`;
+                    historyBefore = Buffer.byteLength(anchored, "utf8") <= MAX_CURSOR_BYTES ? anchored : oldest.entry.eid;
+                }
+                else {
+                    historyBefore = oldest.entry.eid;
+                }
             }
         }
         return {
