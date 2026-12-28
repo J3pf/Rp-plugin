@@ -22,7 +22,7 @@ import { generateMachineIdentity } from "../src/shared/e2e/identity.ts";
 import { CAP_ENC, carriesSealedText, deriveContentKey, isSealed, openText, sealedAad } from "../src/shared/e2e/seal.ts";
 import type { Envelope } from "../src/shared/protocol.ts";
 import { AgyAcpSession } from "../src/host/backends/agy-acp.ts";
-import { readEarlierTranscriptPage } from "../src/host/bridge/earlier-history.ts";
+import { findTranscriptOffsetBeforeTail, readEarlierTranscriptPage } from "../src/host/bridge/earlier-history.ts";
 import { Runtime } from "../src/extension/runtime.ts";
 import { baseConfig, makeCtx, makePi } from "./helpers.ts";
 
@@ -378,6 +378,35 @@ describe("Phase 3 — Stateless Pre-Compaction Earlier History & Pinning Guard",
     const agyRedactedPage = agyRedacted.readEarlierHistory(agySnap.historyBefore!, 50);
     expect(agyRedactedPage.entries.length).toBe(20);
     expect(JSON.stringify(agyRedactedPage.entries)).not.toContain("AGY msg");
+
+    // 1b. AGY ACP tail boundary calculation must point strictly before the retained 200-entry tail (never EOF)
+    const acpTailCursor = findTranscriptOffsetBeforeTail({
+      transcriptPath: agyFile,
+      format: "agy",
+      tailCount: 200,
+      redact: false,
+    });
+    expect(acpTailCursor).toMatch(/^off:\d+$/);
+    const acpEarlierPage = readEarlierTranscriptPage({
+      transcriptPath: agyFile,
+      format: "agy",
+      beforeCursor: acpTailCursor!,
+      limit: 50,
+      redact: false,
+    });
+    expect(acpEarlierPage.entries.length).toBe(20);
+    expect(acpEarlierPage.entries[0]!.eid).toBe("agy:0");
+    expect(acpEarlierPage.entries[19]!.eid).toBe("agy:19");
+    expect(acpEarlierPage.hasMore).toBe(false);
+    // When retained tail covers the entire transcript, no earlier cursor is emitted
+    expect(
+      findTranscriptOffsetBeforeTail({
+        transcriptPath: agyFile,
+        format: "agy",
+        tailCount: 220,
+        redact: false,
+      }),
+    ).toBeNull();
 
     // 2. Claude Code transcript (220 entries)
     const claudeFile = path.join(dir, "claude.jsonl");

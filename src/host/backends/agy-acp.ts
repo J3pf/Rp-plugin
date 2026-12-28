@@ -48,7 +48,7 @@ import { createAgyServerClientFromEnv } from "../bridge/agy-server-client.ts";
 import { inferAgyModelProvider } from "../bridge/agy-statusline.ts";
 import { realpathOrNull, resolveSafeFileCandidate } from "../bridge/agy-normalize.ts";
 import { resolveAgyTranscriptPath } from "../bridge/agy-paths.ts";
-import { readEarlierTranscriptPage } from "../bridge/earlier-history.ts";
+import { findTranscriptOffsetBeforeTail, readEarlierTranscriptPage } from "../bridge/earlier-history.ts";
 import { readGitHeadAndDirty } from "../git.ts";
 import {
   HostError,
@@ -634,13 +634,12 @@ export class AgyAcpSession {
     if (!this.entriesTruncated) return null;
     const transcriptPath = this.resolveConfinedBrainTranscriptPath();
     if (!transcriptPath) return null;
-    try {
-      const st = fs.lstatSync(transcriptPath);
-      if (st.isSymbolicLink() || !st.isFile() || st.size <= 0) return null;
-      return `off:${st.size}`;
-    } catch {
-      return null;
-    }
+    return findTranscriptOffsetBeforeTail({
+      transcriptPath,
+      format: "agy",
+      tailCount: this.entries.length,
+      redact: this.d.cfg.redactContent,
+    });
   }
 
   private sendEvent(e: Record<string, unknown>): void {

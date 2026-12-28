@@ -25,7 +25,7 @@ import { createAgyServerClientFromEnv } from "../bridge/agy-server-client.js";
 import { inferAgyModelProvider } from "../bridge/agy-statusline.js";
 import { realpathOrNull, resolveSafeFileCandidate } from "../bridge/agy-normalize.js";
 import { resolveAgyTranscriptPath } from "../bridge/agy-paths.js";
-import { readEarlierTranscriptPage } from "../bridge/earlier-history.js";
+import { findTranscriptOffsetBeforeTail, readEarlierTranscriptPage } from "../bridge/earlier-history.js";
 import { readGitHeadAndDirty } from "../git.js";
 import { HostError, isInside, validateAgyAgentName, validateAgyConversationId, validateAgyMode, validateAgyModelId, } from "../validate.js";
 const MAX_ACP_LINE_BYTES = 4 * 1024 * 1024;
@@ -516,15 +516,12 @@ export class AgyAcpSession {
         const transcriptPath = this.resolveConfinedBrainTranscriptPath();
         if (!transcriptPath)
             return null;
-        try {
-            const st = fs.lstatSync(transcriptPath);
-            if (st.isSymbolicLink() || !st.isFile() || st.size <= 0)
-                return null;
-            return `off:${st.size}`;
-        }
-        catch {
-            return null;
-        }
+        return findTranscriptOffsetBeforeTail({
+            transcriptPath,
+            format: "agy",
+            tailCount: this.entries.length,
+            redact: this.d.cfg.redactContent,
+        });
     }
     sendEvent(e) {
         if (this.disposed || this.closeTimer)

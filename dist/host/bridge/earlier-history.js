@@ -765,3 +765,66 @@ export function readEarlierTranscriptPage(opts) {
         }
     }
 }
+/**
+ * Find the byte offset cursor (`off:<byteStart>`) strictly before the last `tailCount`
+ * parsed entries in a JSONL transcript. Returns `null` when the file has `<= tailCount`
+ * entries or cannot be safely read, preventing EOF-based tail duplication.
+ */
+export function findTranscriptOffsetBeforeTail(opts) {
+    const tailCount = Math.max(0, Math.floor(opts.tailCount));
+    if (tailCount <= 0)
+        return null;
+    let st;
+    try {
+        st = fs.lstatSync(opts.transcriptPath);
+    }
+    catch {
+        return null;
+    }
+    if (st.isSymbolicLink() || !st.isFile() || st.size <= 0) {
+        return null;
+    }
+    let fd;
+    try {
+        fd = fs.openSync(opts.transcriptPath, "r");
+    }
+    catch {
+        return null;
+    }
+    try {
+        let endOffset = st.size;
+        let scannedBytes = 0;
+        let remaining = tailCount;
+        let boundaryOffset = null;
+        while (endOffset > 0 && scannedBytes < MAX_REVERSE_SCAN_BYTES) {
+            const chunk = readReverseLineChunk(fd, endOffset);
+            scannedBytes += chunk.bytesRead;
+            const nextEnd = chunk.nextEndOffset;
+            const parsed = parseChunkByFormat(opts.format, chunk.lines, opts.redact, nextEnd === 0);
+            for (let i = parsed.length - 1; i >= 0; i--) {
+                remaining -= 1;
+                if (remaining === 0) {
+                    const boundaryItem = parsed[i];
+                    const hasEarlierInChunk = i > 0;
+                    const hasEarlierInFile = nextEnd > 0;
+                    if ((hasEarlierInChunk || hasEarlierInFile) && boundaryItem.byteStart > 0) {
+                        boundaryOffset = boundaryItem.byteStart;
+                    }
+                    return boundaryOffset !== null ? `off:${boundaryOffset}` : null;
+                }
+            }
+            if (nextEnd >= endOffset || nextEnd === 0)
+                break;
+            endOffset = nextEnd;
+        }
+        return null;
+    }
+    finally {
+        try {
+            fs.closeSync(fd);
+        }
+        catch {
+            /* ignore */
+        }
+    }
+}
