@@ -398,4 +398,62 @@ describe("gentle-shell-server host bridge", () => {
     expect(res.available).toBe(true);
     expect(res.error).toContain("EPIPE");
   });
+
+  it("drains stale unsolicited sessions frames before awaiting restart_if_idle response (SUSP-03)", async () => {
+    const root = makeTmp("rp-gs-stale-root-");
+    const repo = path.join(root, "repo");
+    fs.mkdirSync(repo, { recursive: true });
+    const cfg = normalizeHostConfig({ roots: [root] });
+
+    // Case 1: server emits an extra unsolicited `sessions` frame right after `list`, then rejects `restart` with `error`.
+    const errMock = createMockStdio((frame, emit) => {
+      if (frame.type === "list") {
+        emit({
+          type: "sessions",
+          sessions: [{ id: "s-busy", title: "Busy", cwd: repo, state: "idle" }],
+        });
+        // Extra unsolicited sessions frame buffered before `restart` is written.
+        emit({
+          type: "sessions",
+          sessions: [{ id: "s-busy", title: "Busy", cwd: repo, state: "working" }],
+        });
+      } else if (frame.type === "restart") {
+        emit({ type: "error", message: "session is busy" });
+      }
+    });
+
+    await expect(
+      handleHostGentleSessions(
+        { machineId: "m1", action: "restart_if_idle", sessionId: "s-busy" },
+        { cfg, spawnStdio: errMock.spawnStdio },
+      ),
+    ).rejects.toThrow("session is busy");
+
+    // Case 2: server emits an extra unsolicited `sessions` frame right after `list`, then responds asynchronously to `restart`.
+    let restartAckSent = false;
+    const okMock = createMockStdio((frame, emit) => {
+      if (frame.type === "list") {
+        emit({
+          type: "sessions",
+          sessions: [{ id: "s-idle", title: "Idle", cwd: repo, state: "idle" }],
+        });
+        emit({
+          type: "sessions",
+          sessions: [{ id: "s-idle", title: "Idle", cwd: repo, state: "idle" }],
+        });
+      } else if (frame.type === "restart") {
+        setTimeout(() => {
+          restartAckSent = true;
+          emit({ type: "restarted", session: frame.session });
+        }, 25);
+      }
+    });
+
+    const restarted = await handleHostGentleSessions(
+      { machineId: "m1", action: "restart_if_idle", sessionId: "s-idle" },
+      { cfg, spawnStdio: okMock.spawnStdio },
+    );
+    expect(restarted.ok).toBe(true);
+    expect(restartAckSent).toBe(true);
+  });
 });

@@ -277,6 +277,9 @@ function openGentleServerSession(opts, onHello) {
             waiter = { match, resolve, reject, timer, quietTimer };
         });
     };
+    const drainBuffered = () => {
+        bufferedFrames.length = 0;
+    };
     // Required v1 handshake (`crates/server/src/host.rs` `admit()`).
     try {
         write({ type: "hello", version: 1 });
@@ -284,7 +287,7 @@ function openGentleServerSession(opts, onHello) {
     catch (err) {
         terminalError = err instanceof Error ? err : new Error(String(err));
     }
-    return { write, awaitFrame, hello: () => helloFrame, close };
+    return { write, awaitFrame, drainBuffered, hello: () => helloFrame, close };
 }
 /**
  * Opens a short-lived `gentle-shell-server stdio` pipe, sends the v1 `hello` handshake plus
@@ -575,6 +578,7 @@ export async function handleHostGentleSessions(req, opts) {
                     }
                     const safeCwd = resolveWithinRoots(opts.cfg, match.cwd);
                     const resume = typeof match.sessionFile === "string" && match.sessionFile.trim() ? match.sessionFile.trim() : undefined;
+                    session.drainBuffered();
                     const restartPending = session.awaitFrame((m) => (m.type === "restarted" && (!m.session || m.session === sessionId)) ||
                         (m.type === "snapshot" && m.session === sessionId) ||
                         m.type === "sessions");

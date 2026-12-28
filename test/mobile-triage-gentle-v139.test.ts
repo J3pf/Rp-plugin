@@ -465,6 +465,85 @@ describe("Phase 3 — Stateless Pre-Compaction Earlier History & Pinning Guard",
     expect(codexPage.hasMore).toBe(false);
   });
 
+  it("preserves all sibling entries from a multi-block Claude JSONL line when paging cuts mid-line (JD-02)", () => {
+    const dir = makeTmp("rp-claude-multiblock-");
+    const claudeFile = path.join(dir, "claude-multiblock.jsonl");
+    const earlierLine = JSON.stringify({
+      type: "user",
+      uuid: "u-earlier",
+      timestamp: "2026-01-01T00:00:01.000Z",
+      message: { role: "user", content: "Earlier prompt" },
+    });
+    const multiBlockLine = JSON.stringify({
+      type: "user",
+      uuid: "u-multi",
+      timestamp: "2026-01-01T00:00:02.000Z",
+      message: {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "tc-1", content: "result 1" },
+          { type: "tool_result", tool_use_id: "tc-2", content: "result 2" },
+          { type: "tool_result", tool_use_id: "tc-3", content: "result 3" },
+          { type: "text", text: "Follow-up user text" },
+        ],
+      },
+    });
+    const newestLine = JSON.stringify({
+      type: "assistant",
+      uuid: "u-newest",
+      timestamp: "2026-01-01T00:00:03.000Z",
+      message: { role: "assistant", content: [{ type: "text", text: "Latest reply" }] },
+    });
+    fs.writeFileSync(claudeFile, `${earlierLine}\n${multiBlockLine}\n${newestLine}\n`);
+
+    // Page 1 before newest entry with limit 2 cuts mid-line inside `u-multi`:
+    // MUST emit entry-ID cursor (not `off:<byteStart>`) so earlier siblings in `u-multi` are not dropped.
+    const page1 = readEarlierTranscriptPage({
+      transcriptPath: claudeFile,
+      format: "claude",
+      beforeCursor: "claude:u-newest",
+      limit: 2,
+      redact: false,
+    });
+    expect(page1.entries.map((e) => e.eid)).toEqual(["claude:u-multi:tr:2", "claude:u-multi:txt:3"]);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.historyBefore).toBe("claude:u-multi:tr:2");
+
+    // Page 2 resumes from the mid-line eid cursor and yields the remaining 2 earlier siblings from `u-multi`.
+    const page2 = readEarlierTranscriptPage({
+      transcriptPath: claudeFile,
+      format: "claude",
+      beforeCursor: page1.historyBefore!,
+      limit: 2,
+      redact: false,
+    });
+    expect(page2.entries.map((e) => e.eid)).toEqual(["claude:u-multi:tr:0", "claude:u-multi:tr:1"]);
+    expect(page2.hasMore).toBe(true);
+    expect(page2.historyBefore).toMatch(/^off:\d+$/);
+
+    // Page 3 crosses to the earlier line at byteStart 0.
+    const page3 = readEarlierTranscriptPage({
+      transcriptPath: claudeFile,
+      format: "claude",
+      beforeCursor: page2.historyBefore!,
+      limit: 2,
+      redact: false,
+    });
+    expect(page3.entries.map((e) => e.eid)).toEqual(["claude:u-earlier"]);
+    expect(page3.hasMore).toBe(false);
+    expect(page3.historyBefore).toBeNull();
+
+    // Combining pages in chronological order yields all 4 multi-block entries + earlier entry with zero drops.
+    const combined = [...page3.entries, ...page2.entries, ...page1.entries].map((e) => e.eid);
+    expect(combined).toEqual([
+      "claude:u-earlier",
+      "claude:u-multi:tr:0",
+      "claude:u-multi:tr:1",
+      "claude:u-multi:tr:2",
+      "claude:u-multi:txt:3",
+    ]);
+  });
+
   it("OpenCode bridged session cleanly returns empty earlier history", () => {
     let handlers!: TransportHandlers;
     const sent: Envelope[] = [];

@@ -742,12 +742,17 @@ export function readEarlierTranscriptPage(opts: ReadEarlierTranscriptOptions): E
     const picked: PositionedEntry[] = [];
     let totalBytes = 2; // []
     let hasMore = false;
+    let cutMidLine = false;
 
     const appendChunkBackward = (items: PositionedEntry[]): boolean => {
       for (let i = items.length - 1; i >= 0; i--) {
         const item = items[i]!;
         if (picked.length >= limit) {
           hasMore = true;
+          const oldestPicked = picked[picked.length - 1];
+          if (oldestPicked && item.byteStart === oldestPicked.byteStart) {
+            cutMidLine = true;
+          }
           return true;
         }
         const serializedBytes = Buffer.byteLength(JSON.stringify(item.entry), "utf8");
@@ -762,8 +767,17 @@ export function readEarlierTranscriptPage(opts: ReadEarlierTranscriptOptions): E
             if (totalBytes + Buffer.byteLength(JSON.stringify(bounded), "utf8") <= maxBytes) {
               picked.push({ entry: bounded, byteStart: item.byteStart });
             }
+            if (i > 0 && items[i - 1]!.byteStart === item.byteStart) {
+              cutMidLine = true;
+            }
+            if (i > 0 || endOffset > 0) hasMore = true;
+          } else {
+            const oldestPicked = picked[picked.length - 1];
+            if (oldestPicked && item.byteStart === oldestPicked.byteStart) {
+              cutMidLine = true;
+            }
+            hasMore = true;
           }
-          if (i > 0 || endOffset > 0) hasMore = true;
           return true;
         }
         picked.push(item);
@@ -796,7 +810,7 @@ export function readEarlierTranscriptPage(opts: ReadEarlierTranscriptOptions): E
     const oldest = picked[0];
     let historyBefore: string | null = null;
     if (hasMore && oldest) {
-      if (oldest.byteStart > 0) {
+      if (!cutMidLine && oldest.byteStart > 0) {
         historyBefore = `off:${oldest.byteStart}`;
       } else if (oldest.entry.eid) {
         historyBefore = oldest.entry.eid;

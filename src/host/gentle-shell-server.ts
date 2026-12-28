@@ -155,6 +155,7 @@ interface GentleStdioSession {
     match: (msg: Record<string, any>) => boolean,
     opts?: { timeoutMs?: number; settleQuietMs?: number },
   ) => Promise<Record<string, any>>;
+  drainBuffered: () => void;
   hello: () => Record<string, any> | null;
   close: () => void;
 }
@@ -348,6 +349,10 @@ function openGentleServerSession(
     });
   };
 
+  const drainBuffered = () => {
+    bufferedFrames.length = 0;
+  };
+
   // Required v1 handshake (`crates/server/src/host.rs` `admit()`).
   try {
     write({ type: "hello", version: 1 });
@@ -355,7 +360,7 @@ function openGentleServerSession(
     terminalError = err instanceof Error ? err : new Error(String(err));
   }
 
-  return { write, awaitFrame, hello: () => helloFrame, close };
+  return { write, awaitFrame, drainBuffered, hello: () => helloFrame, close };
 }
 
 /**
@@ -682,6 +687,7 @@ export async function handleHostGentleSessions(
           const safeCwd = resolveWithinRoots(opts.cfg, match.cwd);
           const resume =
             typeof match.sessionFile === "string" && match.sessionFile.trim() ? match.sessionFile.trim() : undefined;
+          session.drainBuffered();
           const restartPending = session.awaitFrame(
             (m) =>
               (m.type === "restarted" && (!m.session || m.session === sessionId)) ||
