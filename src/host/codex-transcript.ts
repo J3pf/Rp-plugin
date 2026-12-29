@@ -97,9 +97,11 @@ function truncateGenericArgs(parsed: Record<string, unknown>): Record<string, un
 export function normalizeCodexToolCall(
   payload: Record<string, unknown>,
   lineIdx: number,
+  fallbackId?: string,
 ): NormalizedCodexTool {
   const rawId = payload.call_id ?? payload.id;
-  const toolCallId = typeof rawId === "string" && rawId.trim() ? rawId.trim() : `codex:${lineIdx}`;
+  const toolCallId =
+    typeof rawId === "string" && rawId.trim() ? rawId.trim() : fallbackId ?? `codex:${lineIdx}`;
   const rawName = typeof payload.name === "string" && payload.name.trim() ? payload.name.trim() : "tool";
   const rawInput = payload.arguments !== undefined ? payload.arguments : payload.input;
   const parsed = parseAgyArgs(rawInput);
@@ -217,7 +219,7 @@ function extractMessageBlocksText(content: unknown, role: "user" | "assistant"):
   return parts.join("\n").trim();
 }
 
-function extractReasoningSummary(summary: unknown): string {
+export function extractCodexReasoningSummary(summary: unknown): string {
   if (typeof summary === "string") return summary.trim();
   if (!Array.isArray(summary)) return "";
   const parts: string[] = [];
@@ -245,7 +247,7 @@ function extractToolOutputText(rawOutput: unknown): string {
   }
 }
 
-function isCodexToolOutputError(payload: Record<string, unknown>, rawOut: string): boolean {
+export function isCodexToolOutputError(payload: Record<string, unknown>, rawOut: string): boolean {
   if (payload.is_error === true) return true;
   const trimmed = rawOut.trim();
   if (trimmed.startsWith("{")) {
@@ -283,7 +285,9 @@ function isCodexToolOutputError(payload: Record<string, unknown>, rawOut: string
  */
 export class CodexTranscriptReader implements AgentTranscriptReader {
   private offset = 0;
-  private remainder = "";
+  private remainder: Buffer = Buffer.alloc(0);
+  private fileIno: number | undefined;
+  private fileDev: number | undefined;
   private lineIndex = 0;
   private lastTimestampMs = 0;
   private lastCompactionAt = 0;
@@ -392,7 +396,12 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
 
   pollNewEvents(): Record<string, unknown>[] {
     const liveEvents: Record<string, unknown>[] = [];
-    const chunk = readTranscriptChunk(this.transcriptPath, this.offset, this.remainder);
+    const chunk = readTranscriptChunk(this.transcriptPath, {
+      offset: this.offset,
+      remainder: this.remainder,
+      ino: this.fileIno,
+      dev: this.fileDev,
+    });
     if (!chunk) return liveEvents;
 
     if (chunk.reset) {
@@ -403,6 +412,8 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
     }
     this.offset = chunk.nextOffset;
     this.remainder = chunk.nextRemainder;
+    this.fileIno = chunk.ino;
+    this.fileDev = chunk.dev;
 
     if (chunk.lines.length > 0) {
       for (let li = 0; li < chunk.lines.length; li++) {
@@ -416,9 +427,10 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
         }
         if (!rec || typeof rec !== "object") continue;
         const idx = this.lineIndex++;
-        const beforeEntriesLen = this.entries.length;
-        this.processRecord(rec, idx, liveEvents);
         const lineByteStart = chunk.lineByteStarts[li];
+        const eidBase = typeof lineByteStart === "number" ? `codex:o${lineByteStart}` : `codex:${idx}`;
+        const beforeEntriesLen = this.entries.length;
+        this.processRecord(rec, idx, eidBase, liveEvents);
         if (typeof lineByteStart === "number") {
           for (let ei = beforeEntriesLen; ei < this.entries.length; ei++) {
             this.entryByteOffsets.set(this.entries[ei]!.eid, lineByteStart);
@@ -438,8 +450,13 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
   }
 
   private resetState(): void {
+    this.offset = 0;
+    this.remainder = Buffer.alloc(0);
+    this.fileIno = undefined;
+    this.fileDev = undefined;
     this.lineIndex = 0;
     this.lastTimestampMs = 0;
+    this.lastCompactionAt = 0;
     this.entries = [];
     this.entryByteOffsets.clear();
     this.hadEarlierBytesOnDisk = false;
@@ -473,6 +490,7 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
   private processRecord(
     rec: CodexTranscriptRecord,
     lineIdx: number,
+    eidBase: string,
     outEvents: Record<string, unknown>[],
   ): void {
     const type = rec.type;
@@ -488,24 +506,24 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
     }
 
     if (type === "compacted") {
-      this.emitCompaction(rec, payload, lineIdx, outEvents);
+      this.emitCompaction(rec, payload, eidBase, outEvents);
       return;
     }
 
     if (type === "event_msg") {
-      this.handleEventMsg(rec, payload, lineIdx, outEvents);
+      this.handleEventMsg(rec, payload, eidBase, outEvents);
       return;
     }
 
     if (type === "response_item") {
-      this.handleResponseItem(rec, payload, lineIdx, outEvents);
+      this.handleResponseItem(rec, payload, lineIdx, eidBase, outEvents);
     }
   }
 
   private emitCompaction(
     rec: CodexTranscriptRecord,
     payload: Record<string, unknown>,
-    lineIdx: number,
+    eidBase: string,
     outEvents: Record<string, unknown>[],
   ): void {
     const at = this.nextTimestamp(rec.timestamp);
@@ -519,7 +537,7 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
       (typeof payload.summary === "string" && payload.summary.trim()) ||
       "Contexto de conversación compactado";
     const summary = truncateBytes(rawMsg, LIMITS.resultMaxBytes).text;
-    const eid = `codex:${lineIdx}:compact`;
+    const eid = `${eidBase}:compact`;
     this.entries.push({ eid, kind: "compaction", at, msg: isRedacted ? {} : { summary } });
     outEvents.push({ type: "session_compact", ...(isRedacted ? {} : { summary }) });
   }
@@ -527,7 +545,7 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
   private handleEventMsg(
     rec: CodexTranscriptRecord,
     payload: Record<string, unknown>,
-    lineIdx: number,
+    eidBase: string,
     outEvents: Record<string, unknown>[],
   ): void {
     const pType = payload.type;
@@ -537,7 +555,7 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
     }
 
     if (pType === "context_compacted" || pType === "compacted") {
-      this.emitCompaction(rec, payload, lineIdx, outEvents);
+      this.emitCompaction(rec, payload, eidBase, outEvents);
       return;
     }
 
@@ -555,7 +573,7 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
       if (typeof payload.message !== "string") return;
       const text = payload.message.trim();
       if (!text) return;
-      this.emitUserMessage("event_msg", text, rec.timestamp, lineIdx, outEvents);
+      this.emitUserMessage("event_msg", text, rec.timestamp, eidBase, outEvents);
       return;
     }
 
@@ -563,7 +581,7 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
       if (typeof payload.message !== "string") return;
       const text = payload.message.trim();
       if (!text) return;
-      this.emitAssistantMessage("event_msg", text, rec.timestamp, lineIdx, outEvents);
+      this.emitAssistantMessage("event_msg", text, rec.timestamp, eidBase, outEvents);
     }
   }
 
@@ -600,6 +618,7 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
     rec: CodexTranscriptRecord,
     payload: Record<string, unknown>,
     lineIdx: number,
+    eidBase: string,
     outEvents: Record<string, unknown>[],
   ): void {
     const pType = payload.type;
@@ -610,24 +629,24 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
       if (role === "user") {
         const text = extractMessageBlocksText(payload.content, "user");
         if (!text) return;
-        this.emitUserMessage("response_item", text, rec.timestamp, lineIdx, outEvents);
+        this.emitUserMessage("response_item", text, rec.timestamp, eidBase, outEvents);
         return;
       }
       if (role === "assistant") {
         const text = extractMessageBlocksText(payload.content, "assistant");
         if (!text) return;
-        this.emitAssistantMessage("response_item", text, rec.timestamp, lineIdx, outEvents);
+        this.emitAssistantMessage("response_item", text, rec.timestamp, eidBase, outEvents);
       }
       return;
     }
 
     if (pType === "reasoning") {
-      const summary = extractReasoningSummary(payload.summary);
+      const summary = extractCodexReasoningSummary(payload.summary);
       if (!summary) return;
       const isRedacted = this.redact();
       if (isRedacted) return;
       const at = this.nextTimestamp(rec.timestamp);
-      const eid = `codex:${lineIdx}`;
+      const eid = eidBase;
       const thinking = truncateBytes(summary, LIMITS.thinkingMaxBytes).text;
       const msg = {
         role: "assistant",
@@ -643,9 +662,9 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
       this.lastUserEmit = null;
       this.lastAssistantEmit = null;
       const at = this.nextTimestamp(rec.timestamp);
-      const eid = `codex:${lineIdx}`;
+      const eid = eidBase;
       const isRedacted = this.redact();
-      const norm = normalizeCodexToolCall(payload, lineIdx);
+      const norm = normalizeCodexToolCall(payload, lineIdx, eidBase);
 
       const toolCallBlock = {
         type: "toolCall",
@@ -689,11 +708,11 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
       this.lastUserEmit = null;
       this.lastAssistantEmit = null;
       const at = this.nextTimestamp(rec.timestamp);
-      const eid = `codex:${lineIdx}`;
+      const eid = eidBase;
       const isRedacted = this.redact();
 
       const rawId = payload.call_id ?? payload.id;
-      const toolCallId = typeof rawId === "string" && rawId.trim() ? rawId.trim() : `codex:${lineIdx}`;
+      const toolCallId = typeof rawId === "string" && rawId.trim() ? rawId.trim() : eidBase;
       const pending = this.pendingTools.get(toolCallId);
       if (pending) {
         this.pendingTools.delete(toolCallId);
@@ -733,7 +752,7 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
     source: "event_msg" | "response_item",
     text: string,
     rawTs: unknown,
-    lineIdx: number,
+    eidBase: string,
     outEvents: Record<string, unknown>[],
   ): void {
     if (this.lastUserEmit && this.lastUserEmit.source !== source && this.lastUserEmit.text === text) {
@@ -749,7 +768,7 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
     }
 
     const at = this.nextTimestamp(rawTs);
-    const eid = `codex:${lineIdx}`;
+    const eid = eidBase;
     const isRedacted = this.redact();
     const contentBlocks: unknown[] = [{ type: "text", text: truncateBytes(text, LIMITS.resultMaxBytes).text }];
     if (!isRedacted) {
@@ -772,7 +791,7 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
     source: "event_msg" | "response_item",
     text: string,
     rawTs: unknown,
-    lineIdx: number,
+    eidBase: string,
     outEvents: Record<string, unknown>[],
   ): void {
     if (this.lastAssistantEmit && this.lastAssistantEmit.source !== source && this.lastAssistantEmit.text === text) {
@@ -783,7 +802,7 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
     this.lastAssistantEmit = { source, text };
 
     const at = this.nextTimestamp(rawTs);
-    const eid = `codex:${lineIdx}`;
+    const eid = eidBase;
     const isRedacted = this.redact();
     const usageField = this.lastUsage ? { usage: { ...this.lastUsage } } : {};
     const contentBlocks: unknown[] = [{ type: "text", text: truncateBytes(text, LIMITS.resultMaxBytes).text }];

@@ -141,7 +141,9 @@ interface ChildCursor {
   convId: string;
   transcriptPath: string;
   offset: number;
-  remainder: string;
+  remainder: Buffer;
+  fileIno?: number;
+  fileDev?: number;
   lastStepIndex: number;
   tools: string[];
   toolCalls: number;
@@ -219,7 +221,9 @@ function mediaUriToPath(uri: unknown): string | null {
  */
 export class AgyTranscriptReader implements AgentTranscriptReader {
   private offset = 0;
-  private remainder = "";
+  private remainder: Buffer = Buffer.alloc(0);
+  private fileIno: number | undefined;
+  private fileDev: number | undefined;
   private lastStepIndex = -1;
   private pendingTools: PendingTool[] = [];
   private entries: SnapshotEntry[] = [];
@@ -537,7 +541,12 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
   /** Read any newly appended lines from transcript.jsonl and active child transcripts, converting them into live events. */
   pollNewEvents(): Record<string, unknown>[] {
     const liveEvents: Record<string, unknown>[] = [];
-    const chunk = readTranscriptChunk(this.transcriptPath, this.offset, this.remainder);
+    const chunk = readTranscriptChunk(this.transcriptPath, {
+      offset: this.offset,
+      remainder: this.remainder,
+      ino: this.fileIno,
+      dev: this.fileDev,
+    });
 
     if (chunk) {
       if (chunk.reset) {
@@ -553,6 +562,7 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
         this.bgTasks.clear();
         this.todos = [];
         this.activeSchedule = null;
+        this.lastTopic = null;
         this.lastModel = null;
         this.lastContextUsage = null;
         this.fullStepsCache = null;
@@ -562,6 +572,8 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
       }
       this.offset = chunk.nextOffset;
       this.remainder = chunk.nextRemainder;
+      this.fileIno = chunk.ino;
+      this.fileDev = chunk.dev;
 
       if (chunk.lines.length > 0) {
         let fullStepsMap: Map<number, AgyStepRaw> | null | undefined;
@@ -840,6 +852,7 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
       const unchangedVerified =
         cursor.verifiedIno !== undefined &&
         st.ino === cursor.verifiedIno &&
+        (cursor.fileDev === undefined || st.dev === cursor.fileDev) &&
         st.mtimeMs === cursor.verifiedMtimeMs &&
         st.size === cursor.verifiedSize &&
         st.size === cursor.offset;
@@ -849,7 +862,12 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
           cursor.verifiedMtimeMs = st.mtimeMs;
           cursor.verifiedSize = st.size;
           cursor.lastActivityAt = Math.max(cursor.lastActivityAt, st.mtimeMs);
-          chunk = readTranscriptChunk(cursor.transcriptPath, cursor.offset, cursor.remainder);
+          chunk = readTranscriptChunk(cursor.transcriptPath, {
+            offset: cursor.offset,
+            remainder: cursor.remainder,
+            ino: cursor.fileIno,
+            dev: cursor.fileDev,
+          });
         } else {
           cursor.verifiedIno = undefined;
         }
@@ -868,6 +886,8 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
       }
       cursor.offset = chunk.nextOffset;
       cursor.remainder = chunk.nextRemainder;
+      cursor.fileIno = chunk.ino;
+      cursor.fileDev = chunk.dev;
 
       for (const rawLine of chunk.lines) {
         const line = rawLine.trim();
@@ -1554,7 +1574,7 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
               convId: ref.conversationId,
               transcriptPath: childPath,
               offset: 0,
-              remainder: "",
+              remainder: Buffer.alloc(0),
               lastStepIndex: -1,
               tools: [],
               toolCalls: 0,

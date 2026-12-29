@@ -699,8 +699,8 @@ describe("codex-transcript", () => {
     });
     reader.readSnapshot();
 
-    expect(candidates).toEqual([{ eid: "codex:0", filePath: path.resolve(cwdDir, "chart.png") }]);
-    const mediaEv = reader.attachUploadedMedia("codex:0", path.resolve(cwdDir, "chart.png"), {
+    expect(candidates).toEqual([{ eid: "codex:o0", filePath: path.resolve(cwdDir, "chart.png") }]);
+    const mediaEv = reader.attachUploadedMedia("codex:o0", path.resolve(cwdDir, "chart.png"), {
       type: "image_ref",
       blobId: "blob_codex_1",
       mimeType: "image/png",

@@ -30,6 +30,7 @@ import { readEarlierTranscriptPage, type EarlierHistoryPage } from "./bridge/ear
 const MAX_SUBAGENTS = 100;
 const MAX_SUBAGENT_RESULT_BYTES = 4096;
 const MAX_SEEN_IDS = 8192;
+const MAX_CURSOR_BYTES = 256;
 
 const IGNORED_ENTRY_TYPES = new Set([
   "queue-operation",
@@ -269,7 +270,9 @@ export function normalizeClaudeToolUse(
  */
 export class ClaudeTranscriptReader implements AgentTranscriptReader {
   private offset = 0;
-  private remainder = "";
+  private remainder: Buffer = Buffer.alloc(0);
+  private fileIno: number | undefined;
+  private fileDev: number | undefined;
   private lineSeq = 0;
   private lastEntryAt = 0;
   private lastCompactBoundaryAt = 0;
@@ -277,6 +280,7 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
   private entries: SnapshotEntry[] = [];
   private entryByteOffsets = new Map<string, number>();
   private hadEarlierBytesOnDisk = false;
+  private droppedMidLineAtByte: number | null = null;
   private pendingTools = new Map<string, PendingClaudeTool>();
   private subagents = new Map<string, SubagentUpdateEvent>();
   private subagentObservedAt = new Map<string, number>();
@@ -410,14 +414,26 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
     const { entries, truncated: snapTruncated } = buildBoundedTranscriptSnapshot(this.entries, SNAPSHOT_LIMIT, MAX_SNAPSHOT_BYTES);
     const oldestEid = entries[0]?.eid ?? null;
     const oldestByte = oldestEid ? this.entryByteOffsets.get(oldestEid) : undefined;
-    const hasEarlierOnDisk = this.hadEarlierBytesOnDisk && (oldestByte === undefined || oldestByte > 0);
+    const firstKeptIdx = this.entries.length - entries.length;
+    const prevEntryInBuffer = firstKeptIdx > 0 ? this.entries[firstKeptIdx - 1] : undefined;
+    const prevByteInBuffer = prevEntryInBuffer ? this.entryByteOffsets.get(prevEntryInBuffer.eid) : undefined;
+    const cutMidLine =
+      oldestByte !== undefined &&
+      ((prevByteInBuffer !== undefined && prevByteInBuffer === oldestByte) ||
+        (firstKeptIdx === 0 && this.droppedMidLineAtByte === oldestByte));
+    const hasEarlierOnDisk = this.hadEarlierBytesOnDisk && (oldestByte === undefined || oldestByte > 0 || cutMidLine);
     const truncated = snapTruncated || hasEarlierOnDisk;
-    const historyBefore =
-      truncated && oldestEid
-        ? oldestByte !== undefined && oldestByte > 0
-          ? `off:${oldestByte}`
-          : oldestEid
-        : null;
+    let historyBefore: string | null = null;
+    if (truncated && oldestEid) {
+      if (cutMidLine && oldestByte !== undefined && oldestByte >= 0) {
+        const anchored = `off:${oldestByte}:${oldestEid}`;
+        historyBefore = Buffer.byteLength(anchored, "utf8") <= MAX_CURSOR_BYTES ? anchored : oldestEid;
+      } else if (oldestByte !== undefined && oldestByte > 0) {
+        historyBefore = `off:${oldestByte}`;
+      } else {
+        historyBefore = oldestEid;
+      }
+    }
     return { entries, truncated, historyBefore, events };
   }
 
@@ -435,7 +451,12 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
 
   pollNewEvents(): Record<string, unknown>[] {
     const liveEvents: Record<string, unknown>[] = [];
-    const chunk = readTranscriptChunk(this.transcriptPath, this.offset, this.remainder);
+    const chunk = readTranscriptChunk(this.transcriptPath, {
+      offset: this.offset,
+      remainder: this.remainder,
+      ino: this.fileIno,
+      dev: this.fileDev,
+    });
     if (!chunk) return liveEvents;
 
     if (chunk.reset) {
@@ -446,6 +467,8 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
     }
     this.offset = chunk.nextOffset;
     this.remainder = chunk.nextRemainder;
+    this.fileIno = chunk.ino;
+    this.fileDev = chunk.dev;
 
     if (chunk.lines.length > 0) {
       for (let li = 0; li < chunk.lines.length; li++) {
@@ -484,9 +507,16 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
 
       if (this.entries.length > SNAPSHOT_LIMIT * 2) {
         this.hadEarlierBytesOnDisk = true;
-        const dropped = this.entries.slice(0, this.entries.length - SNAPSHOT_LIMIT - 20);
+        const cutIdx = this.entries.length - SNAPSHOT_LIMIT - 20;
+        const dropped = this.entries.slice(0, cutIdx);
+        const lastDroppedByte = dropped.length > 0 ? this.entryByteOffsets.get(dropped[dropped.length - 1]!.eid) : undefined;
+        const firstKeptByte = this.entries[cutIdx] ? this.entryByteOffsets.get(this.entries[cutIdx]!.eid) : undefined;
+        this.droppedMidLineAtByte =
+          lastDroppedByte !== undefined && firstKeptByte !== undefined && lastDroppedByte === firstKeptByte
+            ? firstKeptByte
+            : null;
         for (const d of dropped) this.entryByteOffsets.delete(d.eid);
-        this.entries = this.entries.slice(this.entries.length - SNAPSHOT_LIMIT - 20);
+        this.entries = this.entries.slice(cutIdx);
       }
     }
 
@@ -495,15 +525,20 @@ export class ClaudeTranscriptReader implements AgentTranscriptReader {
 
   private resetState(): void {
     this.offset = 0;
-    this.remainder = "";
+    this.remainder = Buffer.alloc(0);
+    this.fileIno = undefined;
+    this.fileDev = undefined;
     this.lineSeq = 0;
     this.lastEntryAt = 0;
+    this.lastCompactBoundaryAt = 0;
     this.seenIds.clear();
     this.entries = [];
     this.entryByteOffsets.clear();
     this.hadEarlierBytesOnDisk = false;
+    this.droppedMidLineAtByte = null;
     this.pendingTools.clear();
     this.subagents.clear();
+    this.subagentObservedAt.clear();
     this.lastTopic = null;
     this.lastModel = null;
     this.lastContextUsage = null;
