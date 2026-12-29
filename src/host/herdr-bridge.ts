@@ -1959,6 +1959,7 @@ export class BridgedAgentSession {
     this.mediaSnapshotTimer = null;
     this.mediaPendingQueue = [];
     this.mediaQueuedKeys.clear();
+    this.mediaUploader.dispose();
     if (this.reconnectDebounce) clearTimeout(this.reconnectDebounce);
     this.reconnectDebounce = null;
     if (this.commandTimer) clearTimeout(this.commandTimer);

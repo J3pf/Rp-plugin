@@ -654,6 +654,103 @@ describe("4R Hardening T1 — Extension E2E, Protocol, SessionSealingController,
       expect(deliveredEvents.length).toBeLessThanOrEqual(4);
       conn.stop();
     });
+
+    it("preserves FIFO wire order when transport drops while single-hop sealChain transform is in flight", async () => {
+      const sent: Envelope[] = [];
+      let allowSend = true;
+      let releaseFirstSeal!: () => void;
+      const firstSealGate = new Promise<void>((resolve) => {
+        releaseFirstSeal = resolve;
+      });
+      let transformCount = 0;
+
+      let handlers!: Parameters<NonNullable<ConstructorParameters<typeof Connection>[0]["transportFactory"]>>[1];
+      const transport: Transport = {
+        name: "ws",
+        start() {
+          handlers.onOpen();
+          handlers.onMessage(envelope("agent.welcome", { serverTime: Date.now(), lastSeq: null, pendingAnswers: [] }));
+        },
+        send(env) {
+          if (!allowSend) return false;
+          sent.push(env);
+          return true;
+        },
+        close() {},
+      };
+
+      const conn = new Connection({
+        relayUrl: "http://127.0.0.1:1",
+        token: "tok",
+        agentId: "a1",
+        instance: "i1",
+        sealer: {
+          devices: () => [{ deviceId: "dev-1", pubkey: phone.pubkey }],
+          pins: () => [{ deviceId: "dev-1", pubkey: phone.pubkey }],
+          issues: () => [],
+          awaitDirectory: () => false,
+          async transform(_t, d) {
+            transformCount++;
+            if (transformCount === 1) await firstSealGate;
+            return d;
+          },
+        },
+        makeHello: () => ({ agentId: "a1" }),
+        onWelcome: () => {},
+        onMessage: () => {},
+        transportFactory: (_name, h) => {
+          handlers = h;
+          return transport;
+        },
+      });
+      conn.start();
+      expect(conn.connected).toBe(true);
+
+      // Enqueue prompt.open on the fast path, then prompt.resolved into this.queue while transform is in flight.
+      conn.send("prompt.open", { promptId: "P-ORD" });
+      conn.send("prompt.resolved", { promptId: "P-ORD", by: "remote", answer: null });
+
+      // Refuse transport send (or simulate drop) right before transform resolves.
+      allowSend = false;
+      releaseFirstSeal();
+      await new Promise((r) => setTimeout(r, 25));
+
+      // Re-enable transport and reconnect/flush: prompt.open MUST arrive before prompt.resolved!
+      allowSend = true;
+      handlers.onMessage(envelope("agent.welcome", { serverTime: Date.now(), lastSeq: null, pendingAnswers: [] }));
+      await vi.waitFor(() => expect(sent.some((e) => e.t === "prompt.resolved")).toBe(true));
+
+      const types = sent.map((e) => e.t).filter((t) => t === "prompt.open" || t === "prompt.resolved");
+      expect(types).toEqual(["prompt.open", "prompt.resolved"]);
+      conn.stop();
+    });
+
+    it("Runtime.dispose() disposes its AgentMediaUploader aborting in-flight uploads", async () => {
+      const fakeConn = {
+        connected: true,
+        transportName: "ws" as const,
+        start: vi.fn(),
+        stop: vi.fn(),
+        send: vi.fn(),
+        sendDirect: vi.fn(),
+        whenConnected: async () => true,
+      };
+      const { pi } = makePi();
+      const ctx = makeCtx({ sessionId: "sess-media-dispose" });
+      const runtime = new Runtime(
+        pi,
+        ctx,
+        baseConfig("http://127.0.0.1:1", { e2e: false, redactContent: false }),
+        detectStaticEnv({}),
+        "startup",
+        { connectionFactory: () => fakeConn as any, detectTheme: () => null },
+      );
+      const uploader = (runtime as any).mediaUploader;
+      expect(uploader).toBeTruthy();
+      const disposeSpy = vi.spyOn(uploader, "dispose");
+      await runtime.dispose();
+      expect(disposeSpy).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe("W-09 & W-17: DesktopRpcBridge serialization and GentleControlPi typing", () => {

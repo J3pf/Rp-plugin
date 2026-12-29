@@ -1084,7 +1084,7 @@ export class Connection {
             return;
           }
           if (this.stopped) return;
-          this.sendEnvelope(t, body, opts);
+          this.sendEnvelope(t, body, opts, true);
         } catch (err) {
           this.log(`e2e: unexpected sealChain error for ${t}: ${errMsg(err)}`);
         } finally {
@@ -1113,7 +1113,7 @@ export class Connection {
   /** Target signature (`deviceId:pubkey`) active when `sealFailure` latched, preventing false recovery on the same bad key. */
   private sealFailureTargetSig: string | null = null;
 
-  private sendEnvelope<D>(t: string, d: D, opts: { id?: string; re?: string } = {}): void {
+  private sendEnvelope<D>(t: string, d: D, opts: { id?: string; re?: string } = {}, front = false): void {
     const env = envelope(t, d, opts);
     const payload = JSON.stringify(env);
     const bytes = frameByteLength(payload);
@@ -1124,7 +1124,7 @@ export class Connection {
     }
     const critical = CRITICAL_TYPES.has(t);
     if (this.connected && this.t?.send(env, payload)) return;
-    this.enqueue(env, critical, false, payload, bytes);
+    this.enqueue(env, critical, front, payload, bytes);
   }
 
   /** Send during the onWelcome callback (before the queue is flushed). */

@@ -1102,10 +1102,12 @@ describe("S3 — herdr-bridge & agy-control-helpers hardening (C-05, W-08, W-17)
       expect((bridge as any).retiringOrphans.size).toBe(1);
 
       // Stopping bridge tears down retiringOrphans AND clears orphanTimers immediately
+      const uploaderDisposeSpy = vi.spyOn((session as any).mediaUploader, "dispose");
       bridge.stop();
       expect((bridge as any).retiringOrphans.size).toBe(0);
       expect((bridge as any).orphanTimers.size).toBe(0);
       expect((session as any).disposed).toBe(true);
+      expect(uploaderDisposeSpy).toHaveBeenCalled();
     } finally {
       bridge.stop();
     }

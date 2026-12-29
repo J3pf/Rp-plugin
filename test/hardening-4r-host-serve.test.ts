@@ -564,6 +564,11 @@ describe("W-17, S-01, S-03: path-guard, media-upload dispose, config errors, Bra
     const cfg = normalizeHostConfig({ roots: [root] });
 
     expect(() => readHostFile(cfg, repo, outMd, { homeDir: fakeHome })).toThrow(HostError);
+    // Lexical traversal variants (/./ and /x/../) must not bypass assertAgyArtifactWorkspaceInRoots
+    const outDotPath = `${outDir}/./plan.md`;
+    const outParentPath = `${outDir}/sub/../plan.md`;
+    expect(() => readHostFile(cfg, repo, outDotPath, { homeDir: fakeHome })).toThrow(/outside allowed roots/i);
+    expect(() => readHostFile(cfg, repo, outParentPath, { homeDir: fakeHome })).toThrow(/outside allowed roots/i);
     // Missing file under out-of-roots conversation also throws bad_request (no existence oracle)
     try {
       readHostFile(cfg, repo, path.join(outDir, "missing.md"), { homeDir: fakeHome });
@@ -577,6 +582,12 @@ describe("W-17, S-01, S-03: path-guard, media-upload dispose, config errors, Bra
 
     await expect(
       exportHostFile({ relayUrl: "http://127.0.0.1:1", token: "t", cfg, cwd: repo, path: outMd, homeDir: fakeHome }),
+    ).rejects.toThrow(/outside allowed roots/i);
+    await expect(
+      exportHostFile({ relayUrl: "http://127.0.0.1:1", token: "t", cfg, cwd: repo, path: outDotPath, homeDir: fakeHome }),
+    ).rejects.toThrow(/outside allowed roots/i);
+    await expect(
+      exportHostFile({ relayUrl: "http://127.0.0.1:1", token: "t", cfg, cwd: repo, path: outParentPath, homeDir: fakeHome }),
     ).rejects.toThrow(/outside allowed roots/i);
   });
 

@@ -180,7 +180,8 @@ function trimIncompleteUtf8Tail(buf) {
  * BEFORE resolving the artifact file (preventing cross-workspace reads and existence oracles).
  */
 export function assertAgyArtifactWorkspaceInRoots(cfg, requestedPath, homeDir = os.homedir()) {
-    const segments = requestedPath.replace(/\\/g, "/").split("/").filter(Boolean);
+    const normalized = path.resolve(requestedPath);
+    const segments = normalized.replace(/\\/g, "/").split("/").filter(Boolean);
     if (segments.length < 3)
         return;
     const brainSeg = segments[segments.length - 3]?.toLowerCase();
