@@ -5,6 +5,23 @@ All notable changes to `@j3pf/pi-rp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-29
+
+Integración completa de **AGY v1.6.4+** (backend `acp` opt-in, catálogo/artefactos Brain, hooks con firma HMAC `overwrite` y telemetría `agy-statusline`/`piquota`), **Gentle Shell v0.1.39+** (`hello` v1 stdio con `hold` acotado por TTL, `restart_if_idle` y **Perfiles v2**), paginadores stateless de historial pre-compactación (`agent.history.earlier`), `PromptContext` sellado E2E y endurecimiento completo **4R**.
+
+### Added
+- **AGY v1.6.4+ (`agy-acp`, `agy-catalog`, `agy-statusline`, `gate.agyTools`)**:
+  - Backend JSON-RPC 2.0 `agy acp` opt-in y `AgyServerClient` (`ConversationService`) con separación de `thinking`/`text`, `OSC 9;4` y ventana de flush al cierre.
+  - RPCs `host.agy_catalog` y `host.agy_artifacts` (exportación confinada de artefactos Brain), flags de lanzamiento validados, control plane AGY en `BridgedAgentSession`, compuerta HMAC con texto `overwrite` editable, hooks `Stop`/`SessionStart`, `update_steps` todos, eventos `"error"`, `schedule` y telemetría `agy-statusline` + `piquota`.
+- **Historial pre-compactación (`agent.history.earlier`)**: paginadores stateless con cursores anclados por desplazamiento de byte (`off:<byte>:<eid>`) para AGY, Claude JSONL (preservando bloques hermanos en cortes a mitad de línea) y Codex, soportando transcripciones > 8 MiB.
+- **Gentle Shell v0.1.39+ y Perfiles v2**: handshake `hello` v1 sobre stdio en `gentle-shell-server`, sesiones `hold` acotadas por TTL, reutilización de sesión en `restart_if_idle`, `undo`/`details`/`close_asleep`, y puente `desktop-rpc/v1` para `get_profile_editor`/`save_profile` (removiendo `confirmation`).
+- **E2E `PromptContext`**: sellado `enc1` para todos los campos de `PromptContext` y endurecimiento de `SessionSealingController`.
+
+### Fixed & Hardened (4R Audit)
+- **Seguridad y E2E**: cierre de fugas/bypasses de sellado, normalización léxica estricta en `assertAgyArtifactWorkspaceInRoots`, saneamiento de entorno/E2E en Direct Mode, `git_discard`, orden FIFO en `Connection.send()` tras reconexión durante `sealer.transform`, y liberación de `AgentMediaUploader` en `Runtime` y `BridgedAgentSession`.
+- **Transcripciones, Host y Teardown**: corrección del paginador inverso > 256 KiB con offsets UTF-8 sobre `Buffer` crudo y seguimiento de inodo; endurecimiento de holds/raíces en `gentle-shell-server`, pipes/snapshots/redacción en `agy-acp`, teardown de `herdr-bridge` y reaping del supervisor/shutdown.
+- **Contrato y CI**: validación completa de fixtures del relay, SHAs fijados en CI y verificación `dist:check` de artefactos compilados.
+
 ## [0.11.1] - 2026-12-23
 
 Resiliencia ante caídas de multiplexores, visibilidad en tiempo real de compactaciones de contexto y seguimiento preciso de subagentes activos en sesiones puenteadas.
