@@ -4,7 +4,7 @@ import type { Danger, PromptCategory } from "../../shared/protocol.ts";
 
 export const AGENTS_GLYPH = "❀ ";
 
-export interface PromptContext {
+export interface PromptClassificationContext {
   category: PromptCategory;
   danger?: Danger;
   tool?: { name: string; args: unknown };
@@ -13,7 +13,7 @@ export interface PromptContext {
 }
 
 /** Our own gate / rp_ask_user wrap their dialogs in this context so the classifier can tell them apart. */
-export const promptContext = new AsyncLocalStorage<PromptContext>();
+export const promptContext = new AsyncLocalStorage<PromptClassificationContext>();
 
 export interface Classification {
   category: PromptCategory;

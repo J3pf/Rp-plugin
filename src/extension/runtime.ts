@@ -1,9 +1,7 @@
 // Per-session state: created in session_start, destroyed in session_shutdown (PLAN §5).
-import fs from "node:fs";
 import os from "node:os";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { CLOSE, newId, type AgentControlRequestBody, type AgentEventPayload, type AgentHelloBody, type AgentHistoryEarlierRequestBody, type AgentStatus, type Answer, type Envelope, type GentleMode, type PromptOpen, type TodoTask, type WelcomeBody } from "../shared/protocol.ts";
-import { hasSealed } from "../shared/e2e/seal.ts";
+import { CLOSE, newId, toAgentSubagentSummaries, type AgentControlRequestBody, type AgentEventPayload, type AgentHelloBody, type AgentHistoryEarlierRequestBody, type AgentStatus, type Envelope, type GentleMode, type PromptOpen, type TodoTask, type WelcomeBody } from "../shared/protocol.ts";
 import { parseTodoTasks, redactTodoTasks, replayTodoBranch } from "./todos.ts";
 import { LruSet, errMsg, preview, safeUser, sha256 } from "../shared/util.ts";
 import { AgentMediaUploader, MAX_RAW_IMAGE_BYTES, type ImageRef } from "../shared/media-upload.ts";
@@ -13,10 +11,9 @@ import { resolveInboxDir } from "./config.ts";
 import { detectHostUi, GENTLE_ASK_TOOLS, type GentleHostUi, type StaticEnv, type HerdrLocation } from "./environment.ts";
 import { detectPiVersion, detectGentleVersion, detectActiveTheme, gentleFreeTextByDefault, gentleRangeLabel, gentleVersionSupported, terminalStdin, toolNames, warnOnce } from "./compat.ts";
 import { Connection, type ConnState, type TransportName } from "./connection.ts";
-import { createSealer, type Sealer } from "./sealing.ts";
+import { SessionSealingController } from "./sealing-session.ts";
 import type { DeviceKey } from "../shared/e2e/directory.ts";
-import { loadOrCreateMachineIdentity, readDevicePins, type DevicePin } from "../shared/e2e/identity.ts";
-import { machineKeyPath } from "../shared/platform.ts";
+import type { DevicePin } from "../shared/e2e/identity.ts";
 import { Forwarder, type ForwardedEvent } from "./forwarder.ts";
 import { buildEarlierHistoryEntries, buildSnapshotEntries, collectSnapshotToolCallIds } from "./snapshot.ts";
 import { StatusTracker } from "./status.ts";
@@ -120,8 +117,8 @@ export class Runtime {
   private mediaRefreshTimer: NodeJS.Timeout | null = null;
   /** Static facts copied from ctx: reading a stale ctx (after reload/dispose) throws in Pi. */
   private info: { mode: string; cwd: string; hasUI: boolean; sessionFile: string | null; sessionName: string | null };
-  /** Content sealing for protocol v2; absent when no machine key can be loaded. */
-  private sealer: Sealer | null = null;
+  /** Content sealing controller for protocol v2. */
+  private readonly sealing: SessionSealingController;
 
   constructor(
     readonly pi: ExtensionAPI,
@@ -150,7 +147,8 @@ export class Runtime {
         this.conn.send("agent.status", { status, ...(detail ? { detail } : {}) });
         const openPrompt = status === "waiting_input" ? this.broker.openPrompts()[0] : undefined;
         const kind = openPrompt?.category === "permission" ? "permission" : "question";
-        const msg = this.cfg.redactContent ? undefined : (openPrompt?.title || detail || undefined);
+        const openTitle = typeof openPrompt?.title === "string" ? openPrompt.title : undefined;
+        const msg = this.cfg.redactContent ? undefined : (openTitle || detail || undefined);
         this.osc7501.emitStatus(status, msg, status === "waiting_input" ? kind : undefined);
       },
       (items) => {
@@ -208,7 +206,11 @@ export class Runtime {
       onAgentSettled: (aborted) => {
         this.comm.onAgentSettled(aborted);
         this.subagents.onAgentSettled(aborted);
-        this.statuses.idle();
+        if (this.lastError === null) {
+          this.statuses.settle();
+        } else {
+          this.statuses.setCompacting(false);
+        }
         this.syncContextUsage();
         void this.refreshGit();
         const w = this.settledWaiters.splice(0);
@@ -291,16 +293,35 @@ export class Runtime {
       },
     });
 
-    this.sealer = this.buildSealer();
+    this.sealing = new SessionSealingController({
+      enabled: this.cfg.e2e,
+      ctx: () => ({
+        agentId: this.agentId,
+        agentLabel: this.info.sessionName ?? `pi@${os.hostname()}`,
+        machineId: this.cfg.machineId ?? "",
+        machineName: this.cfg.machine.name ?? os.hostname(),
+        machineContext: this.cfg.machine.context ?? "personal",
+      }),
+      onLog: (m) => this.log(m),
+      onSealerLog: (m) => this.notify(m, "info"),
+      onInitError: (err) => this.notify(`RP: sin cifrado de extremo a extremo (${errMsg(err)})`, "warning"),
+      onIssue: (issue) => this.notify(`RP: ${issue}`, "error"),
+      onPersistError: (err) =>
+        this.notify(
+          `RP: no se pudieron guardar las claves de dispositivos; el cifrado se rechaza y no se envía contenido en claro (${errMsg(err)})`,
+          "error",
+        ),
+      onUnsealError: (msg) => this.notify(msg, "error"),
+    });
     const connOpts: ConstructorParameters<typeof Connection>[0] = {
-      sealer: this.sealer ?? undefined,
+      sealer: this.sealing.sealer ?? undefined,
       relayUrl: cfg.relayUrl!,
       token: cfg.machineToken!,
       agentId: this.agentId,
       instance: this.instance,
       makeHello: () => this.makeHello(),
       onWelcome: (w) => this.onWelcome(w),
-      onDevicesUpdate: (u) => this.applyDeviceDirectory(u.devices),
+      onDevicesUpdate: (u) => this.sealing.applyDeviceDirectory(u.devices),
       onMessage: (env) => this.onRelayMessage(env),
       onState: (s, t, d) => this.onConnState(s, t, d),
       onFatal: (code, reason) => this.onFatal(code, reason),
@@ -310,55 +331,17 @@ export class Runtime {
     this.conn = opts.connectionFactory ? opts.connectionFactory(connOpts) : new Connection(connOpts);
   }
 
-  /**
-   * Loads (or creates) the machine key and builds the sealer. A missing or unreadable key must not
-   * break the session: the plugin then runs in clear, exactly like a v1 client.
-   */
-  private buildSealer(): Sealer | null {
-    if (!this.cfg.e2e) return null;
-    const keyPath = machineKeyPath();
-    try {
-      const stored = loadOrCreateMachineIdentity(keyPath);
-      return createSealer({
-        identity: stored.identity,
-        pins: stored.devicePins,
-        savePins: stored.saveDevicePins,
-        loadPins: () => {
-          if (!fs.existsSync(keyPath)) {
-            throw new Error(`machine key at ${keyPath} is missing; refusing to reload device pins`);
-          }
-          const reloaded = loadOrCreateMachineIdentity(keyPath);
-          if (reloaded.identity.keyId !== stored.identity.keyId) {
-            throw new Error(`machine key at ${keyPath} changed; refusing to reload device pins`);
-          }
-          return reloaded.devicePins;
-        },
-        ctx: () => ({
-          agentId: this.agentId,
-          agentLabel: this.info.sessionName ?? `pi@${os.hostname()}`,
-          machineId: this.cfg.machineId ?? "",
-          machineName: this.cfg.machine.name ?? os.hostname(),
-          machineContext: this.cfg.machine.context ?? "personal",
-        }),
-        onLog: (m) => this.notify(m, "info"),
-      });
-    } catch (err) {
-      this.notify(`RP: sin cifrado de extremo a extremo (${errMsg(err)})`, "warning");
-      return null;
-    }
-  }
-
   /** Pins currently accepted by this runtime; disk fallback is read-only and does not create a key. */
   devicePins(): DevicePin[] {
-    return this.sealer?.pins() ?? readDevicePins(machineKeyPath());
+    return this.sealing.devicePins();
   }
 
   deviceRePairCandidate(deviceId: string): DeviceKey | null {
-    return this.sealer?.rePairCandidate(deviceId) ?? null;
+    return this.sealing.rePairCandidate(deviceId);
   }
 
   rePairDevice(deviceId: string, expectedPubkey: string): boolean {
-    const ok = this.sealer?.rePairDevice(deviceId, expectedPubkey) ?? false;
+    const ok = this.sealing.rePairDevice(deviceId, expectedPubkey);
     if (ok) this.conn.tryRecoverSealFailure();
     return ok;
   }
@@ -659,53 +642,17 @@ export class Runtime {
     }
   }
 
-  private applyDeviceDirectory(devices: unknown): void {
-    if (!this.sealer) return;
-    try {
-      this.sealer.reloadPins?.();
-    } catch (err) {
-      this.log(`e2e: failed to reload device pins from disk (${errMsg(err)})`);
-    }
-    try {
-      this.sealer.updateDevices(devices, { trustFirstUse: true });
-      for (const issue of this.sealer.issues()) this.notify(`RP: ${issue}`, "error");
-    } catch (err) {
-      this.notify(`RP: no se pudieron guardar las claves de dispositivos; el cifrado se rechaza y no se envía contenido en claro (${errMsg(err)})`, "error");
-    }
-  }
-
   private onWelcome(w: WelcomeBody): void {
-    this.applyDeviceDirectory((w as { devices?: unknown }).devices);
+    this.sealing.applyDeviceDirectory((w as { devices?: unknown }).devices);
     this.sendSnapshot(true, w.lastSeq);
     this.conn.sendDirect("agent.status", { status: this.statuses.current });
     const items = this.filterStatuses(this.statuses.snapshot());
     if (Object.keys(items).length) this.conn.sendDirect("agent.statuses", { items });
     this.conn.needsSnapshot = false;
     for (const p of pendingAnswers(w)) {
-      const unsealed = this.unsealPendingAnswer(p);
+      const unsealed = this.sealing.unsealPendingAnswer(p.promptId, p.answer, p.deviceId);
       if (unsealed) this.broker.handleAnswer(unsealed.promptId, unsealed.answer);
     }
-  }
-
-  private unsealPendingAnswer(p: { promptId: string; answer: Answer; deviceId?: string }): { promptId: string; answer: Answer } | null {
-    if (this.sealer) {
-      try {
-        const res = this.sealer.unsealInbound("prompt.answer", p) as { promptId: string; answer: Answer };
-        return res;
-      } catch (err) {
-        const msg = `RP: no se pudo descifrar prompt.answer pendiente (${errMsg(err)})`;
-        this.log(`e2e: failed to unseal pending prompt.answer ${p.promptId}: ${errMsg(err)}`);
-        this.notify(msg, "error");
-        return null;
-      }
-    }
-    if (hasSealed(p.answer)) {
-      const msg = "RP: no se pudo descifrar prompt.answer pendiente (sin cifrado E2E activo)";
-      this.log(`e2e: dropping sealed pending prompt.answer ${p.promptId} without sealer`);
-      this.notify(msg, "error");
-      return null;
-    }
-    return p;
   }
 
   private resolvePiImageBlock(block: { type: "image"; data?: string; mimeType?: string }): ImageRef | null {
@@ -919,35 +866,13 @@ export class Runtime {
   }
 
   private buildHelloOpenPrompts(): PromptOpen[] {
-    const open = this.broker.openPrompts();
-    if (!this.sealer || open.length === 0) return open;
-    if (this.sealer.issues().length > 0) {
-      try {
-        this.sealer.reloadPins?.();
-      } catch (err) {
-        this.log(`e2e: failed to reload device pins from disk (${errMsg(err)})`);
-      }
-    }
-    if ((this.sealer.issues().length > 0 && this.sealer.devices().length === 0) || this.sealer.awaitDirectory()) {
-      this.log(`e2e: omitting ${open.length} openPrompt(s) from agent.hello until device directory is trusted`);
-      return [];
-    }
-    if (this.sealer.pins().length === 0 && this.sealer.devices().length === 0) return open;
-    const sealed: PromptOpen[] = [];
-    for (const prompt of open) {
-      try {
-        sealed.push(this.sealer.sealPromptOpen(prompt as unknown as Record<string, unknown>) as unknown as PromptOpen);
-      } catch (err) {
-        this.log(`e2e: refusing to emit unsealed openPrompt in agent.hello (${errMsg(err)})`);
-      }
-    }
-    return sealed;
+    return this.sealing.buildHelloOpenPrompts(this.broker.openPrompts());
   }
 
   makeHello(): AgentHelloBody {
     const { mode, cwd, sessionFile, sessionName } = this.info;
     const gentle = this.gentleInfo();
-    const subs = this.subagents.getSnapshot();
+    const subs = toAgentSubagentSummaries(this.subagents.getSnapshot());
     return {
       agentId: this.agentId,
       kind: "pi",
@@ -969,10 +894,10 @@ export class Runtime {
       thinking: this.thinking,
       status: this.statuses.current as AgentStatus,
       ...(this.lastError && !this.cfg.redactContent ? { lastError: this.lastError } : {}),
-      caps: this.sealer?.caps ?? [],
+      caps: this.sealing.caps,
       openPrompts: this.buildHelloOpenPrompts(),
       todos: this.currentTodos.length > 0 ? { tasks: this.cfg.redactContent ? redactTodoTasks(this.currentTodos) : this.currentTodos } : null,
-      subagents: subs.length > 0 ? subs.slice(-20) : undefined,
+      subagents: subs.length > 0 ? subs : undefined,
     };
   }
 

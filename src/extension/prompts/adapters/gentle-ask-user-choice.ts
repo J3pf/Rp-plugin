@@ -9,7 +9,7 @@ import { DEFAULT_ADAPTER_CAPS, type AdapterCaps, type CustomDialogAdapter } from
 
 const MAX_PROMPT_CONTEXT_FIELD_CHARS = 500;
 
-export function extractPromptContext(raw: unknown): PromptContext | undefined {
+export function extractPromptContext(raw: unknown): PromptContext<string> | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
   const clip = (val: unknown): string | undefined => {

@@ -1,6 +1,9 @@
 // Local mirror of the RP wire protocol v1 (rp-relay/docs/PROTOCOLO.md).
 // Kept dependency-free so the plugin works without @j3pf/rp-protocol being published.
 import { ulid } from "ulid";
+import type { Sealed, SealedText } from "./e2e/seal.ts";
+
+export type { Sealed, SealedText };
 
 export const PROTOCOL_VERSION = 1;
 
@@ -542,65 +545,79 @@ export interface SubagentUpdateEvent {
 
 export interface PromptOption {
   id: string;
-  label: string;
+  label: SealedText;
   description?: string;
   preview?: string;
 }
 
 export interface PromptQuestion {
-  question: string;
-  header?: string;
+  question: SealedText;
+  header?: SealedText;
   multiSelect?: boolean;
   allowFreeText?: boolean;
   options: PromptOption[];
 }
 
-export interface PromptContext {
-  happening?: string | null;
-  done?: string | null;
-  risk?: string | null;
-  recommendation?: string | null;
-  ifUnanswered?: string | null;
+export interface PromptContext<TText extends SealedText = SealedText> {
+  happening?: TText | null;
+  done?: TText | null;
+  risk?: TText | null;
+  recommendation?: TText | null;
+  ifUnanswered?: TText | null;
+}
+
+export interface PromptSealedView {
+  deviceId: string;
+  title: SealedText;
+  message?: SealedText | null;
+  context?: PromptContext | null;
+  options?: PromptOption[];
+  questions?: PromptQuestion[] | null;
+  allowFreeText?: boolean;
 }
 
 export interface PromptOpen {
   promptId: string;
-  agentId: string;
+  agentId?: string;
   kind: PromptKind;
   category: PromptCategory;
-  title: string;
-  message?: string;
+  title: SealedText;
+  message?: SealedText | null;
   context?: PromptContext | null;
   options?: PromptOption[];
   allowFreeText?: boolean;
   placeholder?: string | null;
   questions?: PromptQuestion[] | null;
   sealedFor?: string;
-  sealedViews?: Array<Record<string, unknown>>;
+  sealedViews?: PromptSealedView[];
+  push?: Array<{ deviceId: string; body: Sealed }>;
   source?: { extension?: string; tool?: string; subagent?: boolean };
-  tool?: { name: string; args: unknown };
-  danger: Danger;
-  expiresAt: number | null;
+  tool?: { name: string; args?: unknown };
+  danger?: Danger;
+  expiresAt?: number | null;
 }
 
 export type Answer =
-  | { optionIds: string[]; text?: string }
+  | { optionIds: string[]; text?: SealedText }
   | { confirmed: boolean }
-  | { text: string }
-  | { cancelled: true }
-  | { answers: Array<{ questionIndex: number; optionIds?: string[]; text?: string }> };
+  | { text: SealedText }
+  | { cancelled: boolean }
+  | { answers: Array<{ questionIndex: number; optionIds?: string[]; text?: SealedText }> };
 
 export type ResolvedBy = "local" | "remote" | "timeout" | "cancelled";
 
-export interface UserMessageBody {
+export interface UserMessageBody<TText extends SealedText = string> {
   clientMsgId: string;
   deviceId?: string;
-  text: string;
+  text: TText;
   attachments?: Array<{ blobId: string; name: string; mime: string; size: number; sha256?: string }>;
   delivery?: "auto" | "steer" | "followUp";
   method?: "auto" | "api" | "interactive" | "herdr";
   asCommand?: boolean;
 }
+
+/** Wire-level `user.message` body before E2E unsealing (`text` may be plaintext or `Sealed`). */
+export type WireUserMessageBody = UserMessageBody<SealedText>;
 
 export interface AgentHerdrLocation {
   paneId: string;
@@ -649,6 +666,50 @@ export interface AgentSubagentSummary {
   endedAt?: number | null;
 }
 
+export const MAX_HELLO_SUBAGENTS = 20;
+
+/**
+ * Projects `SubagentUpdateEvent[]` into bounded `AgentSubagentSummary[]` matching
+ * `Rp-relay/packages/protocol/src/agent.ts` (`maxItems: 20`, clipped field lengths).
+ */
+export function toAgentSubagentSummaries(events: readonly SubagentUpdateEvent[]): AgentSubagentSummary[] {
+  const valid: AgentSubagentSummary[] = [];
+  for (const ev of events) {
+    const taskId = typeof ev.taskId === "string" ? ev.taskId.trim().slice(0, 128) : "";
+    const agent = typeof ev.agent === "string" ? ev.agent.trim().slice(0, 200) : "";
+    const status = typeof ev.status === "string" ? ev.status.trim().slice(0, 32) : "";
+    if (!taskId || !agent || !status) continue;
+    const summary: AgentSubagentSummary = { taskId, agent, status };
+    if (typeof ev.label === "string") {
+      summary.label = ev.label.slice(0, 200);
+    }
+    if (typeof ev.startedAt === "number" && Number.isFinite(ev.startedAt)) {
+      summary.startedAt = ev.startedAt;
+    }
+    if (typeof ev.endedAt === "number" && Number.isFinite(ev.endedAt)) {
+      summary.endedAt = ev.endedAt;
+    }
+    valid.push(summary);
+  }
+  return valid.length > MAX_HELLO_SUBAGENTS ? valid.slice(-MAX_HELLO_SUBAGENTS) : valid;
+}
+
+export interface AgentSnapshotEntry {
+  eid: string;
+  kind: string;
+  at: number;
+  msg: unknown;
+}
+
+export interface AgentSnapshotBody {
+  epoch: string;
+  seq: number;
+  entries: AgentSnapshotEntry[];
+  truncated?: boolean;
+  historyBefore?: string | null;
+  lastActivityAt?: number | null;
+}
+
 export interface AgentHistoryEarlierRequestBody {
   reqId: string;
   deviceId?: string;
@@ -658,7 +719,7 @@ export interface AgentHistoryEarlierRequestBody {
 
 export interface AgentHistoryEarlierResultBody {
   reqId: string;
-  entries: Array<{ eid: string; kind: string; at: number; msg: unknown }>;
+  entries: AgentSnapshotEntry[];
   historyBefore?: string | null;
   hasMore: boolean;
   error?: string;
@@ -689,7 +750,7 @@ export interface AgentHelloBody {
   lastError?: string | null;
   openPrompts: PromptOpen[];
   todos?: { tasks: TodoTask[] } | null;
-  subagents?: SubagentUpdateEvent[];
+  subagents?: AgentSubagentSummary[];
 }
 
 export interface DevPort {
@@ -813,26 +874,34 @@ export interface HostQuotasBody {
   quotas: MachineQuota[];
 }
 
+export interface HostWorkspace {
+  name: string;
+  path: string;
+  active?: boolean;
+  tabs?: number;
+  source?: string;
+}
+
 export interface GitDiffFile {
   path: string;
   status: "modified" | "added" | "deleted" | "renamed";
   additions: number;
   deletions: number;
-  binary: boolean;
+  binary?: boolean;
   patch: string;
-  truncated: boolean;
+  truncated?: boolean;
 }
 
 export interface GitDiffResult {
-  cwd: string;
-  branch: string | null;
+  cwd?: string;
+  branch?: string | null;
   files: GitDiffFile[];
   totalAdditions: number;
   totalDeletions: number;
 }
 
 export interface GitDiscardResult {
-  cwd: string;
+  cwd?: string;
   path: string;
   ok: boolean;
 }

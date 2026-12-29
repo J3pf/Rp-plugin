@@ -78,7 +78,7 @@ describe("sealing outbound content", () => {
           multiSelect: false,
           allowFreeText: true,
           options: [
-            { id: "staging", label: "Staging", description: "Preproducción" },
+            { id: "staging", label: "Staging", description: "Preproducción", preview: "echo secret-preview" },
             { id: "prod", label: "Producción" },
           ],
         },
@@ -107,7 +107,9 @@ describe("sealing outbound content", () => {
     expect("label" in q0).toBe(false);
     expect(q0.options[0].id).toBe("staging");
     expect(open(q0.options[0].label, "prompt.open", "Q1")).toBe("Staging");
-    expect(q0.options[0].description).toBe("Preproducción");
+    // C-01: plaintext description and preview are stripped when sealing options.
+    expect(q0.options[0].description).toBeUndefined();
+    expect(q0.options[0].preview).toBeUndefined();
     expect(open(q0.options[1].label, "prompt.open", "Q1")).toBe("Producción");
 
     const q1 = sealed.questions[1];
@@ -118,6 +120,8 @@ describe("sealing outbound content", () => {
     expect(JSON.stringify(sealed.questions)).not.toContain("¿Qué entorno");
     expect(JSON.stringify(sealed.questions)).not.toContain("Entorno");
     expect(JSON.stringify(sealed.questions)).not.toContain("Staging");
+    expect(JSON.stringify(sealed.questions)).not.toContain("Preproducción");
+    expect(JSON.stringify(sealed.questions)).not.toContain("secret-preview");
   });
 
   it("adds one sealed push body per device, each readable only by its own device", async () => {
@@ -195,11 +199,15 @@ describe("sealing outbound content", () => {
     expect(opener(phone, machine.pubkey, phone.keyId)(sealed.title, "prompt.open", "P1")).toBeNull();
   });
 
-  it("leaves agent.event, agent.snapshot, and prompt.resolved wire payloads untouched", async () => {
+  it("leaves agent.event and agent.snapshot untouched while stripping plaintext prompt.resolved.answer when E2E is active", async () => {
     const { sealer } = makeSealer({ devices: [device(phone, "dev-1")] });
 
     const resolvedBody = { promptId: "P1", by: "remote", answer: { confirmed: true } };
-    expect(await sealer.transform("prompt.resolved", resolvedBody)).toEqual(resolvedBody);
+    expect(await sealer.transform("prompt.resolved", resolvedBody)).toEqual({
+      promptId: "P1",
+      by: "remote",
+      answer: null,
+    });
 
     const eventBody = { epoch: "E1", seq: 3, e: { type: "message_update", delta: "hola" } };
     expect(await sealer.transform("agent.event", eventBody)).toEqual(eventBody);

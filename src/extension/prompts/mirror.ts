@@ -1,14 +1,16 @@
 // Patches the shared ctx.ui in place so every extension's select/confirm/input goes through the broker (PLAN §8.1).
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { Broker } from "./broker.ts";
+import type { Broker, DialogOpts } from "./broker.ts";
 import { withSignal } from "./broker.ts";
 import type { StatusTracker } from "../status.ts";
 import { getSharedUi, mirrorTookEffect, warnOnce } from "../compat.ts";
 
+export type CustomDialogFactory = (...args: unknown[]) => unknown;
+
 export interface CustomInterceptor {
   active(): boolean;
-  race<T>(factory: (...a: any[]) => any, options: any, runOrig: (factory: (...a: any[]) => any) => Promise<T>): Promise<T>;
-  customMirror?<T>(factory: (...a: any[]) => any, options: any, runOrig: (factory: (...a: any[]) => any) => Promise<T>): Promise<T>;
+  race<T>(factory: CustomDialogFactory, options: unknown, runOrig: (factory: CustomDialogFactory) => Promise<T>): Promise<T>;
+  customMirror?<T>(factory: CustomDialogFactory, options: unknown, runOrig: (factory: CustomDialogFactory) => Promise<T>): Promise<T>;
 }
 
 export interface MirrorResult {
@@ -19,6 +21,17 @@ export interface MirrorResult {
   dialogs: boolean;
 }
 
+interface PatchableUi {
+  __rp?: boolean;
+  select: (title: string, options: string[], o?: DialogOpts) => Promise<string | undefined>;
+  confirm: (title: string, message: string, o?: DialogOpts) => Promise<boolean>;
+  input: (title: string, placeholder?: string, o?: DialogOpts) => Promise<string | undefined>;
+  editor?: (title: string, prefill?: string, o?: DialogOpts) => Promise<string | undefined>;
+  custom: <T = unknown>(factory: CustomDialogFactory, o?: unknown) => Promise<T>;
+  setStatus: (k: string, v: string | undefined) => unknown;
+  setWidget?: (k: string, lines: unknown, widgetOpts?: unknown) => unknown;
+}
+
 export function installMirror(
   ctx: ExtensionContext,
   broker: Broker,
@@ -27,7 +40,7 @@ export function installMirror(
   opts: { dialogs: boolean; onWidget?: (key: string, lines: string[] | undefined) => void },
 ): MirrorResult {
   if (!ctx.hasUI) return { uninstall: () => {}, installed: false, dialogs: false }; // print/json: noOpUIContext is a module singleton → never touch it
-  const ui = getSharedUi(ctx);
+  const ui = getSharedUi(ctx) as PatchableUi | null;
   if (!ui || ui.__rp) return { uninstall: () => {}, installed: false, dialogs: false };
 
   const orig = {
@@ -42,41 +55,43 @@ export function installMirror(
   const hasEditor = typeof orig.editor === "function";
   const hasSetWidget = typeof orig.setWidget === "function";
 
-  let editorWrapper: ((title: string, prefill?: string, o?: any) => any) | undefined;
+  let editorWrapper: NonNullable<PatchableUi["editor"]> | undefined;
   if (opts.dialogs) {
-    ui.select = (title: string, options: string[], o?: any) =>
+    ui.select = (title: string, options: string[], o?: DialogOpts) =>
       broker.race({ kind: "select", title, options, opts: o }, (s) => orig.select.call(ui, title, options, withSignal(o, s)));
-    ui.confirm = (title: string, message: string, o?: any) =>
+    ui.confirm = (title: string, message: string, o?: DialogOpts) =>
       broker.race({ kind: "confirm", title, message, opts: o }, (s) => orig.confirm.call(ui, title, message, withSignal(o, s)));
-    ui.input = (title: string, placeholder?: string, o?: any) =>
+    ui.input = (title: string, placeholder?: string, o?: DialogOpts) =>
       broker.race({ kind: "input", title, placeholder, opts: o }, (s) => orig.input.call(ui, title, placeholder, withSignal(o, s)));
-    if (hasEditor) {
-      editorWrapper = (title: string, prefill?: string, o?: any) =>
-        broker.race({ kind: "input", title, prefill, opts: o }, (s) => orig.editor.call(ui, title, prefill, withSignal(o, s)));
+    if (hasEditor && orig.editor) {
+      const origEditor = orig.editor;
+      editorWrapper = (title: string, prefill?: string, o?: DialogOpts) =>
+        broker.race({ kind: "input", title, prefill, opts: o }, (s) => origEditor.call(ui, title, prefill, withSignal(o, s)));
       ui.editor = editorWrapper;
     }
     if (custom) {
-      ui.custom = (factory: any, o?: any) =>
+      ui.custom = <T = unknown>(factory: CustomDialogFactory, o?: unknown): Promise<T> =>
         custom.active()
           ? custom.customMirror
-            ? custom.customMirror(factory, o, (f) => orig.custom.call(ui, f, o))
-            : custom.race(factory, o, (f) => orig.custom.call(ui, f, o))
-          : orig.custom.call(ui, factory, o);
+            ? custom.customMirror<T>(factory, o, (f) => orig.custom.call(ui, f, o) as Promise<T>)
+            : custom.race<T>(factory, o, (f) => orig.custom.call(ui, f, o) as Promise<T>)
+          : (orig.custom.call(ui, factory, o) as Promise<T>);
     }
   }
   ui.setStatus = (k: string, v: string | undefined) => {
     statuses.observe(k, v);
     return orig.setStatus.call(ui, k, v);
   };
-  let widgetWrapper: ((k: string, lines: any, widgetOpts?: any) => any) | undefined;
-  if (hasSetWidget) {
-    widgetWrapper = (k: string, lines: any, widgetOpts?: any) => {
+  let widgetWrapper: NonNullable<PatchableUi["setWidget"]> | undefined;
+  if (hasSetWidget && orig.setWidget) {
+    const origSetWidget = orig.setWidget;
+    widgetWrapper = (k: string, lines: unknown, widgetOpts?: unknown) => {
       try {
-        opts.onWidget?.(k, Array.isArray(lines) ? lines : undefined);
+        opts.onWidget?.(k, Array.isArray(lines) ? (lines as string[]) : undefined);
       } catch {
         /* widget observation must never break Pi */
       }
-      return orig.setWidget.call(ui, k, lines, widgetOpts);
+      return origSetWidget.call(ui, k, lines, widgetOpts);
     };
     ui.setWidget = widgetWrapper;
   }
@@ -99,12 +114,13 @@ export function installMirror(
   };
 
   // compat check (R1): the wrapper must be what callers see
+  const ctxUi = ctx.ui as unknown as Partial<PatchableUi> | undefined;
   if (
     opts.dialogs &&
     (!mirrorTookEffect(ctx, ui.select) ||
-      (ctx.ui as any)?.confirm !== ui.confirm ||
-      (ctx.ui as any)?.input !== ui.input ||
-      (hasEditor && (ctx.ui as any)?.editor !== ui.editor))
+      ctxUi?.confirm !== ui.confirm ||
+      ctxUi?.input !== ui.input ||
+      (hasEditor && ctxUi?.editor !== ui.editor))
   ) {
     uninstall();
     warnOnce(ctx, "mirror", "RP: no se pudo interceptar los diálogos de Pi (versión incompatible); se desactiva el espejo.");

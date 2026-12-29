@@ -1,7 +1,8 @@
 import type { DevicePin, MachineIdentity } from "../shared/e2e/identity.ts";
 import { keyFingerprint, keyIdForPubkey } from "../shared/e2e/identity.ts";
 import { type DeviceKey, announcedDeviceCount, parseDevices, sealTarget, sealedDevices } from "../shared/e2e/directory.ts";
-import { CAP_ENC, type Sealed, deriveContentKey, isSealed, openText, sealJson, sealText, sealedAad } from "../shared/e2e/seal.ts";
+import { CAP_ENC, type Sealed, deriveContentKey, hasSealed, isSealed, openText, sealJson, sealText, sealedAad } from "../shared/e2e/seal.ts";
+import type { PromptOpen } from "../shared/protocol.ts";
 import { errMsg } from "../shared/util.ts";
 
 export interface SealingContext {
@@ -31,6 +32,7 @@ export interface Sealer {
   rePairDevice(deviceId: string, expectedPubkey: string): boolean;
   target(): DeviceKey | null;
   /** Seals a single `prompt.open` body synchronously; throws when sealing is refused. */
+  sealPromptOpen(d: PromptOpen): PromptOpen;
   sealPromptOpen(d: Record<string, unknown>): Record<string, unknown>;
   /** Seals the content fields of one outbound envelope body. Unknown types pass through untouched. */
   transform(t: string, d: unknown, opts?: { id?: string }): Promise<unknown>;
@@ -139,8 +141,9 @@ export function createSealer(o: SealerOptions): Sealer {
     if (!Array.isArray(options)) return options;
     return options.map((option) => {
       if (!option || typeof option !== "object") return option;
-      const label = sealString((option as { label?: unknown }).label, device, t, id);
-      return { ...(option as Record<string, unknown>), label };
+      const { description: _d, preview: _p, ...rest } = option as Record<string, unknown>;
+      const label = sealString(rest.label, device, t, id);
+      return { ...rest, label };
     });
   };
 
@@ -229,31 +232,36 @@ export function createSealer(o: SealerOptions): Sealer {
       return view;
     });
 
-  const sealPromptOpen = (d: Record<string, unknown>): Record<string, unknown> => {
+  function sealPromptOpen(d: PromptOpen): PromptOpen;
+  function sealPromptOpen(d: Record<string, unknown>): Record<string, unknown>;
+  function sealPromptOpen(d: PromptOpen | Record<string, unknown>): PromptOpen | Record<string, unknown> {
+    const src = d as Record<string, unknown>;
     if (pinPersistenceFailed) {
       throw new Error(`sealing refused: ${issues.join("; ")}`);
     }
-    const promptId = String(d.promptId ?? "");
+    const promptId = String(src.promptId ?? "");
     const trustedEnc = sealedDevices(devices);
     const target = sealTarget(devices, announced);
 
     // Single trusted enc1 device and it is the only announced peer -> standard single-device sealedFor shape.
     if (target) {
-      const out: Record<string, unknown> = { ...d };
-      out.push = pushBodies(d, promptId);
+      const out: Record<string, unknown> = { ...src };
+      delete out.tool;
+      delete out.placeholder;
+      out.push = pushBodies(src, promptId);
       out.sealedFor = target.deviceId;
-      out.title = sealString(d.title, target, "prompt.open", promptId);
-      if (d.message !== undefined && d.message !== null) out.message = sealString(d.message, target, "prompt.open", promptId);
-      if (d.context !== undefined && d.context !== null) out.context = sealContext(d.context, target, "prompt.open", promptId);
-      out.options = sealOptions(d.options, target, "prompt.open", promptId);
-      if (Array.isArray(d.questions)) out.questions = sealQuestions(d.questions, target, "prompt.open", promptId);
+      out.title = sealString(src.title, target, "prompt.open", promptId);
+      if (src.message !== undefined && src.message !== null) out.message = sealString(src.message, target, "prompt.open", promptId);
+      if (src.context !== undefined && src.context !== null) out.context = sealContext(src.context, target, "prompt.open", promptId);
+      out.options = sealOptions(src.options, target, "prompt.open", promptId);
+      if (Array.isArray(src.questions)) out.questions = sealQuestions(src.questions, target, "prompt.open", promptId);
       return out;
     }
 
     // Multiple trusted enc1 peers, OR trusted enc1 peer(s) alongside unknown/changed/keyless peers:
     // isolate per device via sealedViews[] + push[] with redacted top-level fields (zero plaintext leak).
     if (trustedEnc.length > 0) {
-      const out: Record<string, unknown> = { ...d };
+      const out: Record<string, unknown> = { ...src };
       delete out.sealedFor;
       delete out.tool;
       delete out.placeholder;
@@ -263,8 +271,8 @@ export function createSealer(o: SealerOptions): Sealer {
       out.options = [];
       out.questions = null;
       out.allowFreeText = false;
-      out.push = pushBodies(d, promptId);
-      out.sealedViews = buildSealedViews(d, promptId, trustedEnc);
+      out.push = pushBodies(src, promptId);
+      out.sealedViews = buildSealedViews(src, promptId, trustedEnc);
       return out;
     }
 
@@ -277,9 +285,24 @@ export function createSealer(o: SealerOptions): Sealer {
     }
 
     // Pure legacy v1 / keyless pairing with no pins and no issues -> clear passthrough.
-    const out: Record<string, unknown> = { ...d };
+    const out: Record<string, unknown> = { ...src };
     out.push = [];
     return out;
+  }
+
+  const hasUnsealedAnswerText = (ans: unknown): boolean => {
+    if (!ans || typeof ans !== "object") return false;
+    const a = ans as Record<string, unknown>;
+    if (typeof a.text === "string" && a.text.length > 0) return true;
+    if (Array.isArray(a.answers)) {
+      for (const entry of a.answers) {
+        if (entry && typeof entry === "object") {
+          const text = (entry as Record<string, unknown>).text;
+          if (typeof text === "string" && text.length > 0) return true;
+        }
+      }
+    }
+    return false;
   };
 
   const findInboundDevice = (senderKeyId: string, senderDeviceId?: string): DeviceKey => {
@@ -382,6 +405,20 @@ export function createSealer(o: SealerOptions): Sealer {
       switch (t) {
         case "prompt.open":
           return sealPromptOpen(body);
+        case "prompt.resolved": {
+          if (pinPersistenceFailed || (sealedDevices(devices).length === 0 && issues.length > 0)) {
+            throw new Error(`sealing refused: ${issues.join("; ")}`);
+          }
+          if (
+            (pins.length > 0 || sealedDevices(devices).length > 0) &&
+            body.answer !== null &&
+            body.answer !== undefined &&
+            (!hasSealed(body.answer) || hasUnsealedAnswerText(body.answer))
+          ) {
+            return { ...body, answer: null };
+          }
+          return d;
+        }
         default:
           if (pinPersistenceFailed || (sealedDevices(devices).length === 0 && issues.length > 0)) {
             throw new Error(`sealing refused: ${issues.join("; ")}`);
@@ -408,10 +445,7 @@ export function createSealer(o: SealerOptions): Sealer {
       const assertTrustedSenderDevice = (kind: string): void => {
         if (!requireSealed) return;
         if (!senderDeviceId) {
-          if (issues.length > 0 || devices.length < announced) {
-            throw new Error(`unsealing refused: missing deviceId on ${kind} while untrusted peers exist`);
-          }
-          return;
+          throw new Error(`unsealing refused: missing deviceId on ${kind} while E2E is pinned`);
         }
         if (deviceIssues.has(senderDeviceId)) {
           throw new Error(`unsealing refused: ${deviceIssues.get(senderDeviceId)}`);
@@ -428,7 +462,7 @@ export function createSealer(o: SealerOptions): Sealer {
             const plain = openSealedField(body.text, "user.message", clientMsgId, senderDeviceId);
             return { ...body, text: plain };
           }
-          if (requireSealed && body.text !== undefined && body.text !== null && (typeof body.text !== "string" || body.text.length > 0)) {
+          if (requireSealed) {
             throw new Error("unsealing refused: unsealed user.message.text rejected while E2E is pinned");
           }
           assertTrustedSenderDevice("user.message");

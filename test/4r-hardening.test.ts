@@ -117,8 +117,11 @@ describe("4R hardening — E2E enc1 fail-closed & recovery", () => {
       sealer.unsealInbound("prompt.answer", { promptId: "p1", text: "injected top-level" }),
     ).toThrow(/unsealed prompt\.answer body\.text rejected/);
 
-    // Structured optionIds / confirmed answers remain allowed when healthy.
-    const structured = { promptId: "p1", answer: { optionIds: ["yes"], confirmed: true } };
+    // Structured optionIds / confirmed answers require a trusted sender deviceId when E2E is pinned.
+    expect(() =>
+      sealer.unsealInbound("prompt.answer", { promptId: "p1", answer: { optionIds: ["yes"], confirmed: true } }),
+    ).toThrow(/unsealed|deviceId|sender|untrusted|missing/i);
+    const structured = { promptId: "p1", deviceId: "dev-1", answer: { optionIds: ["yes"], confirmed: true } };
     expect(sealer.unsealInbound("prompt.answer", structured)).toBe(structured);
 
     // Process BOTH ans.text AND ans.answers[].text without returning early on ans.text.
