@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { realpathNative } from "../shared/path-guard.ts";
-import { safeUser } from "../shared/util.ts";
+import { atomicWriteFileSync, safeUser } from "../shared/util.ts";
 import { run as realRun, type Runner } from "./runner.ts";
 
 export interface ServiceSpec {
@@ -570,8 +570,7 @@ async function installLinuxService(spec: ServiceSpec, home: string, searchEnv: N
   };
   const f = systemdUnitPath(home);
   const hadUnit = fs.existsSync(f);
-  fs.mkdirSync(path.dirname(f), { recursive: true });
-  fs.writeFileSync(f, systemdUnit(installedSpec));
+  atomicWriteFileSync(f, systemdUnit(installedSpec), 0o644);
   let warning = "";
   const linger = await checkLinger(undefined, run);
   if (!linger.lingering) {
@@ -616,9 +615,8 @@ async function installDarwinService(spec: ServiceSpec, home: string, searchEnv: 
   };
   const f = launchdPath(home);
   const hadPlist = fs.existsSync(f);
-  fs.mkdirSync(path.dirname(f), { recursive: true });
   fs.mkdirSync(path.join(home, "Library", "Logs"), { recursive: true });
-  fs.writeFileSync(f, launchdPlist(installedSpec));
+  atomicWriteFileSync(f, launchdPlist(installedSpec), 0o644);
   const domain = launchdDomain();
   if (hadPlist) {
     const bootout = await run("launchctl", ["bootout", `${domain}/${LAUNCHD_LABEL}`]);

@@ -66,6 +66,8 @@ export interface HostTunnelDeps {
   allowedPorts: () => Set<number>;
   timeoutMs?: number;
   onChunks?: (chunks: HostTunnelHttpChunk[]) => void;
+  /** Aborted when the parent host WebSocket closes or stops, destroying any in-flight loopback request. */
+  signal?: AbortSignal;
 }
 
 function validatePath(raw: string): string {
@@ -105,6 +107,12 @@ function sanitizeResHeaders(headers: http.IncomingHttpHeaders): Record<string, s
   return out;
 }
 
+function makeAbortError(): NodeJS.ErrnoException {
+  const err = new Error("tunnel request aborted") as NodeJS.ErrnoException;
+  err.code = "ABORT_ERR";
+  return err;
+}
+
 function sendLoopbackHttp(
   host: "127.0.0.1" | "::1",
   family: 4 | 6,
@@ -115,31 +123,45 @@ function sendLoopbackHttp(
   body: Buffer,
   timeoutMs: number,
   onChunks?: (chunks: HostTunnelHttpChunk[]) => void,
+  signal?: AbortSignal,
 ): Promise<HostTunnelHttpRes> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(makeAbortError());
+      return;
+    }
     let settled = false;
     let activeRes: http.IncomingMessage | null = null;
     let deadlineTimer: NodeJS.Timeout | undefined;
-    const clearDeadline = () => {
+    const cleanup = () => {
       if (deadlineTimer) {
         clearTimeout(deadlineTimer);
         deadlineTimer = undefined;
       }
+      signal?.removeEventListener("abort", onAbort);
     };
     const finish = (res: HostTunnelHttpRes) => {
       if (settled) return;
       settled = true;
-      clearDeadline();
+      cleanup();
       resolve(res);
     };
     const fail = (err: NodeJS.ErrnoException) => {
       if (settled) return;
       settled = true;
-      clearDeadline();
+      cleanup();
       reject(err);
     };
+    let req: http.ClientRequest | null = null;
+    const onAbort = () => {
+      if (settled) return;
+      req?.destroy();
+      activeRes?.destroy();
+      fail(makeAbortError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
 
-    const req = http.request(
+    req = http.request(
       {
         host,
         family,
@@ -160,7 +182,7 @@ function sendLoopbackHttp(
           total += chunk.length;
           if (total > MAX_RES_BODY_BYTES) {
             overflowed = true;
-            req.destroy();
+            req?.destroy();
             res.destroy();
             finish({
               status: 413,
@@ -173,7 +195,7 @@ function sendLoopbackHttp(
         });
 
         res.on("end", () => {
-          if (overflowed) return;
+          if (overflowed || settled) return;
           const buf = chunks.length > 0 ? Buffer.concat(chunks, total) : Buffer.alloc(0);
           const safeHeaders = sanitizeResHeaders(res.headers);
           if (buf.length > INLINE_RES_BODY_BYTES && onChunks) {
@@ -222,8 +244,8 @@ function sendLoopbackHttp(
     const triggerTimeout = () => {
       if (settled) return;
       settled = true;
-      clearDeadline();
-      req.destroy();
+      cleanup();
+      req?.destroy();
       activeRes?.destroy();
       resolve({
         status: 504,
@@ -269,17 +291,39 @@ export async function handleTunnelHttpRequest(
       throw new HostError("bad_request", "tunnel request body exceeds 512 KiB limit");
     }
   }
+  if (deps.signal?.aborted) {
+    return {
+      status: 499,
+      headers: { "content-type": "text/plain; charset=utf-8" },
+      error: "tunnel request aborted",
+    };
+  }
   const headers = sanitizeReqHeaders(req.headers, port, body.length);
   const timeoutMs = Math.max(1_000, Math.min(30_000, deps.timeoutMs ?? DEFAULT_TIMEOUT_MS));
 
   try {
-    return await sendLoopbackHttp("127.0.0.1", 4, port, method, reqPath, headers, body, timeoutMs, deps.onChunks);
+    return await sendLoopbackHttp("127.0.0.1", 4, port, method, reqPath, headers, body, timeoutMs, deps.onChunks, deps.signal);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ABORT_ERR" || deps.signal?.aborted) {
+      return {
+        status: 499,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+        error: "tunnel request aborted",
+      };
+    }
     if (code === "ECONNREFUSED") {
       try {
-        return await sendLoopbackHttp("::1", 6, port, method, reqPath, headers, body, timeoutMs, deps.onChunks);
+        return await sendLoopbackHttp("::1", 6, port, method, reqPath, headers, body, timeoutMs, deps.onChunks, deps.signal);
       } catch (err6) {
+        const code6 = (err6 as NodeJS.ErrnoException)?.code;
+        if (code6 === "ABORT_ERR" || deps.signal?.aborted) {
+          return {
+            status: 499,
+            headers: { "content-type": "text/plain; charset=utf-8" },
+            error: "tunnel request aborted",
+          };
+        }
         return {
           status: 502,
           headers: { "content-type": "text/plain; charset=utf-8" },

@@ -372,12 +372,13 @@ describe("serve (modo directo)", () => {
     await commands.get("rp")!.handler("serve --tunnel none --name MiPC", ctx);
 
     expect(startDirect).toHaveBeenCalledOnce();
-    expect((startDirect.mock.calls[0] as unknown[])[0]).toMatchObject({ tunnel: "none", name: "MiPC", e2e: false });
+    expect((startDirect.mock.calls[0] as unknown[])[0]).toMatchObject({ tunnel: "none", name: "MiPC", e2e: true });
     expect(stopRuntime).toHaveBeenCalled();
     expect(startRuntime).toHaveBeenCalledOnce();
 
     const saved = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
     expect(saved.relayUrl).toBe("http://127.0.0.1:4321");
+    expect(saved.e2e).toBe(true);
     expect(saved.machineId).toBe("mach-9");
     expect(saved.direct).toMatchObject({ publicUrl: "https://direct.example", tunnel: "cloudflared", keyId: "fingerprint0123456789" });
     expect(sent.at(-1)!.message.content).toContain("▄▀▄▀");
@@ -857,6 +858,39 @@ describe("serve usage and relay overrides", () => {
         (c: any[]) => String(c[0]).includes("http://") && String(c[0]).includes("--tls-cert") && c[1] === "warning",
       ),
     ).toBe(true);
+    await stopActiveDirect();
+  });
+
+  it("respects explicit E2E opt-out via --no-e2e or /rp e2e off in /rp serve (W-04)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpserve-e2e-optout-"));
+    deviceTestDirs.push(dir);
+    const cfgPath = path.join(dir, "config.json");
+    const cfg = baseConfig("https://vps.example");
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+
+    const startDirect = vi.fn(async () => ({
+      ...okRun,
+      dataDir: dir,
+      stop: vi.fn(async () => {}),
+    }));
+    const ui = makeUi();
+    const { pi, commands } = makePi();
+    registerCommands(pi as never, {
+      cfg: cfg as never,
+      cfgPath,
+      getRuntime: () => undefined,
+      startRuntime: vi.fn(),
+      stopRuntime: vi.fn(async () => {}),
+      startDirect: startDirect as never,
+    });
+
+    await commands.get("rp")!.handler("serve --tunnel none --no-e2e", makeCtx({ ui }) as never);
+    expect((startDirect.mock.calls[0] as unknown[])[0]).toMatchObject({ e2e: false });
+    await stopActiveDirect();
+
+    await commands.get("rp")!.handler("e2e off", makeCtx({ ui }) as never);
+    await commands.get("rp")!.handler("serve --tunnel none", makeCtx({ ui }) as never);
+    expect((startDirect.mock.calls[1] as unknown[])[0]).toMatchObject({ e2e: false });
     await stopActiveDirect();
   });
 });

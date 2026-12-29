@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { configDir } from "../shared/platform.ts";
+import { atomicWriteFileSync } from "../shared/util.ts";
 import type { RpConfig } from "./config.ts";
 import { ensureHostService, resolveStableNodePath, type ServiceSpec } from "../host/service.ts";
 import { run as realRun, type Runner } from "../host/runner.ts";
@@ -41,8 +42,7 @@ function readStampTimestamp(stampPath: string): number | null {
 
 function writeStampTimestamp(stampPath: string, now: number): void {
   try {
-    fs.mkdirSync(path.dirname(stampPath), { recursive: true });
-    fs.writeFileSync(stampPath, String(Math.floor(now)), { mode: 0o600 });
+    atomicWriteFileSync(stampPath, String(Math.floor(now)), 0o600);
     writtenStampPaths.add(stampPath);
   } catch {
     /* best effort — never affect Pi session */

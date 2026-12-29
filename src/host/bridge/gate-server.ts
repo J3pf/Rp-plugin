@@ -98,24 +98,9 @@ export class AgyGateServer {
         } catch {
           /* ignore */
         }
-        if (fs.existsSync(this.opts.sockPath)) {
-          void probeUnixSocketAlive(this.opts.sockPath).then((alive) => {
-            if (this.stopped) return;
-            if (alive) {
-              this.scheduleRetry(`gate socket already held by another live process: ${this.opts.sockPath}`);
-              return;
-            }
-            try {
-              fs.rmSync(this.opts.sockPath, { force: true });
-            } catch {
-              /* ignore */
-            }
-            this.bind();
-          });
-          return;
-        }
       }
-      this.bind();
+      // Bind-first avoids the dual-startup TOCTOU race; stale sockets are only probed/unlinked on EADDRINUSE.
+      this.bind(false);
     } catch (e) {
       this.opts.onLog?.(`failed to start gate socket: ${errMsg(e)}`);
     }
@@ -159,7 +144,7 @@ export class AgyGateServer {
     }
   }
 
-  private bind(): void {
+  private bind(staleCleaned: boolean): void {
     if (this.stopped) return;
     const server = net.createServer((socket) => {
       this.clientSockets.add(socket);
@@ -219,6 +204,26 @@ export class AgyGateServer {
           server.close();
         } catch {
           /* ignore */
+        }
+        if (process.platform !== "win32") {
+          void probeUnixSocketAlive(this.opts.sockPath).then((alive) => {
+            if (this.stopped) return;
+            if (alive) {
+              this.scheduleRetry(`gate socket already held by another live process: ${this.opts.sockPath}`);
+              return;
+            }
+            try {
+              fs.rmSync(this.opts.sockPath, { force: true });
+            } catch {
+              /* ignore */
+            }
+            if (!staleCleaned) {
+              this.bind(true);
+            } else {
+              this.scheduleRetry(`gate socket EADDRINUSE: ${this.opts.sockPath}`);
+            }
+          });
+          return;
         }
         this.scheduleRetry(`gate socket EADDRINUSE: ${this.opts.sockPath}`);
         return;

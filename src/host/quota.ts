@@ -4,10 +4,18 @@ import os from "node:os";
 import path from "node:path";
 import type { MachineQuota, QuotaPaceStatus, QuotaProvenance, QuotaSpend, QuotaWindow } from "../shared/protocol.ts";
 import { errMsg } from "../shared/util.ts";
-import { run as realRun, type Runner } from "./runner.ts";
+import { run as realRun, type Runner, type RunResult } from "./runner.ts";
 import { splitCommand } from "./validate.ts";
 
 const DEFAULT_MISSING_BACKOFF_MS = 30 * 60 * 1000;
+
+function isMissingBinaryError(res: RunResult): boolean {
+  if (res.timedOut) return false;
+  if (res.spawnErrorCode !== undefined) {
+    return res.spawnErrorCode === "ENOENT" || res.spawnErrorCode === "EACCES";
+  }
+  return res.code === -1 && /\b(?:ENOENT|EACCES)\b/.test(res.stderr);
+}
 
 export interface QuotaCollectorOptions {
   runner?: Runner;
@@ -311,10 +319,10 @@ export class QuotaCollector {
     const [bin, ...args] = parts;
 
     try {
-      let res: Awaited<ReturnType<Runner>> | null = null;
+      let res: RunResult | null = null;
       if (this.resolvedCmd) {
         res = await this.runner(this.resolvedCmd.bin, this.resolvedCmd.args, { timeoutMs: this.timeoutMs });
-        if (res.code === -1) {
+        if (isMissingBinaryError(res)) {
           this.resolvedCmd = null;
           res = null;
         }
@@ -326,7 +334,7 @@ export class QuotaCollector {
           if (script) {
             const scriptArgs = [script, ...args];
             const scriptRes = await this.runner(process.execPath, scriptArgs, { timeoutMs: this.timeoutMs });
-            if (scriptRes.code !== -1) {
+            if (!isMissingBinaryError(scriptRes)) {
               res = scriptRes;
               this.resolvedCmd = { bin: process.execPath, args: scriptArgs };
               this.missingUntil = 0;
@@ -335,13 +343,13 @@ export class QuotaCollector {
         }
         if (!res) {
           res = await this.runner(bin!, args, { timeoutMs: this.timeoutMs });
-          if (res.code !== -1) {
+          if (!isMissingBinaryError(res)) {
             this.resolvedCmd = { bin: bin!, args };
             this.missingUntil = 0;
           }
         }
       }
-      if (res.code === -1) {
+      if (isMissingBinaryError(res)) {
         this.missingUntil = now + this.missingBackoffMs;
       }
       if (res.code !== 0) {

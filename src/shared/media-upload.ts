@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { isBlockedSecretPath, realpathNative } from "./path-guard.ts";
+import { isBlockedSecretPath, isInside, realpathNative } from "./path-guard.ts";
 import { getProxyAgent, toHttpUrl } from "./http.ts";
 import { errMsg, sanitizeFileName } from "./util.ts";
 
@@ -196,11 +196,7 @@ export function isInsideRoot(
   targetReal: string,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  const p = platform === "win32" ? path.win32 : path.posix;
-  const r = platform === "win32" ? rootReal.toLowerCase() : rootReal;
-  const t = platform === "win32" ? targetReal.toLowerCase() : targetReal;
-  const rel = p.relative(r, t);
-  return rel !== "" && !rel.startsWith("..") && !p.isAbsolute(rel);
+  return isInside(rootReal, targetReal, platform, { strict: true });
 }
 
 function readConfinedImageFile(
@@ -408,16 +404,40 @@ function clearRelayRateLimit(relayKey: string): void {
   rateLimitedUntilByRelay.delete(relayKey);
 }
 
-async function withSharedMediaUploadSlot<T>(fn: () => Promise<T>): Promise<T> {
+function makeUploadAbortError(): Error {
+  const err = new Error("media upload aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+async function withSharedMediaUploadSlot<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) {
+    throw makeUploadAbortError();
+  }
   if (activeMediaUploads >= MAX_CONCURRENT_MEDIA_UPLOADS) {
     if (mediaUploadWaiters.length >= MAX_MEDIA_UPLOAD_WAITERS) {
       throw new Error("media upload queue full");
     }
-    await new Promise<void>((resolve) => mediaUploadWaiters.push(resolve));
+    await new Promise<void>((resolve, reject) => {
+      const wake = () => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        const idx = mediaUploadWaiters.indexOf(wake);
+        if (idx >= 0) mediaUploadWaiters.splice(idx, 1);
+        reject(makeUploadAbortError());
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      mediaUploadWaiters.push(wake);
+    });
   } else {
     activeMediaUploads++;
   }
   try {
+    if (signal?.aborted) {
+      throw makeUploadAbortError();
+    }
     return await fn();
   } finally {
     const next = mediaUploadWaiters.shift();
@@ -429,11 +449,17 @@ async function withSharedMediaUploadSlot<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-function sleepMs(ms: number): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
+function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
   return new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
+    const onDone = () => {
+      clearTimeout(t);
+      signal?.removeEventListener("abort", onDone);
+      resolve();
+    };
+    const t = setTimeout(onDone, ms);
     t.unref?.();
+    signal?.addEventListener("abort", onDone, { once: true });
   });
 }
 
@@ -445,8 +471,12 @@ export async function uploadAgentMediaBlob(opts: {
   mime: RasterImageMime;
   filename: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
   getAgent?: typeof getProxyAgent;
 }): Promise<UploadResult> {
+  if (opts.signal?.aborted) {
+    throw makeUploadAbortError();
+  }
   const uploadUrl = toHttpUrl(opts.relayUrl, "/v1/blobs");
   const u = new URL(uploadUrl);
   if (u.protocol !== "http:" && u.protocol !== "https:") {
@@ -454,6 +484,9 @@ export async function uploadAgentMediaBlob(opts: {
   }
   const lib = u.protocol === "https:" ? https : http;
   const agent = await (opts.getAgent ?? getProxyAgent)();
+  if (opts.signal?.aborted) {
+    throw makeUploadAbortError();
+  }
   const boundary = `----RpAgentMedia${crypto.randomBytes(12).toString("hex")}`;
   const safeName = sanitizeHeaderFilename(opts.filename);
   const preamble = Buffer.from(
@@ -465,15 +498,23 @@ export async function uploadAgentMediaBlob(opts: {
 
   return new Promise((resolve, reject) => {
     let settled = false;
+    let req: http.ClientRequest | null = null;
+    const onAbort = () => {
+      const err = makeUploadAbortError();
+      req?.destroy(err);
+      done(err);
+    };
     const done = (err: Error | null, value?: UploadResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
       if (err) reject(err);
       else resolve(value!);
     };
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
 
-    const req = lib.request(
+    req = lib.request(
       u,
       {
         method: "POST",
@@ -529,7 +570,7 @@ export async function uploadAgentMediaBlob(opts: {
     );
 
     const timer = setTimeout(() => {
-      req.destroy(new Error("agent_media upload timeout"));
+      req?.destroy(new Error("agent_media upload timeout"));
       done(new Error("agent_media upload timeout"));
     }, opts.timeoutMs ?? 30_000);
     timer.unref?.();
@@ -549,7 +590,7 @@ export interface AgentMediaUploaderOptions {
   compressThresholdBytes?: number;
   maxUploadBytes?: number;
   compressFn?: (buf: Buffer, mime: RasterImageMime) => Promise<Buffer | null>;
-  uploadFn?: (input: { buf: Buffer; mime: RasterImageMime; filename: string }) => Promise<UploadResult>;
+  uploadFn?: (input: { buf: Buffer; mime: RasterImageMime; filename: string; signal?: AbortSignal }) => Promise<UploadResult>;
   onError?: (msg: string) => void;
 }
 
@@ -560,6 +601,7 @@ interface PathCacheEntry {
 }
 
 export class AgentMediaUploader {
+  private readonly ac = new AbortController();
   private readonly bySha = new Map<string, ImageRef>();
   private readonly byPath = new Map<string, PathCacheEntry>();
   private readonly inFlight = new Map<string, Promise<ImageRef | null>>();
@@ -568,7 +610,7 @@ export class AgentMediaUploader {
   private readonly compressThreshold: number;
   private readonly maxUploadBytes: number;
   private readonly compressFn: (buf: Buffer, mime: RasterImageMime) => Promise<Buffer | null>;
-  private readonly uploadFn: (input: { buf: Buffer; mime: RasterImageMime; filename: string }) => Promise<UploadResult>;
+  private readonly uploadFn: (input: { buf: Buffer; mime: RasterImageMime; filename: string; signal?: AbortSignal }) => Promise<UploadResult>;
 
   constructor(private readonly opts: AgentMediaUploaderOptions) {
     this.maxCache = opts.maxCacheEntries ?? MAX_CACHE_ENTRIES;
@@ -577,7 +619,7 @@ export class AgentMediaUploader {
     this.compressFn = opts.compressFn ?? defaultCompressImage;
     this.uploadFn =
       opts.uploadFn ??
-      (({ buf, mime, filename }) =>
+      (({ buf, mime, filename, signal }) =>
         uploadAgentMediaBlob({
           relayUrl: opts.relayUrl,
           token: opts.token,
@@ -585,7 +627,13 @@ export class AgentMediaUploader {
           buf,
           mime,
           filename,
+          signal,
         }));
+  }
+
+  /** Abort all in-flight uploads, queued slot waits, and 429 cooldown sleeps. */
+  dispose(): void {
+    this.ac.abort();
   }
 
   /** Pre-seed a known blob reference (e.g., an image already uploaded by the mobile app). */
@@ -652,7 +700,7 @@ export class AgentMediaUploader {
   }
 
   async uploadFile(filePath: string): Promise<ImageRef | null> {
-    if (this.opts.redact()) return null;
+    if (this.ac.signal.aborted || this.opts.redact()) return null;
     const cachedPath = this.getCachedByPath(filePath);
     if (cachedPath) return cachedPath;
 
@@ -667,7 +715,7 @@ export class AgentMediaUploader {
   }
 
   async uploadBase64(data: string, _declaredMime?: string, filename?: string): Promise<ImageRef | null> {
-    if (this.opts.redact() || !data) return null;
+    if (this.ac.signal.aborted || this.opts.redact() || !data) return null;
     // Fast upper-bound check before allocating buffer
     const estimatedBytes = Math.floor((data.length * 3) / 4);
     if (estimatedBytes <= 0 || estimatedBytes > MAX_RAW_IMAGE_BYTES) return null;
@@ -680,7 +728,7 @@ export class AgentMediaUploader {
   }
 
   private async uploadSniffedBuffer(rawBuf: Buffer, rawSniffed: SniffedImage, filename: string): Promise<ImageRef | null> {
-    if (this.opts.redact()) return null;
+    if (this.ac.signal.aborted || this.opts.redact()) return null;
     const rawSha = crypto.createHash("sha256").update(rawBuf).digest("hex");
     const cached = this.getCachedBySha256(rawSha);
     if (cached) return { ...cached, ...(filename ? { filename } : {}) };
@@ -701,15 +749,17 @@ export class AgentMediaUploader {
     }
 
     const relayKey = normalizeRelayKey(this.opts.relayUrl);
+    const signal = this.ac.signal;
     const task = (async (): Promise<ImageRef | null> => {
       try {
-        if (this.opts.redact()) return null;
+        if (signal.aborted || this.opts.redact()) return null;
         let payloadBuf = rawBuf;
         let payloadSniffed = rawSniffed;
         let uploadName = filename;
 
         if (rawBuf.length > this.compressThreshold) {
           const compressed = await this.compressFn(rawBuf, rawSniffed.mime);
+          if (signal.aborted) return null;
           if (compressed && compressed.length > 0 && compressed.length < rawBuf.length) {
             const compSniffed = sniffRasterImage(compressed);
             if (compSniffed) {
@@ -725,26 +775,27 @@ export class AgentMediaUploader {
         if (payloadBuf.length > this.maxUploadBytes) {
           return null;
         }
-        if (this.opts.redact()) return null;
+        if (signal.aborted || this.opts.redact()) return null;
 
         let uploaded: UploadResult | null = null;
         let attempt = 0;
         let cooldownDeferrals = 0;
         while (attempt <= MAX_RATE_LIMIT_RETRIES) {
+          if (signal.aborted) return null;
           const relayCooldownUntil = getRelayRateLimitUntil(relayKey);
           const waitGlobal = relayCooldownUntil - Date.now();
           if (waitGlobal > 0) {
-            await sleepMs(Math.min(waitGlobal, MAX_RATE_LIMIT_WAIT_MS));
+            await sleepMs(Math.min(waitGlobal, MAX_RATE_LIMIT_WAIT_MS), signal);
           } else if (relayCooldownUntil > 0) {
             clearRelayRateLimit(relayKey);
           }
-          if (this.opts.redact()) return null;
+          if (signal.aborted || this.opts.redact()) return null;
           let deferredMs = 0;
           try {
             const slotResult = await withSharedMediaUploadSlot(async (): Promise<
               { kind: "ok"; value: UploadResult } | { kind: "redacted" } | { kind: "cooldown"; waitMs: number }
             > => {
-              if (this.opts.redact()) return { kind: "redacted" };
+              if (signal.aborted || this.opts.redact()) return { kind: "redacted" };
               const currentCooldownUntil = getRelayRateLimitUntil(relayKey);
               const remainingCooldown = currentCooldownUntil - Date.now();
               if (remainingCooldown > 0) {
@@ -758,6 +809,7 @@ export class AgentMediaUploader {
                   buf: payloadBuf,
                   mime: payloadSniffed.mime,
                   filename: uploadName,
+                  signal,
                 });
                 return { kind: "ok", value };
               } catch (err: any) {
@@ -771,7 +823,7 @@ export class AgentMediaUploader {
                 }
                 throw err;
               }
-            });
+            }, signal);
             if (slotResult.kind === "redacted") return null;
             if (slotResult.kind === "cooldown") {
               deferredMs = slotResult.waitMs;
@@ -780,12 +832,14 @@ export class AgentMediaUploader {
               break;
             }
           } catch (err: any) {
+            if (signal.aborted || err?.name === "AbortError") return null;
             const status = typeof err?.status === "number" ? err.status : 0;
             if (status === 429) {
               const retryMs = Math.max(1, Math.min(MAX_RATE_LIMIT_WAIT_MS, getRelayRateLimitUntil(relayKey) - Date.now()));
               if (attempt < MAX_RATE_LIMIT_RETRIES) {
                 attempt++;
-                await sleepMs(retryMs);
+                await sleepMs(retryMs, signal);
+                if (signal.aborted) return null;
                 continue;
               }
               this.rememberRateLimitedSha(rawSha, Date.now() + FAILED_RATE_LIMIT_SHA_COOLDOWN_MS);
@@ -797,10 +851,11 @@ export class AgentMediaUploader {
               this.rememberRateLimitedSha(rawSha, Date.now() + FAILED_RATE_LIMIT_SHA_COOLDOWN_MS);
               return null;
             }
-            await sleepMs(deferredMs);
+            await sleepMs(deferredMs, signal);
+            if (signal.aborted) return null;
           }
         }
-        if (!uploaded) return null;
+        if (!uploaded || signal.aborted) return null;
         this.rateLimitedShaUntil.delete(rawSha);
 
         const ref: ImageRef = {
@@ -819,7 +874,9 @@ export class AgentMediaUploader {
         }
         return ref;
       } catch (err) {
-        this.opts.onError?.(errMsg(err));
+        if (!signal.aborted) {
+          this.opts.onError?.(errMsg(err));
+        }
         return null;
       } finally {
         this.inFlight.delete(rawSha);

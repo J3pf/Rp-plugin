@@ -11,7 +11,9 @@ import {
   waitForHealth,
   writeRelayConfig,
 } from "./relay.ts";
-import { type TunnelProviderName, type TunnelRunner, startTunnel } from "./tunnel.ts";
+import { type TunnelProviderName, type TunnelRunner, sanitizeChildEnv, startTunnel } from "./tunnel.ts";
+
+export { sanitizeChildEnv };
 
 export const TUNNEL_PROVIDERS: TunnelProviderName[] = [
   "cloudflared",
@@ -272,7 +274,7 @@ export async function startServe(o: ServeOptions): Promise<ServeHandle> {
               onFatal: handleFatal,
               signal: stopController.signal,
               timeoutMs: o.healthTimeoutMs,
-              env: { ...process.env, RP_SERVE_CHILD: "1" },
+              env: sanitizeChildEnv(process.env, { RP_SERVE_CHILD: "1" }),
             });
             if (stopped) {
               await next.stop();
@@ -329,7 +331,7 @@ export async function startServe(o: ServeOptions): Promise<ServeHandle> {
         onFatal: handleFatal,
         signal: bootSignal,
         timeoutMs: o.healthTimeoutMs,
-        env: { ...process.env, RP_SERVE_CHILD: "1" },
+        env: sanitizeChildEnv(process.env, { RP_SERVE_CHILD: "1" }),
       });
     })();
     reloadChain = bootPromise.catch(() => {});

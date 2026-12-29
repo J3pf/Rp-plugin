@@ -684,7 +684,15 @@ export async function gitDiff(
   };
 }
 
-export async function gitDiscard(cfg: HostConfig, requestedCwd: string, rawRelPath: string): Promise<GitDiscardResult> {
+export async function gitDiscard(
+  cfg: HostConfig,
+  requestedCwd: string,
+  rawRelPath: string,
+  opts: { redactContent?: boolean } = {},
+): Promise<GitDiscardResult> {
+  if (opts.redactContent) {
+    throw new HostError("bad_request", "git discard is disabled in redactContent mode");
+  }
   const cwd = resolveWithinRoots(cfg, requestedCwd);
   const canonicalRoots = canonicalRootsFor(cfg);
   const ceilingDirs = ceilingDirsFor(cfg, canonicalRoots);
@@ -703,6 +711,9 @@ export async function gitDiscard(cfg: HostConfig, requestedCwd: string, rawRelPa
   const { relPath, absPath, isSymlink, isDirectory } = validateRepoRelativePath(cwd, rawRelPath);
   if (isDirectory || isSymlink) {
     throw new HostError("bad_request", "path must be a file, not a directory or symlink");
+  }
+  if (isBlockedSecretPath(absPath) || isBlockedSecretPath(relPath)) {
+    throw new HostError("bad_request", "discarding secret or credential files is forbidden");
   }
 
   const statusRes = await execGit(cwd, ["status", "--porcelain", "-z", "-u", "--", relPath], 5000, ceilingDirs);

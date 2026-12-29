@@ -5,11 +5,18 @@ export interface RunResult {
   code: number;
   stdout: string;
   stderr: string;
+  /** POSIX/Node spawn error code (e.g. "ENOENT", "EACCES") when process spawn failed. */
+  spawnErrorCode?: string;
+  /** True when execution was terminated due to timeout (SIGTERM or SIGKILL escalation). */
+  timedOut?: boolean;
 }
 export interface RunOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
+  /** When true, pass `env` directly instead of merging on top of `process.env`. */
+  replaceEnv?: boolean;
   timeoutMs?: number;
+  maxBuffer?: number;
 }
 /** Runs a program without a shell. Never rejects: spawn errors come back as code -1. */
 export type Runner = (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>;
@@ -23,18 +30,29 @@ export const run: Runner = (cmd, args, opts = {}) =>
       args,
       {
         cwd: opts.cwd,
-        env: opts.env ? { ...process.env, ...opts.env } : process.env,
+        env: opts.env ? (opts.replaceEnv ? opts.env : { ...process.env, ...opts.env }) : process.env,
         timeout: timeoutMs,
         windowsHide: true,
-        maxBuffer: 4 * 1024 * 1024,
+        maxBuffer: opts.maxBuffer ?? 4 * 1024 * 1024,
       },
       (err, stdout, stderr) => {
         if (settled) return;
         settled = true;
         clearTimeout(killTimer);
         if (err) {
-          const code = typeof (err as any).code === "number" ? (err as any).code : -1;
-          resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr || errMsg(err)) });
+          const rawCode = (err as NodeJS.ErrnoException).code;
+          const code = typeof rawCode === "number" ? rawCode : -1;
+          const spawnErrorCode = typeof rawCode === "string" ? rawCode : undefined;
+          const killed = Boolean((err as { killed?: boolean }).killed);
+          const signal = (err as { signal?: string | null }).signal;
+          const timedOut = killed && Boolean(signal);
+          resolve({
+            code,
+            stdout: String(stdout ?? ""),
+            stderr: String(stderr || errMsg(err)),
+            ...(spawnErrorCode ? { spawnErrorCode } : {}),
+            ...(timedOut ? { timedOut: true } : {}),
+          });
         } else {
           resolve({ code: 0, stdout: String(stdout), stderr: String(stderr) });
         }
@@ -48,7 +66,7 @@ export const run: Runner = (cmd, args, opts = {}) =>
       } catch {
         /* ignore */
       }
-      resolve({ code: -1, stdout: "", stderr: "command timed out (SIGKILL)" });
+      resolve({ code: -1, stdout: "", stderr: "command timed out (SIGKILL)", timedOut: true });
     }, timeoutMs + 2_000);
     killTimer.unref?.();
   });

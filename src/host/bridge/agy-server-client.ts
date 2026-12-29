@@ -52,6 +52,50 @@ export interface ListAgyConversationsRequest {
 }
 
 const LOOPBACK_ADDRESS_RE = /^(?:127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})$/i;
+export const AGY_SERVER_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const AGY_SERVER_MAX_ERROR_BYTES = 4 * 1024;
+
+async function readBoundedResponseText(res: Response, maxBytes: number, label: string): Promise<string> {
+  const clRaw = res.headers.get("content-length");
+  if (clRaw !== null) {
+    const cl = Number(clRaw);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        /* ignore */
+      }
+      throw new Error(`${label} response exceeds ${maxBytes} bytes`);
+    }
+  }
+  if (!res.body || typeof res.body.getReader !== "function") {
+    const text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new Error(`${label} response exceeds ${maxBytes} bytes`);
+    }
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`${label} response exceeds ${maxBytes} bytes`);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
 
 /**
  * Validate that an Antigravity LS address is strictly `host:port` on loopback.
@@ -71,8 +115,9 @@ export class AgyServerClient {
   readonly baseUrl: string;
   private readonly csrfToken: string;
   private readonly timeoutMs: number;
+  private readonly maxResponseBytes: number;
 
-  constructor(opts: { address: string; csrfToken: string; timeoutMs?: number }) {
+  constructor(opts: { address: string; csrfToken: string; timeoutMs?: number; maxResponseBytes?: number }) {
     const baseUrl = normalizeLoopbackLsAddress(opts.address);
     if (!baseUrl) {
       throw new Error("ANTIGRAVITY_LS_ADDRESS must be a valid loopback host:port");
@@ -84,6 +129,7 @@ export class AgyServerClient {
     this.baseUrl = baseUrl;
     this.csrfToken = token;
     this.timeoutMs = opts.timeoutMs ?? 8_000;
+    this.maxResponseBytes = opts.maxResponseBytes ?? AGY_SERVER_MAX_RESPONSE_BYTES;
   }
 
   private async call<T>(method: string, body: Record<string, unknown>): Promise<T> {
@@ -105,10 +151,11 @@ export class AgyServerClient {
         signal: ac.signal,
       });
       if (!res.ok) {
-        const errText = await res.text().catch(() => "");
+        const errText = await readBoundedResponseText(res, AGY_SERVER_MAX_ERROR_BYTES, `ConversationService.${method}`).catch(() => "");
         throw new Error(`ConversationService.${method} failed (HTTP ${res.status}): ${errText.slice(0, 200)}`);
       }
-      return (await res.json()) as T;
+      const rawText = await readBoundedResponseText(res, this.maxResponseBytes, `ConversationService.${method}`);
+      return JSON.parse(rawText) as T;
     } finally {
       clearTimeout(timer);
     }

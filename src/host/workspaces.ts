@@ -5,20 +5,15 @@
 // verified with `resolveWithinRoots(cfg, root)` — anything outside `cfg.roots`
 // is silently dropped so host root confinement can never be bypassed.
 
-import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { HostWorkspace } from "../shared/protocol.ts";
 import type { HostConfig } from "./config.ts";
+import { run as execRunner } from "./runner.ts";
 import { resolveWithinRoots } from "./validate.ts";
 
-export interface HostWorkspace {
-  name: string;
-  path: string;
-  active?: boolean;
-  tabs?: number;
-  source?: string;
-}
+export type { HostWorkspace };
 
 export interface DiscoverWorkspacesOpts {
   redactContent?: boolean;
@@ -44,25 +39,13 @@ interface RawWorkspaceCandidate {
   tabs?: number;
 }
 
-function defaultExecGsd(timeoutMs: number): Promise<string | null> {
-  return new Promise((resolve) => {
-    execFile(
-      "gsd",
-      ["workspace", "list", "--json"],
-      {
-        timeout: timeoutMs,
-        maxBuffer: MAX_BUFFER_BYTES,
-        windowsHide: true,
-      },
-      (err, stdout) => {
-        if (err || typeof stdout !== "string" || !stdout.trim()) {
-          resolve(null);
-          return;
-        }
-        resolve(stdout);
-      },
-    );
+async function defaultExecGsd(timeoutMs: number): Promise<string | null> {
+  const res = await execRunner("gsd", ["workspace", "list", "--json"], {
+    timeoutMs,
+    maxBuffer: MAX_BUFFER_BYTES,
   });
+  if (res.code !== 0 || !res.stdout.trim()) return null;
+  return res.stdout;
 }
 
 export function resolveGentleDesktopDataDir(

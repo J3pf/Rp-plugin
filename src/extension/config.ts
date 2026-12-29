@@ -30,6 +30,8 @@ export interface RpConfig {
   machine: { name?: string; context?: string };
   enabled: boolean;
   e2e: boolean;
+  /** Set to true when the user explicitly toggled E2E via `/rp e2e <on|off>`. */
+  e2eExplicit?: boolean;
   hostAutostart: boolean;
   redactContent: boolean;
   gate: {
@@ -103,6 +105,7 @@ export function normalizeConfig(raw: any): RpConfig {
     machine: r.machine && typeof r.machine === "object" ? { ...r.machine } : {},
     enabled: bool(r.enabled, d.enabled),
     e2e: bool(r.e2e, d.e2e),
+    ...(typeof r.e2eExplicit === "boolean" ? { e2eExplicit: r.e2eExplicit } : {}),
     hostAutostart: bool(r.hostAutostart ?? r.autoHost, d.hostAutostart),
     redactContent: bool(r.redactContent, d.redactContent),
     gate: {

@@ -1,7 +1,27 @@
-import { execFile } from "node:child_process";
 import os from "node:os";
 import { errMsg } from "../../shared/util.ts";
+import { run as execRunner } from "../runner.ts";
 import { ChildSupervisor } from "./supervisor.ts";
+
+const SCRUBBED_CHILD_ENV_KEYS = ["RP_SERVE_TUNNEL_TOKEN", "ANTIGRAVITY_CSRF_TOKEN", "ENGRAM_HTTP_TOKEN"] as const;
+
+/** Clone a process env for spawned serve/tunnel children, stripping unrelated parent secrets first. */
+export function sanitizeChildEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  extra?: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const key of SCRUBBED_CHILD_ENV_KEYS) {
+    delete out[key];
+  }
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      if (v === undefined) delete out[k];
+      else out[k] = v;
+    }
+  }
+  return out;
+}
 
 export type TunnelProviderName = "cloudflared" | "cloudflare-named" | "tailscale" | "tailscale-serve" | "lan" | "none";
 
@@ -189,6 +209,7 @@ async function startCloudflared(opts: TunnelOptions): Promise<TunnelHandle> {
       "--url",
       `http://127.0.0.1:${opts.localPort}`,
     ],
+    env: sanitizeChildEnv(process.env),
     onLog: (line) => {
       opts.onLog(line);
       const parsed = parseCloudflaredUrl(line);
@@ -373,7 +394,7 @@ async function startCloudflareNamed(opts: TunnelOptions): Promise<TunnelHandle> 
     name: "cloudflared",
     command: prefix[0]!,
     args: [...prefix.slice(1), "tunnel", "--no-autoupdate", "run"],
-    env: { ...process.env, TUNNEL_TOKEN: token },
+    env: sanitizeChildEnv(process.env, { TUNNEL_TOKEN: token }),
     onLog: (line) => {
       const safe = redactSecret(line, token);
       opts.onLog(safe);
@@ -489,10 +510,9 @@ export async function startTunnel(opts: TunnelOptions): Promise<TunnelHandle> {
 }
 
 function defaultRunner(command: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
-  return new Promise((resolve) => {
-    execFile(command, args, { timeout: 30_000, windowsHide: true }, (err, stdout, stderr) => {
-      const code = err && typeof (err as { code?: unknown }).code === "number" ? Number((err as { code?: number }).code) : err ? 1 : 0;
-      resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
-    });
+  return execRunner(command, args, {
+    timeoutMs: 30_000,
+    env: sanitizeChildEnv(process.env),
+    replaceEnv: true,
   });
 }

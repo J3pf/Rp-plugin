@@ -83,6 +83,7 @@ export interface HostConnectionOptions {
 
 export class HostConnection {
   private ws: WebSocket | null = null;
+  private connAbort: AbortController | null = null;
   private stopped = false;
   private attempt = 0;
   private restartAttempt = 0;
@@ -127,8 +128,15 @@ export class HostConnection {
     this.stabilityTimer.unref?.();
   }
 
+  private resetConnAbort(createNew: boolean): void {
+    const prev = this.connAbort;
+    this.connAbort = createNew ? new AbortController() : null;
+    prev?.abort();
+  }
+
   stop(): void {
     this.stopped = true;
+    this.resetConnAbort(false);
     this.keepalive.stop();
     this.stopQuotaTimer();
     this.clearStabilityTimer();
@@ -202,6 +210,7 @@ export class HostConnection {
     }
     if (!ws) return;
     this.ws = ws;
+    this.resetConnAbort(true);
     let lastWsError: string | null = null;
     ws.on("open", () => {
       if (this.stopped || this.ws !== ws) {
@@ -249,6 +258,7 @@ export class HostConnection {
       this.clearStabilityTimer();
       if (this.ws !== ws) return;
       this.ws = null;
+      this.resetConnAbort(false);
       const reason = Buffer.isBuffer(reasonBuf) ? reasonBuf.toString("utf8").trim() : String(reasonBuf ?? "").trim();
       const details = [reason ? `reason=${reason}` : "", lastWsError ? `error=${lastWsError}` : ""].filter(Boolean).join(", ");
       this.log(`ws closed (code=${code}${details ? `, ${details}` : ""})`);
@@ -426,7 +436,9 @@ export class HostConnection {
           return reply("host.git_diff.result", res);
         }
         case "host.git_discard": {
-          const res = await gitDiscard(this.o.cfg, String(d.cwd ?? ""), String(d.path ?? ""));
+          const res = await gitDiscard(this.o.cfg, String(d.cwd ?? ""), String(d.path ?? ""), {
+            redactContent: !!this.o.redactContent,
+          });
           return reply("host.git_discard.result", res);
         }
         case "host.file_export": {
@@ -505,6 +517,7 @@ export class HostConnection {
           return reply("host.term.input.result", res);
         }
         case "host.tunnel.http.req": {
+          const signal = this.connAbort?.signal;
           let queuedChunks: HostTunnelHttpChunk[] = [];
           const res = await handleTunnelHttpRequest(
             {
@@ -520,8 +533,10 @@ export class HostConnection {
               onChunks: (chunks) => {
                 queuedChunks = chunks;
               },
+              signal,
             },
           );
+          if (signal?.aborted || this.stopped) return;
           reply("host.tunnel.http.res", res);
           const ws = this.ws;
           for (const chunk of queuedChunks) {

@@ -7,6 +7,7 @@ import path from "node:path";
 import { getProxyAgent, toHttpUrl } from "../shared/http.ts";
 import type { HostFileExportResult } from "../shared/protocol.ts";
 import type { HostConfig } from "./config.ts";
+import { assertAgyArtifactWorkspaceInRoots } from "./files.ts";
 import {
   HostError,
   MAX_EXPORT_FILE_BYTES,
@@ -241,6 +242,7 @@ export async function exportHostFile(opts: ExportHostFileOptions): Promise<HostF
     resolved = resolveFileWithinRoots(opts.cfg, opts.cwd, opts.path, maxBytes);
   } catch (err) {
     if (err instanceof HostError && err.code === "bad_request" && typeof opts.path === "string" && path.isAbsolute(opts.path)) {
+      assertAgyArtifactWorkspaceInRoots(opts.cfg, opts.path, opts.homeDir);
       resolved = resolveExportableAgyArtifact(opts.path, maxBytes, opts.homeDir);
     } else {
       throw err;

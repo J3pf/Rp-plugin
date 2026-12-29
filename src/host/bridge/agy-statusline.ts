@@ -1,16 +1,16 @@
 // Antigravity CLI (agy v1.6.4+) statusLine telemetry capture, passive piquota ingestion,
 // and lossless user-script chaining.
 import { spawn, spawnSync } from "node:child_process";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { SAFE_CONV_ID_RE } from "../../shared/util.ts";
+import { atomicWriteFileSync, SAFE_CONV_ID_RE } from "../../shared/util.ts";
 import { bundledPiquotaScript } from "../quota.ts";
 
 export const AGY_STATUSLINE_MAX_STDIN_BYTES = 64 * 1024;
 export const AGY_TELEMETRY_TTL_MS = 10 * 60 * 1000;
 export const AGY_TELEMETRY_PRUNE_MS = 30 * 60 * 1000;
+export const AGY_PIQUOTA_INGEST_COOLDOWN_MS = 5_000;
 
 export interface AgyStatuslineTelemetry {
   conversationId: string;
@@ -40,6 +40,10 @@ export function agyStatuslineChainPath(configDir = defaultRpConfigDir()): string
   return path.join(configDir, "agy-statusline-chain.json");
 }
 
+export function agyPiquotaIngestStampPath(configDir = defaultRpConfigDir()): string {
+  return path.join(configDir, "piquota-ingest.stamp");
+}
+
 export function agySettingsPath(home = os.homedir()): string {
   return path.join(home, ".gemini", "antigravity-cli", "settings.json");
 }
@@ -64,17 +68,28 @@ export function isRpStatuslineCommand(cmd: unknown): boolean {
   return /\bagy-statusline\b/.test(cmd) && /(?:rp-host|Rp-plugin|pi-rp)/i.test(cmd);
 }
 
-function writeFileAtomic(filePath: string, content: string, mode = 0o600): void {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  fs.writeFileSync(tmp, content, { encoding: "utf8", mode });
+function shouldSpawnPiquotaIngest(configDir: string, nowMs: number, cooldownMs: number): boolean {
+  if (cooldownMs <= 0) return true;
+  const stampPath = agyPiquotaIngestStampPath(configDir);
   try {
-    fs.chmodSync(tmp, mode);
+    const st = fs.lstatSync(stampPath);
+    if (!st.isSymbolicLink() && st.isFile()) {
+      const raw = fs.readFileSync(stampPath, "utf8").trim();
+      const parsed = Number(raw);
+      const ts = Number.isFinite(parsed) && parsed > 0 ? parsed : st.mtimeMs;
+      if (ts <= nowMs && nowMs - ts < cooldownMs) {
+        return false;
+      }
+    }
   } catch {
-    /* ignore on Windows */
+    /* missing stamp -> allow spawn */
   }
-  fs.renameSync(tmp, filePath);
+  try {
+    atomicWriteFileSync(stampPath, String(Math.floor(nowMs)), 0o600);
+  } catch {
+    /* best effort */
+  }
+  return true;
 }
 
 function toFiniteNonNeg(v: unknown): number | undefined {
@@ -201,7 +216,7 @@ export function writeAgyStatuslineTelemetry(
   if (!SAFE_CONV_ID_RE.test(telemetry.conversationId)) return null;
   const dir = agyTelemetryDir(configDir);
   const filePath = path.join(dir, `${telemetry.conversationId}.json`);
-  writeFileAtomic(filePath, JSON.stringify(telemetry) + "\n", 0o600);
+  atomicWriteFileSync(filePath, JSON.stringify(telemetry) + "\n", 0o600);
   pruneStaleAgyTelemetry(configDir, nowMs);
   return filePath;
 }
@@ -311,7 +326,7 @@ export function installAgyStatusline(
   const existingCmd = typeof existing?.command === "string" ? existing.command.trim() : "";
   if (existingCmd && !isRpStatuslineCommand(existingCmd)) {
     chainedCommand = existingCmd;
-    writeFileAtomic(agyStatuslineChainPath(configDir), JSON.stringify({ command: chainedCommand }, null, 2) + "\n", 0o600);
+    atomicWriteFileSync(agyStatuslineChainPath(configDir), JSON.stringify({ command: chainedCommand }, null, 2) + "\n", 0o600);
   }
 
   const nextStatusLine: Record<string, unknown> = {
@@ -326,7 +341,7 @@ export function installAgyStatusline(
   };
 
   settings.statusLine = nextStatusLine;
-  writeFileAtomic(sp, JSON.stringify(settings, null, 2) + "\n", 0o600);
+  atomicWriteFileSync(sp, JSON.stringify(settings, null, 2) + "\n", 0o600);
   return {
     installed: true,
     ...(chainedCommand ? { chainedCommand } : {}),
@@ -341,6 +356,10 @@ export interface RunAgyStatuslineOptions {
   nodePath?: string;
   nowMs?: number;
   platform?: NodeJS.Platform;
+  /** Minimum interval between detached `piquota ingest` spawns (default 5000 ms). */
+  ingestCooldownMs?: number;
+  /** @internal test seam for verifying cooldown-gated ingest spawns */
+  spawnIngest?: typeof spawn;
 }
 
 /**
@@ -352,6 +371,7 @@ export function runAgyStatusline(stdinText: string, opts: RunAgyStatuslineOption
   const configDir = opts.configDir ?? defaultRpConfigDir(home);
   const nowMs = opts.nowMs ?? Date.now();
   const platform = opts.platform ?? process.platform;
+  const ingestCooldownMs = opts.ingestCooldownMs ?? AGY_PIQUOTA_INGEST_COOLDOWN_MS;
 
   try {
     const { telemetry, hasQuota } = parseAgyStatuslinePayload(stdinText, nowMs);
@@ -360,16 +380,17 @@ export function runAgyStatusline(stdinText: string, opts: RunAgyStatuslineOption
     }
     if (hasQuota) {
       const pq = opts.piquotaScript !== undefined ? opts.piquotaScript : bundledPiquotaScript();
-      if (pq) {
+      if (pq && shouldSpawnPiquotaIngest(configDir, nowMs, ingestCooldownMs)) {
         try {
-          const child = spawn(opts.nodePath ?? process.execPath, [pq, "ingest", "agy-statusline", "--quiet"], {
+          const spawnFn = opts.spawnIngest ?? spawn;
+          const child = spawnFn(opts.nodePath ?? process.execPath, [pq, "ingest", "agy-statusline", "--quiet"], {
             detached: true,
             windowsHide: true,
             stdio: ["pipe", "ignore", "ignore"],
           });
           child.on("error", () => {});
-          child.stdin.on("error", () => {});
-          child.stdin.end(stdinText);
+          child.stdin?.on("error", () => {});
+          child.stdin?.end(stdinText);
           child.unref();
         } catch {
           /* best effort */
@@ -396,6 +417,7 @@ export function runAgyStatusline(stdinText: string, opts: RunAgyStatuslineOption
             encoding: "utf8",
             timeout: 3000,
             maxBuffer: 64 * 1024,
+            windowsHide: true,
           });
           if (res.status === 0 && typeof res.stdout === "string") {
             return res.stdout;

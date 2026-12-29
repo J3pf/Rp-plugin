@@ -1,9 +1,12 @@
 // Bounded, secret-filtered file listing and text file reading for rp-host (File Browser + @file autocomplete).
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { readAgyStatuslineTelemetry } from "./bridge/agy-statusline.ts";
 import type { HostConfig } from "./config.ts";
 import { canonicalRootsFor, ceilingDirsFor, execGit, resolveGitRepoRoot } from "./git.ts";
 import {
+  AGY_ARTIFACT_UUID_RE,
   HostError,
   isBlockedSecretPath,
   isInside,
@@ -192,6 +195,30 @@ function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
   return buf.length - leadIdx < expected ? buf.subarray(0, leadIdx) : buf;
 }
 
+/**
+ * When a requested Brain artifact path carries a UUID whose conversation workspace is locally
+ * resolvable (via agy-statusline telemetry), verify that workspace is inside `cfg.roots`
+ * BEFORE resolving the artifact file (preventing cross-workspace reads and existence oracles).
+ */
+export function assertAgyArtifactWorkspaceInRoots(
+  cfg: HostConfig,
+  requestedPath: string,
+  homeDir = os.homedir(),
+): void {
+  const segments = requestedPath.replace(/\\/g, "/").split("/").filter(Boolean);
+  if (segments.length < 3) return;
+  const brainSeg = segments[segments.length - 3]?.toLowerCase();
+  const convId = segments[segments.length - 2] ?? "";
+  if (brainSeg !== "brain" || !AGY_ARTIFACT_UUID_RE.test(convId)) return;
+  const telemetry = readAgyStatuslineTelemetry(convId, homeDir, Number.MAX_SAFE_INTEGER);
+  if (!telemetry?.cwd) return;
+  try {
+    resolveWithinRoots(cfg, telemetry.cwd);
+  } catch {
+    throw new HostError("bad_request", "artifact conversation workspace is outside allowed roots");
+  }
+}
+
 export function readHostFile(
   cfg: HostConfig,
   requestedCwd: string,
@@ -209,6 +236,7 @@ export function readHostFile(
     resolved = resolveFileWithinRoots(cfg, requestedCwd, requestedPath, MAX_EXPORT_FILE_BYTES);
   } catch (err) {
     if (err instanceof HostError && err.code === "bad_request" && typeof requestedPath === "string" && path.isAbsolute(requestedPath)) {
+      assertAgyArtifactWorkspaceInRoots(cfg, requestedPath, opts.homeDir);
       resolved = resolveReadableAgyArtifact(requestedPath, MAX_EXPORT_FILE_BYTES, opts.homeDir);
       isAgyArtifact = true;
     } else {

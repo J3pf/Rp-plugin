@@ -235,6 +235,7 @@ const SERVE_USAGE = [
   "  /rp serve --name <nombre> --context <personal|work>",
   "  /rp serve --relay-path <ruta>          relay desde un clon concreto (dist/cli/index.js)",
   "  /rp serve --relay-command <cmd>        cómo lanzar el relay (por defecto: rp-relay)",
+  "  /rp serve --no-e2e                     desactiva el cifrado E2E (enc1) activado por defecto en modo directo",
   "  --tunnel tailscale-serve expone HTTPS privado solo dentro de tu tailnet.",
   "  --tunnel lan expone HTTP en Wi-Fi local (requiere build debug/red local en la app) o HTTPS si pasas --tls-cert y --tls-key.",
   "  --tunnel none deja el relay sólo en loopback: sirve para probar en local, no para el móvil fuera de casa.",
@@ -360,6 +361,20 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
     }
   };
 
+  const envE2e = process.env.RP_E2E;
+  const directE2e =
+    flags["no-e2e"] === true
+      ? false
+      : flags.e2e === true
+        ? true
+        : envE2e === "0" || envE2e === "false"
+          ? false
+          : envE2e === "1" || envE2e === "true"
+            ? true
+            : h.cfg.e2e
+              ? true
+              : !(h.cfg.e2eExplicit === true && h.cfg.e2e === false);
+
   ctx.ui.setStatus("rp", "RP: levantando modo directo…");
   ctx.ui.notify(`RP serve: arrancando relay embebido y túnel ${settings.tunnel} (puede tardar unos segundos)…`, "info");
   const runDirect = h.startDirect ?? startDirectMode;
@@ -367,7 +382,7 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
   try {
     run = await runDirect({
       dataDir: settings.dataDir,
-      e2e: Boolean(h.cfg.e2e),
+      e2e: directE2e,
       tunnel: settings.tunnel,
       relayCommand: settings.relayCommand,
       relayPath: settings.relayPath,
@@ -461,6 +476,7 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
       c.machineId = run.machineId;
       c.machineToken = run.machineToken;
       c.machine = { name, context };
+      if (directE2e) c.e2e = true;
       c.direct = {
         publicUrl: run.publicUrl,
         tunnel: run.tunnel,
@@ -477,6 +493,7 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
       machineId: saved.machineId,
       machineToken: saved.machineToken,
       machine: saved.machine,
+      e2e: saved.e2e,
       direct: saved.direct,
       enabled: true,
     });
@@ -742,8 +759,12 @@ async function cmdE2e(h: CommandHooks, tokens: string[], ctx: ExtensionCommandCo
     return;
   }
   const next = arg === "on";
-  updateConfigFile(h.cfgPath, (c) => void (c.e2e = next));
+  updateConfigFile(h.cfgPath, (c) => {
+    c.e2e = next;
+    c.e2eExplicit = true;
+  });
   h.cfg.e2e = next;
+  h.cfg.e2eExplicit = true;
   if (h.getRuntime()) {
     await h.stopRuntime();
     h.startRuntime(ctx);

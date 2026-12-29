@@ -1,13 +1,13 @@
-import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { b64url, loadOrCreateMachineIdentity } from "../shared/e2e/identity.ts";
 import { machineKeyPath } from "../shared/platform.ts";
 import { atomicWriteFileSync } from "../shared/util.ts";
+import { run as execRunner } from "../host/runner.ts";
 import { resolveRelayCommand, splitCommand } from "../host/serve/relay.ts";
 import { type ServeHandle, type ServeOptions, startServe } from "../host/serve/index.ts";
-import type { TunnelProviderName } from "../host/serve/tunnel.ts";
+import { type TunnelProviderName, sanitizeChildEnv } from "../host/serve/tunnel.ts";
 import { pairMachine as defaultPairMachine } from "./pair.ts";
 
 export type EndpointKind = "relay" | "direct";
@@ -53,7 +53,7 @@ export interface DirectRequest {
   dataDir: string;
   /** Canonical machine key; defaults to the shared RP config dir (see `machineKeyPath`). */
   keyPath?: string;
-  /** Enables enc1 E2E identity creation, pubkey upload and QR fingerprint. Defaults to false. */
+  /** Enables enc1 E2E identity creation, pubkey upload and QR fingerprint. Defaults to true. */
   e2e?: boolean;
   tunnel: TunnelProviderName;
   relayCommand?: string | null;
@@ -118,16 +118,10 @@ const MACHINE_FILE = "machine.json";
 function relayCliDefault(configPath: string, relayCommand?: string | null, relayPath?: string | null) {
   const prefix = resolveRelayCommand({ relayCommand, relayPath });
   return (args: string[]): Promise<CliResult> =>
-    new Promise((resolve) => {
-      execFile(
-        prefix[0]!,
-        [...prefix.slice(1), ...args, "--config", configPath],
-        { timeout: 60_000, env: { ...process.env, NO_COLOR: "1" }, windowsHide: true },
-        (err, stdout, stderr) => {
-          const code = err && typeof (err as { code?: unknown }).code === "number" ? Number((err as { code?: number }).code) : err ? 1 : 0;
-          resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
-        },
-      );
+    execRunner(prefix[0]!, [...prefix.slice(1), ...args, "--config", configPath], {
+      timeoutMs: 60_000,
+      env: sanitizeChildEnv(process.env, { NO_COLOR: "1" }),
+      replaceEnv: true,
     });
 }
 
@@ -154,7 +148,7 @@ export async function startDirectMode(req: DirectRequest): Promise<DirectRun> {
   }
   const deps = req.deps ?? {};
   const configPath = path.join(req.dataDir, "relay.json");
-  const identity = req.e2e === true ? loadOrCreateMachineIdentity(req.keyPath ?? machineKeyPath()).identity : null;
+  const identity = req.e2e !== false ? loadOrCreateMachineIdentity(req.keyPath ?? machineKeyPath()).identity : null;
   const runServe = deps.startServe ?? startServe;
   const cli = deps.relayCli ?? ((args: string[], cfg: string) => relayCliDefault(cfg, req.relayCommand, req.relayPath)(args));
   const pair = deps.pairMachine ?? defaultPairMachine;

@@ -129,6 +129,7 @@ export class HerdrBackend implements Backend {
             wakeOnDead = null;
             resolve();
           }, pollIntervalMs);
+          timer.unref?.();
           wakeOnDead = () => {
             clearTimeout(timer);
             wakeOnDead = null;

@@ -84,6 +84,7 @@ export class ChildSupervisor {
   waitForExit(timeoutMs = 10_000): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`${this.spec.name}: still running after ${timeoutMs}ms`)), timeoutMs);
+      timer.unref?.();
       void this.exitPromise.then(() => {
         clearTimeout(timer);
         resolve();
@@ -110,6 +111,7 @@ export class ChildSupervisor {
         },
         timer: setTimeout(() => waiter.reject(new Error(`${this.spec.name}: no matching output within ${timeoutMs}ms`)), timeoutMs),
       };
+      waiter.timer.unref?.();
       this.lineWaiters.push(waiter);
     });
   }
@@ -135,17 +137,25 @@ export class ChildSupervisor {
     }
     await new Promise<void>((resolve) => {
       let finished = false;
+      let reapTimer: ReturnType<typeof setTimeout> | null = null;
       const done = () => {
         if (finished) return;
         finished = true;
         clearTimeout(killTimer);
+        if (reapTimer) clearTimeout(reapTimer);
         child.off("exit", done);
         child.off("error", done);
         resolve();
       };
       const killTimer = setTimeout(() => {
-        this.signalChild(child, "SIGKILL");
-        done();
+        if (finished) return;
+        if (!this.signalChild(child, "SIGKILL")) {
+          done();
+          return;
+        }
+        // Wait briefly for OS reap / port release after SIGKILL so relay reload avoids EADDRINUSE.
+        reapTimer = setTimeout(done, 350);
+        reapTimer.unref?.();
       }, this.stopTimeoutMs);
       killTimer.unref?.();
       child.once("exit", done);
@@ -229,17 +239,34 @@ export class ChildSupervisor {
     if (!stream) return;
     let buffer = "";
     stream.setEncoding("utf8");
+    stream.on("error", () => {
+      /* ignore pipe stream errors during teardown */
+    });
     stream.on("data", (chunk: string) => {
-      buffer += chunk;
-      let index = buffer.search(/\r?\n/);
-      while (index >= 0) {
-        const raw = buffer.slice(0, index);
-        buffer = buffer.slice(index + (buffer[index] === "\r" ? 2 : 1));
-        this.emitLine(raw);
-        index = buffer.search(/\r?\n/);
-      }
-      if (buffer.length > MAX_LINE_BUFFER_BYTES) {
-        this.emitLine(buffer.slice(0, MAX_LINE_BUFFER_BYTES));
+      let rest = chunk;
+      while (rest.length > 0) {
+        const nlIdx = rest.search(/\r?\n/);
+        if (nlIdx < 0) {
+          if (buffer.length + rest.length > MAX_LINE_BUFFER_BYTES) {
+            const space = Math.max(0, MAX_LINE_BUFFER_BYTES - buffer.length);
+            const combined = space > 0 ? buffer + rest.slice(0, space) : buffer;
+            this.emitLine(combined.slice(0, MAX_LINE_BUFFER_BYTES));
+            buffer = "";
+          } else {
+            buffer += rest;
+          }
+          break;
+        }
+        const seg = rest.slice(0, nlIdx);
+        const step = rest[nlIdx] === "\r" && rest[nlIdx + 1] === "\n" ? 2 : 1;
+        rest = rest.slice(nlIdx + step);
+        if (buffer.length + seg.length > MAX_LINE_BUFFER_BYTES) {
+          const space = Math.max(0, MAX_LINE_BUFFER_BYTES - buffer.length);
+          const combined = space > 0 ? buffer + seg.slice(0, space) : buffer;
+          this.emitLine(combined.slice(0, MAX_LINE_BUFFER_BYTES));
+        } else {
+          this.emitLine(buffer + seg);
+        }
         buffer = "";
       }
     });
@@ -257,6 +284,11 @@ export class ChildSupervisor {
   }
 
   private reportFatal(reason: string): void {
+    this.stopped = true;
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
     const text = `${this.spec.name}: ${reason}`;
     const err = new Error(text);
     this.lastFatal = err;
