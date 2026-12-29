@@ -1,5 +1,9 @@
 # RP — Arquitectura general (Relay + App Android + Plugin de Pi)
 
+> **Estado: registro histórico de diseño (v1, octubre 2026).**
+> Este documento se conserva como referencia histórica de las decisiones iniciales (Pi 1.2.0, pre-E2E `enc1`, pre-distribución por GitHub Releases, pre-app KMP Android/iOS, pre-Modo directo `/rp serve`, pre-Rex y pre-AGY ACP). Varias decisiones listadas abajo (como D8, D10, D11 y las fases/spikes S1–S7) fueron superadas por implementaciones posteriores.
+> **Referencias canónicas vigentes**: [`README.md`](../README.md), [`AGENTS.md`](../AGENTS.md) y los contratos de red en `Rp-relay` ([`docs/PROTOCOLO.md`](https://github.com/J3pf/Rp-relay/blob/main/docs/PROTOCOLO.md) y [`docs/PROTOCOLO-V2.md`](https://github.com/J3pf/Rp-relay/blob/main/docs/PROTOCOLO-V2.md)).
+
 > Documento maestro. Es el mismo para los tres repos (`rp-relay`, `rp-plugin`, `rp-app`).
 > La copia canónica vive en `rp-relay/docs/ARQUITECTURA.md`; el contrato de red en
 > `rp-relay/docs/PROTOCOLO.md`; la compatibilidad con **herdr, gentle-ai y gentle-shell/gentle-pi** y la

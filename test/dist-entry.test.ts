@@ -4,10 +4,11 @@ import { describe, expect, it } from "vitest";
 
 const root = path.resolve(import.meta.dirname, "..");
 
-function sources(dir: string): string[] {
+function walkFiles(dir: string, ext: string): string[] {
+  if (!fs.existsSync(dir)) return [];
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
     const p = path.join(dir, e.name);
-    return e.isDirectory() ? sources(p) : p.endsWith(".ts") ? [p] : [];
+    return e.isDirectory() ? walkFiles(p, ext) : p.endsWith(ext) ? [p] : [];
   });
 }
 
@@ -21,9 +22,17 @@ describe("committed dist (git install has no build step)", () => {
   });
 
   it("every src module has a compiled counterpart (run `npm run build`)", () => {
-    const missing = sources(path.join(root, "src"))
+    const missing = walkFiles(path.join(root, "src"), ".ts")
+      .filter((f) => !f.endsWith(".d.ts"))
       .map((f) => path.join(root, "dist", path.relative(path.join(root, "src"), f).replace(/\.ts$/, ".js")))
       .filter((f) => !fs.existsSync(f));
     expect(missing).toEqual([]);
+  });
+
+  it("every compiled dist module has a corresponding src module (no orphan dist files)", () => {
+    const orphans = walkFiles(path.join(root, "dist"), ".js")
+      .map((f) => path.relative(path.join(root, "dist"), f))
+      .filter((rel) => !fs.existsSync(path.join(root, "src", rel.replace(/\.js$/, ".ts"))));
+    expect(orphans).toEqual([]);
   });
 });

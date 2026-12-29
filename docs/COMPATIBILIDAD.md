@@ -1,5 +1,8 @@
 # RP — Compatibilidad con el entorno del usuario (herdr, gentle-ai, gentle-shell/gentle-pi) y separación por PC
 
+> **Estado: registro histórico de investigación inicial (v1, octubre 2026).**
+> Este documento recoge los hallazgos de compatibilidad tomados al inicio del proyecto (Pi 1.2.0, `gentle-pi` 4.1.0, distribución previa `npm:` y spikes S1–S7). El estado actual (Pi 1.5.x, `gentle-pi ^5.0.0`, distribución vía `git:github.com/J3pf/Rp-plugin@vX.Y.Z` / GitHub Releases, Modo directo, cifrado E2E `enc1`, Rex y AGY ACP) está documentado en las **referencias canónicas vigentes**: [`README.md`](../README.md), [`AGENTS.md`](../AGENTS.md) y `Rp-relay` ([`docs/PROTOCOLO.md`](https://github.com/J3pf/Rp-relay/blob/main/docs/PROTOCOLO.md), [`docs/PROTOCOLO-V2.md`](https://github.com/J3pf/Rp-relay/blob/main/docs/PROTOCOLO-V2.md)).
+
 > Copia canónica en `rp-relay/docs/COMPATIBILIDAD.md` (copiada en `rp-plugin` y `rp-app`).
 > Investigación del 2026-10-13 leyendo el código fuente de cada proyecto. Versiones analizadas:
 

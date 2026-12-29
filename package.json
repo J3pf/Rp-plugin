@@ -31,7 +31,9 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "dist:check": "npm run build && git diff --exit-code -- dist",
     "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm run build && npm run test:unit",
     "test": "vitest run",
     "test:unit": "vitest run --exclude test/tui-e2e.test.ts --exclude test/gentle-shell-e2e.test.ts --exclude test/rpc-e2e.test.ts",
     "test:e2e": "vitest run test/tui-e2e.test.ts test/gentle-shell-e2e.test.ts test/rpc-e2e.test.ts",

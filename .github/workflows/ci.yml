@@ -16,8 +16,8 @@ jobs:
     name: typecheck + build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
@@ -38,8 +38,8 @@ jobs:
         pi: ["1.2.0", "latest"]
         gentle: ["4.1.0", "latest"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
@@ -56,14 +56,22 @@ jobs:
     name: regression - gentle-ai sync keeps the plugin
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with: { go-version: stable }
-      - run: git clone --depth 1 https://github.com/Gentleman-Programming/gentle-ai "$RUNNER_TEMP/gentle-ai"
+      - name: Fetch pinned gentle-ai commit
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gentle-ai"
+          cd "$RUNNER_TEMP/gentle-ai"
+          git init
+          git remote add origin https://github.com/Gentleman-Programming/gentle-ai
+          git fetch --depth 1 origin e4f678e082939535201fb804903bb304eebfbebd
+          git checkout FETCH_HEAD
       - run: cd "$RUNNER_TEMP/gentle-ai" && go build -o "$RUNNER_TEMP/gentle-ai-bin" ./cmd/gentle-ai
       - run: npm ci
       - run: npx vitest run test/gentle-ai-sync.test.ts
@@ -76,15 +84,15 @@ jobs:
     name: windows (unit)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
       # gentle-pi builds its Gentle AI binary from source on Windows and refuses to fall back below Go 1.25.10
       # (GENTLE_AI_GO_TOOLCHAIN_TOO_OLD). Pinned exactly, not `stable`: the job must prove itself against the
       # version the dependency declares, and a floating toolchain would make a red run unattributable.
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with: { go-version: '1.25.10', cache: false }
       - run: go version
       - run: npm ci

@@ -160,11 +160,36 @@ describe("wire contract (PROTOCOLO v1)", () => {
     }
 
     if (hasRelayFixtures) {
-      const devicesUpdateFixture = path.join(relayDir, "down__agent.devices.update__basic.valid.json");
-      if (fs.existsSync(devicesUpdateFixture)) {
-        const canonical = JSON.parse(fs.readFileSync(devicesUpdateFixture, "utf8"));
-        expect(validateEnvelope(canonical), "down__agent.devices.update__basic.valid.json").toEqual([]);
+      const allFiles = fs.readdirSync(relayDir).filter((f) => f.endsWith(".json")).sort();
+      const pluginChannels = ["up__", "hostUp__", "down__", "hostDown__"];
+      const validFiles = allFiles.filter(
+        (f) => pluginChannels.some((p) => f.startsWith(p)) && f.endsWith(".valid.json"),
+      );
+      const invalidFiles = allFiles.filter(
+        (f) => pluginChannels.some((p) => f.startsWith(p)) && f.endsWith(".invalid.json"),
+      );
+
+      expect(validFiles.length).toBeGreaterThanOrEqual(60);
+
+      const failures: string[] = [];
+      for (const file of validFiles) {
+        const canonical = JSON.parse(fs.readFileSync(path.join(relayDir, file), "utf8"));
+        if (!validators[canonical.t]) {
+          failures.push(`${file}: missing validator for "${canonical.t}"`);
+          continue;
+        }
+        const errs = validateEnvelope(canonical);
+        if (errs.length > 0) failures.push(`${file}: ${errs.join("; ")}`);
       }
+      expect(failures, "all valid Rp-relay up/hostUp/down/hostDown fixtures must pass").toEqual([]);
+
+      const missedInvalid: string[] = [];
+      for (const file of invalidFiles) {
+        const canonical = JSON.parse(fs.readFileSync(path.join(relayDir, file), "utf8"));
+        const errs = validateEnvelope(canonical);
+        if (errs.length === 0) missedInvalid.push(`${file} (${canonical.t})`);
+      }
+      expect(missedInvalid, "invalid Rp-relay up/hostUp/down/hostDown fixtures must be rejected").toEqual([]);
     }
   });
 
@@ -207,6 +232,154 @@ describe("wire contract (PROTOCOLO v1)", () => {
     ).not.toEqual([]);
     expect(validators["agent.devices.update"]!({ devices: [{ deviceId: "", pubkey: "abc" }] })).not.toEqual([]);
     expect(validators["agent.devices.update"]!({ devices: [{ deviceId: "dev-1", pubkey: "abc", caps: ["enc1"] }] })).toEqual([]);
+  });
+
+  it("validates v2/ACP/control/host schemas and rejects invalid variants offline (without sibling Rp-relay)", () => {
+    const sealed = { s: 1, k: "AbCdEfGhIjKlMnOpQrStUv", n: "0123456789-_abcd", c: "ciphertext-0123456789" };
+    // Previously rejected valid shapes
+    expect(
+      validators["host.git_diff.result"]!({
+        branch: "main",
+        files: [{ path: "a.ts", status: "modified", additions: 2, deletions: 1, patch: "@@ -1 +1 @@" }],
+        totalAdditions: 2,
+        totalDeletions: 1,
+      }),
+    ).toEqual([]);
+    expect(validators["host.git_discard.result"]!({ ok: true, path: "a.ts" })).toEqual([]);
+    expect(
+      validators["host.hello"]!({
+        machineId: "M1",
+        hostname: "devbox",
+        roots: ["/repo"],
+        backends: { herdr: null, rex: null, tmux: "3.4", wt: false, console: false, acp: "1.6.4" },
+        defaultBackend: "acp",
+        launchers: ["agy"],
+        defaultLauncher: "agy",
+        quotas: [
+          {
+            family: "claude",
+            label: "Claude",
+            plan: null,
+            ok: false,
+            notConfigured: true,
+            error: null,
+            primaryWindowId: null,
+            windows: [],
+            updatedAt: null,
+          },
+        ],
+      }),
+    ).toEqual([]);
+    expect(
+      validators["host.spawned"]!({
+        spawnId: "S1",
+        backend: "acp",
+        worktreePath: "/repo/.rp-worktrees/feat",
+        worktreeBranch: "feat",
+      }),
+    ).toEqual([]);
+    expect(
+      validators["user.message.ack"]!({
+        clientMsgId: "m1",
+        disposition: "rejected",
+        error: "e2e_unseal_failed",
+      }),
+    ).toEqual([]);
+    expect(
+      validators["prompt.open"]!({
+        promptId: "P1",
+        kind: "confirm",
+        category: "permission",
+        title: "sess-1",
+        message: null,
+        sealedViews: [{ deviceId: "D1", title: sealed, message: sealed, context: { risk: sealed } }],
+        push: [{ deviceId: "D1", body: sealed }],
+      }),
+    ).toEqual([]);
+    expect(
+      validators["agent.snapshot"]!({
+        epoch: "E1",
+        seq: 0,
+        entries: [],
+        historyBefore: "off:0:e1",
+        lastActivityAt: 1760342400000,
+      }),
+    ).toEqual([]);
+    // AgentSubagentSummary validation in agent.hello.subagents
+    expect(
+      validators["agent.hello"]!({
+        agentId: "M1:s1",
+        instance: "I1",
+        epoch: "E1",
+        pi: { version: "1.5.0", mode: "tui" },
+        plugin: { version: "0.11.1", features: [] },
+        session: { id: "s1", file: null, name: null },
+        host: { hostname: "devbox" },
+        status: "idle",
+        subagents: [{ taskId: "t1", agent: "coder", label: "Fix bug", status: "running", startedAt: 1 }],
+      }),
+    ).toEqual([]);
+    expect(
+      validators["agent.hello"]!({
+        agentId: "M1:s1",
+        instance: "I1",
+        epoch: "E1",
+        pi: { version: "1.5.0", mode: "tui" },
+        plugin: { version: "0.11.1", features: [] },
+        session: { id: "s1", file: null, name: null },
+        host: { hostname: "devbox" },
+        status: "idle",
+        subagents: [{ taskId: "", agent: "coder", status: "running" }],
+      }),
+    ).not.toEqual([]);
+    // Newly added up/hostUp validators + ack/error envelope handling
+    expect(validateEnvelope({ v: 1, t: "ack", ts: 1, re: "R1" })).toEqual([]);
+    expect(validateEnvelope({ v: 1, t: "error", ts: 1, d: { code: "bad", message: "boom" } })).toEqual([]);
+    expect(validateEnvelope({ v: 1, t: "error", ts: 1, d: { code: "bad" } })).not.toEqual([]);
+    expect(
+      validators["agent.control.result"]!({
+        reqId: "R1",
+        ok: true,
+        action: "set_agy_mode",
+        agy: { available: true, mode: "auto" },
+      }),
+    ).toEqual([]);
+    expect(
+      validators["agent.control.result"]!({
+        reqId: "R1",
+        ok: true,
+        action: "set_agy_mode",
+        agy: { available: true, mode: "invalid-mode" },
+      }),
+    ).not.toEqual([]);
+    expect(
+      validators["host.gentle_sessions.result"]!({ available: true, ok: true, action: "list", sessions: [] }),
+    ).toEqual([]);
+    expect(
+      validators["host.gentle_bots.result"]!({ available: true, ok: true, action: "list", bots: [] }),
+    ).toEqual([]);
+    expect(
+      validators["host.agy_catalog.result"]!({ available: true, models: [], agents: [], conversations: [] }),
+    ).toEqual([]);
+    expect(
+      validators["host.agy_artifacts.result"]!({ available: true, conversationId: "c1", artifacts: [] }),
+    ).toEqual([]);
+    expect(validators["host.files.list.result"]!({ cwd: "/repo", files: [], truncated: false })).toEqual([]);
+    expect(
+      validators["host.file.read.result"]!({ path: "a.ts", content: "hi", size: 2, truncated: false }),
+    ).toEqual([]);
+    expect(
+      validators["host.term.snapshot.result"]!({ paneId: "p1", content: "$", ok: true }),
+    ).toEqual([]);
+    expect(validators["host.term.input.result"]!({ ok: true })).toEqual([]);
+    expect(validators["host.tunnel.http.res"]!({ status: 200, headers: { "content-type": "text/plain" } })).toEqual([]);
+    expect(
+      validators["host.tunnel.http.chunk"]!({ streamId: "s1", seq: 0, dataBase64: "", done: true }),
+    ).toEqual([]);
+    expect(validators["host.worktree.remove.result"]!({ ok: true, path: "/repo/.rp-worktrees/a" })).toEqual([]);
+    expect(
+      validators["host.memory.result"]!({ project: "Rp-plugin", observations: [], hasMore: false }),
+    ).toEqual([]);
   });
 
   it("rp-host messages validate", async () => {

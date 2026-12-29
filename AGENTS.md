@@ -37,6 +37,12 @@ npm run typecheck
 # Build extension and host daemon (updates committed dist/)
 npm run build
 
+# Verify committed dist/ is fresh and clean against src/
+npm run dist:check
+
+# Run full verification gate (typecheck + build + unit tests)
+npm run check
+
 # Run full test suite
 npm test
 
@@ -79,7 +85,7 @@ npm run fixtures
    - Never commit `host.json`, `config.json`, or `machine.key` containing private tokens, keys, or local directory paths.
 7. **Committed `dist/`**:
    - Pi installs git packages with `--omit=dev` and runs no build step, so `dist/` is versioned and `bin/rp-host.mjs` imports it.
-   - Always run `npm run build` and keep `dist/` in sync with any change under `src/`; `test/dist-entry.test.ts` fails if built modules are missing or out of sync.
+   - Always run `npm run build` and keep `dist/` in sync with any change under `src/`; `test/dist-entry.test.ts` checks launcher presence, that every `src/**/*.ts` has a compiled `dist/**/*.js`, and that no orphan `dist/**/*.js` exists without a corresponding `src/**/*.ts`. Use `npm run dist:check` (or `npm run check`) to verify compiled freshness (`npm run build && git diff --exit-code -- dist`).
 
 ## Verification Before Turn End
 
