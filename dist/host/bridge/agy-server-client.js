@@ -2,6 +2,52 @@
 // Uses ONLY explicitly supplied ANTIGRAVITY_LS_ADDRESS (validated loopback-only)
 // and ANTIGRAVITY_CSRF_TOKEN — never probes ports or reads undocumented local services.
 const LOOPBACK_ADDRESS_RE = /^(?:127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})$/i;
+export const AGY_SERVER_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const AGY_SERVER_MAX_ERROR_BYTES = 4 * 1024;
+async function readBoundedResponseText(res, maxBytes, label) {
+    const clRaw = res.headers.get("content-length");
+    if (clRaw !== null) {
+        const cl = Number(clRaw);
+        if (Number.isFinite(cl) && cl > maxBytes) {
+            try {
+                await res.body?.cancel();
+            }
+            catch {
+                /* ignore */
+            }
+            throw new Error(`${label} response exceeds ${maxBytes} bytes`);
+        }
+    }
+    if (!res.body || typeof res.body.getReader !== "function") {
+        const text = await res.text();
+        if (Buffer.byteLength(text, "utf8") > maxBytes) {
+            throw new Error(`${label} response exceeds ${maxBytes} bytes`);
+        }
+        return text;
+    }
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done)
+                break;
+            if (value && value.byteLength > 0) {
+                total += value.byteLength;
+                if (total > maxBytes) {
+                    await reader.cancel().catch(() => { });
+                    throw new Error(`${label} response exceeds ${maxBytes} bytes`);
+                }
+                chunks.push(value);
+            }
+        }
+    }
+    finally {
+        reader.releaseLock();
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+}
 /**
  * Validate that an Antigravity LS address is strictly `host:port` on loopback.
  * Returns normalized `http://<host>:<port>` base URL or null if invalid.
@@ -22,6 +68,7 @@ export class AgyServerClient {
     baseUrl;
     csrfToken;
     timeoutMs;
+    maxResponseBytes;
     constructor(opts) {
         const baseUrl = normalizeLoopbackLsAddress(opts.address);
         if (!baseUrl) {
@@ -34,6 +81,7 @@ export class AgyServerClient {
         this.baseUrl = baseUrl;
         this.csrfToken = token;
         this.timeoutMs = opts.timeoutMs ?? 8_000;
+        this.maxResponseBytes = opts.maxResponseBytes ?? AGY_SERVER_MAX_RESPONSE_BYTES;
     }
     async call(method, body) {
         if (!/^[A-Za-z0-9_]+$/.test(method)) {
@@ -54,10 +102,11 @@ export class AgyServerClient {
                 signal: ac.signal,
             });
             if (!res.ok) {
-                const errText = await res.text().catch(() => "");
+                const errText = await readBoundedResponseText(res, AGY_SERVER_MAX_ERROR_BYTES, `ConversationService.${method}`).catch(() => "");
                 throw new Error(`ConversationService.${method} failed (HTTP ${res.status}): ${errText.slice(0, 200)}`);
             }
-            return (await res.json());
+            const rawText = await readBoundedResponseText(res, this.maxResponseBytes, `ConversationService.${method}`);
+            return JSON.parse(rawText);
         }
         finally {
             clearTimeout(timer);

@@ -22,6 +22,8 @@ export function hasDesktopRpcCommand(pi) {
 }
 export class DesktopRpcBridge {
     pending = new Map();
+    callQueue = Promise.resolve();
+    queuedCount = 0;
     disposed = false;
     /** Observe `setWidget("gentle-desktop-rpc", lines)` and resolve matching `requestId` waiters. */
     onWidget(lines) {
@@ -32,13 +34,14 @@ export class DesktopRpcBridge {
             return;
         let parsed;
         try {
-            parsed = JSON.parse(raw);
+            const json = JSON.parse(raw);
+            if (!json || typeof json !== "object" || Array.isArray(json))
+                return;
+            parsed = json;
         }
         catch {
             return;
         }
-        if (!parsed || typeof parsed !== "object")
-            return;
         if (parsed.schema && parsed.schema !== DESKTOP_RPC_SCHEMA)
             return;
         const reqId = typeof parsed.requestId === "string" ? parsed.requestId : "";
@@ -53,7 +56,9 @@ export class DesktopRpcBridge {
             waiter.resolve({ ok: true, data: parsed.data });
         }
         else {
-            const errObj = parsed.error && typeof parsed.error === "object" ? parsed.error : {};
+            const errObj = parsed.error && typeof parsed.error === "object" && !Array.isArray(parsed.error)
+                ? parsed.error
+                : {};
             waiter.resolve({
                 ok: false,
                 error: {
@@ -63,13 +68,36 @@ export class DesktopRpcBridge {
             });
         }
     }
-    /** Calls a `gentle-shell.desktop-rpc/v1` method and awaits its correlated widget response. */
+    /**
+     * Calls a `gentle-shell.desktop-rpc/v1` method and awaits its correlated widget response.
+     * Serializes invocations via an internal promise queue so concurrent callers never race on `pi.sendUserMessage()`.
+     */
     async call(pi, method, params = {}, timeoutMs = DEFAULT_RPC_TIMEOUT_MS) {
         if (this.disposed || typeof pi?.sendUserMessage !== "function" || !hasDesktopRpcCommand(pi))
             return null;
-        if (this.pending.size >= MAX_PENDING_RPCS) {
+        if (this.queuedCount >= MAX_PENDING_RPCS) {
             return { ok: false, error: { code: "busy", message: "too many concurrent desktop-rpc requests" } };
         }
+        this.queuedCount++;
+        const run = () => {
+            if (this.disposed) {
+                return Promise.resolve({ ok: false, error: { code: "disposed", message: "session disposed" } });
+            }
+            if (typeof pi?.sendUserMessage !== "function" || !hasDesktopRpcCommand(pi)) {
+                return Promise.resolve(null);
+            }
+            return this.dispatchSingle(pi, method, params, timeoutMs);
+        };
+        const resultPromise = this.callQueue.then(run, run);
+        this.callQueue = resultPromise.then(() => { }, () => { });
+        try {
+            return await resultPromise;
+        }
+        finally {
+            this.queuedCount = Math.max(0, this.queuedCount - 1);
+        }
+    }
+    dispatchSingle(pi, method, params, timeoutMs) {
         const requestId = `rp-${crypto.randomBytes(6).toString("hex")}`;
         const payload = JSON.stringify({
             schema: DESKTOP_RPC_SCHEMA,

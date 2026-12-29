@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { configDir } from "../shared/platform.js";
+import { atomicWriteFileSync } from "../shared/util.js";
 import { ensureHostService, resolveStableNodePath } from "../host/service.js";
 import { run as realRun } from "../host/runner.js";
 export const AUTOSTART_COOLDOWN_MS = 10 * 60 * 1000;
@@ -36,8 +37,7 @@ function readStampTimestamp(stampPath) {
 }
 function writeStampTimestamp(stampPath, now) {
     try {
-        fs.mkdirSync(path.dirname(stampPath), { recursive: true });
-        fs.writeFileSync(stampPath, String(Math.floor(now)), { mode: 0o600 });
+        atomicWriteFileSync(stampPath, String(Math.floor(now)), 0o600);
         writtenStampPaths.add(stampPath);
     }
     catch {

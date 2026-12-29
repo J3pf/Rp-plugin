@@ -26,6 +26,9 @@ export const LIMITS = {
     toolArgsMaxBytes: 16 * 1024,
     summaryMaxBytes: 16 * 1024,
 };
+function asRecord(value) {
+    return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
 /** Bound an arbitrary JSON-serializable value to at most `maxBytes` UTF-8 bytes when serialized. */
 export function truncateJsonValue(value, maxBytes) {
     if (value === undefined || value === null || typeof value === "boolean" || typeof value === "number") {
@@ -74,57 +77,61 @@ export function truncateJsonValue(value, maxBytes) {
         truncated: true,
     };
 }
-/** Replace inline image data with a reference; bound text, thinking, and tool call payloads. */
 export function normalizeContentBlock(block, maxTextBytes, resolveImageBlock) {
-    if (!block || typeof block !== "object")
+    const b = asRecord(block);
+    if (!b)
         return block;
-    if (block.type === "image") {
-        const resolved = resolveImageBlock?.(block);
+    if (b.type === "image") {
+        const resolved = resolveImageBlock?.({
+            type: "image",
+            data: typeof b.data === "string" ? b.data : undefined,
+            mimeType: typeof b.mimeType === "string" ? b.mimeType : undefined,
+        });
         if (resolved)
             return resolved;
-        const bytes = typeof block.data === "string" ? Math.floor((block.data.length * 3) / 4) : 0;
-        return { type: "image_ref", mimeType: block.mimeType, bytes };
+        const bytes = typeof b.data === "string" ? Math.floor((b.data.length * 3) / 4) : 0;
+        return { type: "image_ref", mimeType: b.mimeType, bytes };
     }
-    if (block.type === "text" && typeof block.text === "string") {
-        const { text, truncated } = truncateBytes(block.text, maxTextBytes);
-        return truncated ? { ...block, text, truncated: true } : block;
+    if (b.type === "text" && typeof b.text === "string") {
+        const { text, truncated } = truncateBytes(b.text, maxTextBytes);
+        return truncated ? { ...b, text, truncated: true } : b;
     }
-    if (block.type === "thinking") {
+    if (b.type === "thinking") {
         const budget = Math.min(maxTextBytes, LIMITS.thinkingMaxBytes);
-        let out = block;
+        let out = b;
         let truncated = false;
-        if (typeof block.thinking === "string") {
-            const t = truncateBytes(block.thinking, budget);
+        if (typeof b.thinking === "string") {
+            const t = truncateBytes(b.thinking, budget);
             if (t.truncated) {
                 out = { ...out, thinking: t.text, truncated: true };
                 truncated = true;
             }
         }
-        if (typeof block.text === "string") {
-            const t = truncateBytes(block.text, budget);
+        if (typeof b.text === "string") {
+            const t = truncateBytes(b.text, budget);
             if (t.truncated) {
                 out = { ...out, text: t.text, truncated: true };
                 truncated = true;
             }
         }
-        return truncated ? out : block;
+        return truncated ? out : b;
     }
-    if (block.type === "toolCall" || block.type === "tool_use") {
+    if (b.type === "toolCall" || b.type === "tool_use") {
         const budget = Math.min(maxTextBytes, LIMITS.toolArgsMaxBytes);
-        let out = block;
+        let out = b;
         let truncated = false;
         for (const field of ["arguments", "args", "input"]) {
-            if (block[field] !== undefined) {
-                const res = truncateJsonValue(block[field], budget);
+            if (b[field] !== undefined) {
+                const res = truncateJsonValue(b[field], budget);
                 if (res.truncated) {
                     out = { ...out, [field]: res.value, truncated: true };
                     truncated = true;
                 }
             }
         }
-        return truncated ? out : block;
+        return truncated ? out : b;
     }
-    return block;
+    return b;
 }
 function inboxImageRefsFromText(text, inboxDir) {
     if (!inboxDir || !text)
@@ -151,20 +158,21 @@ function inboxImageRefsFromText(text, inboxDir) {
     return refs;
 }
 export function normalizeMessage(msg, maxTextBytes = LIMITS.resultMaxBytes, opts) {
-    if (!msg || typeof msg !== "object")
+    const m = asRecord(msg);
+    if (!m)
         return msg;
-    let out = msg;
+    let out = m;
     let changed = false;
     const clone = () => {
         if (!changed) {
-            out = { ...msg };
+            out = { ...m };
             changed = true;
         }
         return out;
     };
-    if (Array.isArray(msg.content)) {
-        const next = msg.content.map((b) => normalizeContentBlock(b, maxTextBytes, opts?.resolveImageBlock));
-        if (msg.role === "user" && opts?.inboxDir) {
+    if (Array.isArray(m.content)) {
+        const next = m.content.map((b) => normalizeContentBlock(b, maxTextBytes, opts?.resolveImageBlock));
+        if (m.role === "user" && opts?.inboxDir) {
             const existingIds = new Set(next
                 .filter((b) => b?.type === "image_ref" && typeof b.blobId === "string")
                 .map((b) => b.blobId));
@@ -181,9 +189,9 @@ export function normalizeMessage(msg, maxTextBytes = LIMITS.resultMaxBytes, opts
         }
         clone().content = next;
     }
-    else if (typeof msg.content === "string") {
-        const { text, truncated } = truncateBytes(msg.content, maxTextBytes);
-        const inboxRefs = msg.role === "user" ? inboxImageRefsFromText(msg.content, opts?.inboxDir) : [];
+    else if (typeof m.content === "string") {
+        const { text, truncated } = truncateBytes(m.content, maxTextBytes);
+        const inboxRefs = m.role === "user" ? inboxImageRefsFromText(m.content, opts?.inboxDir) : [];
         if (inboxRefs.length > 0) {
             const c = clone();
             c.content = [{ type: "text", text }, ...inboxRefs];
@@ -197,8 +205,8 @@ export function normalizeMessage(msg, maxTextBytes = LIMITS.resultMaxBytes, opts
         }
     }
     for (const field of ["summary", "output", "command"]) {
-        if (typeof msg[field] === "string") {
-            const { text, truncated } = truncateBytes(msg[field], maxTextBytes);
+        if (typeof m[field] === "string") {
+            const { text, truncated } = truncateBytes(m[field], maxTextBytes);
             if (truncated) {
                 const c = clone();
                 c[field] = text;
@@ -206,11 +214,11 @@ export function normalizeMessage(msg, maxTextBytes = LIMITS.resultMaxBytes, opts
             }
         }
     }
-    if (msg.details !== undefined) {
-        const detailsBudget = msg.role === "toolResult" && msg.toolName === "gentle_ui"
+    if (m.details !== undefined) {
+        const detailsBudget = m.role === "toolResult" && m.toolName === "gentle_ui"
             ? Math.max(maxTextBytes, LIMITS.gentleUiDetailsMaxBytes)
             : maxTextBytes;
-        const d = truncateJsonValue(msg.details, detailsBudget);
+        const d = truncateJsonValue(m.details, detailsBudget);
         if (d.truncated) {
             const c = clone();
             c.details = d.value;
@@ -220,7 +228,8 @@ export function normalizeMessage(msg, maxTextBytes = LIMITS.resultMaxBytes, opts
     return out;
 }
 export function normalizeToolResult(result, maxBytes, resolveImageBlock, detailsMaxBytes = maxBytes) {
-    if (!result || typeof result !== "object") {
+    const rec = asRecord(result);
+    if (!rec) {
         if (typeof result === "string") {
             const t = truncateBytes(result, maxBytes);
             return { result: t.text, truncated: t.truncated };
@@ -228,9 +237,9 @@ export function normalizeToolResult(result, maxBytes, resolveImageBlock, details
         return { result, truncated: false };
     }
     let truncated = false;
-    const out = { ...result };
-    if (Array.isArray(out.content)) {
-        out.content = out.content.map((b) => {
+    const out = { ...rec };
+    if (Array.isArray(rec.content)) {
+        out.content = rec.content.map((b) => {
             const n = normalizeContentBlock(b, maxBytes, resolveImageBlock);
             if (n?.truncated)
                 truncated = true;
@@ -264,29 +273,30 @@ export class Forwarder {
         this.clear = d.timers?.clear ?? clearTimeout;
         this.now = d.now ?? Date.now;
     }
-    handle(name, ev) {
+    handle(name, rawEv) {
         if (this.disposed)
             return;
+        const ev = (asRecord(rawEv) ?? {});
         switch (name) {
             case "agent_start":
                 this.d.onAgentStart?.();
                 return this.d.send({ type: "agent_start" });
             case "agent_settled":
                 this.flushDeltas();
-                this.d.onAgentSettled?.(!!ev?.aborted);
-                return this.d.send({ type: "agent_settled", aborted: !!ev?.aborted });
+                this.d.onAgentSettled?.(!!ev.aborted);
+                return this.d.send({ type: "agent_settled", aborted: !!ev.aborted });
             case "turn_start":
-                return this.d.send({ type: "turn_start", turnIndex: ev?.turnIndex });
+                return this.d.send({ type: "turn_start", turnIndex: ev.turnIndex });
             case "turn_end":
                 // message/toolResults already travel via message_end
-                return this.d.send({ type: "turn_end", turnIndex: ev?.turnIndex });
+                return this.d.send({ type: "turn_end", turnIndex: ev.turnIndex });
             case "message_start":
                 if (this.d.redact)
                     return;
                 this.flushDeltas();
                 return this.d.send({
                     type: "message_start",
-                    message: normalizeMessage(ev?.message, LIMITS.resultMaxBytes, {
+                    message: normalizeMessage(ev.message, LIMITS.resultMaxBytes, {
                         resolveImageBlock: this.d.resolveImageBlock,
                         inboxDir: this.d.inboxDir,
                     }),
@@ -301,20 +311,23 @@ export class Forwarder {
                 this.flushDeltas();
                 return this.d.send({
                     type: "message_end",
-                    message: normalizeMessage(ev?.message, LIMITS.resultMaxBytes, {
+                    message: normalizeMessage(ev.message, LIMITS.resultMaxBytes, {
                         resolveImageBlock: this.d.resolveImageBlock,
                         inboxDir: this.d.inboxDir,
                     }),
                 });
             case "tool_execution_start": {
-                this.d.onToolStart?.(ev?.toolName, ev?.args, ev?.toolCallId, ev?.parentToolCallId);
-                const boundedArgs = this.d.redact ? undefined : truncateJsonValue(ev?.args, LIMITS.toolArgsMaxBytes).value;
+                const toolName = typeof ev.toolName === "string" ? ev.toolName : "";
+                const toolCallId = typeof ev.toolCallId === "string" ? ev.toolCallId : undefined;
+                const parentToolCallId = typeof ev.parentToolCallId === "string" ? ev.parentToolCallId : undefined;
+                this.d.onToolStart?.(toolName, ev.args, toolCallId, parentToolCallId);
+                const boundedArgs = this.d.redact ? undefined : truncateJsonValue(ev.args, LIMITS.toolArgsMaxBytes).value;
                 return this.d.send({
                     type: "tool_execution_start",
-                    toolCallId: ev?.toolCallId,
-                    toolName: ev?.toolName,
+                    toolCallId: ev.toolCallId,
+                    toolName: ev.toolName,
                     ...(this.d.redact ? {} : { args: boundedArgs }),
-                    ...(ev?.parentToolCallId ? { parentToolCallId: ev.parentToolCallId } : {}),
+                    ...(parentToolCallId ? { parentToolCallId } : {}),
                 });
             }
             case "tool_execution_update":
@@ -324,39 +337,41 @@ export class Forwarder {
             case "tool_execution_end":
                 return this.onToolEnd(ev);
             case "session_info_changed":
-                return this.d.send({ type: "session_info_changed", name: this.d.redact ? null : (ev?.name ?? null) });
+                return this.d.send({ type: "session_info_changed", name: this.d.redact ? null : (ev.name ?? null) });
             case "model_select":
                 return this.d.send({
                     type: "model_select",
-                    model: ev?.model ? { provider: ev.model.provider, id: ev.model.id } : null,
-                    previousModel: ev?.previousModel ? { provider: ev.previousModel.provider, id: ev.previousModel.id } : null,
-                    source: ev?.source,
+                    model: ev.model ? { provider: ev.model.provider, id: ev.model.id } : null,
+                    previousModel: ev.previousModel ? { provider: ev.previousModel.provider, id: ev.previousModel.id } : null,
+                    source: ev.source,
                 });
             case "thinking_level_select":
-                return this.d.send({ type: "thinking_level_select", level: ev?.level, previousLevel: ev?.previousLevel });
+                return this.d.send({ type: "thinking_level_select", level: ev.level, previousLevel: ev.previousLevel });
             case "session_compact": {
-                const rawSummary = ev?.compactionEntry?.summary;
+                const rawSummary = ev.compactionEntry?.summary;
                 const summary = typeof rawSummary === "string" ? truncateBytes(rawSummary, LIMITS.summaryMaxBytes).text : rawSummary;
                 return this.d.send({
                     type: "session_compact",
-                    reason: ev?.reason,
+                    reason: ev.reason,
                     ...(this.d.redact ? {} : { summary }),
                 });
             }
         }
     }
     onMessageUpdate(ev) {
-        const ame = ev?.assistantMessageEvent;
-        const m = /^(text|thinking|toolcall)_delta$/.exec(ame?.type ?? "");
-        if (!m || typeof ame.delta !== "string")
+        const ame = ev.assistantMessageEvent;
+        const typeStr = typeof ame?.type === "string" ? ame.type : "";
+        const m = /^(text|thinking|toolcall)_delta$/.exec(typeStr);
+        if (!m || typeof ame?.delta !== "string")
             return;
         const kind = m[1];
-        const key = `${ame.contentIndex}:${kind}`;
+        const contentIndex = typeof ame.contentIndex === "number" ? ame.contentIndex : 0;
+        const key = `${contentIndex}:${kind}`;
         const cur = this.deltas.get(key);
         if (cur)
             cur.delta += ame.delta;
         else
-            this.deltas.set(key, { contentIndex: ame.contentIndex, kind, delta: ame.delta });
+            this.deltas.set(key, { contentIndex, kind, delta: ame.delta });
         if (!this.deltaTimer) {
             this.deltaTimer = this.set(() => this.flushDeltas(), LIMITS.deltaFlushMs);
             this.deltaTimer.unref?.();
@@ -386,9 +401,10 @@ export class Forwarder {
         }
     }
     emitUpdate(ev) {
-        const detailsMaxBytes = ev?.toolName === "gentle_ui" ? LIMITS.gentleUiDetailsMaxBytes : LIMITS.updateMaxBytes;
+        const detailsMaxBytes = ev.toolName === "gentle_ui" ? LIMITS.gentleUiDetailsMaxBytes : LIMITS.updateMaxBytes;
         const { result, truncated } = normalizeToolResult(ev.partialResult, LIMITS.updateMaxBytes, this.d.resolveImageBlock, detailsMaxBytes);
-        this.lastUpdateAt.set(ev.toolCallId, this.now());
+        const toolCallId = typeof ev.toolCallId === "string" ? ev.toolCallId : String(ev.toolCallId ?? "");
+        this.lastUpdateAt.set(toolCallId, this.now());
         this.d.send({
             type: "tool_execution_update",
             toolCallId: ev.toolCallId,
@@ -400,7 +416,7 @@ export class Forwarder {
     }
     /** ≤ 1 update / 500 ms per tool call; the latest value is flushed on the trailing edge. */
     onToolUpdate(ev) {
-        const id = ev.toolCallId;
+        const id = typeof ev.toolCallId === "string" ? ev.toolCallId : String(ev.toolCallId ?? "");
         const last = this.lastUpdateAt.get(id) ?? 0;
         const wait = LIMITS.updateIntervalMs - (this.now() - last);
         const pending = this.pendingUpdate.get(id);
@@ -420,26 +436,31 @@ export class Forwarder {
         this.pendingUpdate.set(id, entry);
     }
     onToolEnd(ev) {
-        const id = ev?.toolCallId;
-        const p = this.pendingUpdate.get(id);
-        if (p?.timer) {
-            this.clear(p.timer);
-            this.pendingUpdate.delete(id);
+        const id = typeof ev.toolCallId === "string" ? ev.toolCallId : undefined;
+        if (id !== undefined) {
+            const p = this.pendingUpdate.get(id);
+            if (p?.timer) {
+                this.clear(p.timer);
+                this.pendingUpdate.delete(id);
+            }
+            this.lastUpdateAt.delete(id);
         }
-        this.lastUpdateAt.delete(id);
-        this.d.onToolEnd?.(ev?.toolName, ev?.result, !!ev?.isError, id, ev?.durationMs, ev?.parentToolCallId);
+        const toolName = typeof ev.toolName === "string" ? ev.toolName : "";
+        const durationMs = typeof ev.durationMs === "number" ? ev.durationMs : undefined;
+        const parentToolCallId = typeof ev.parentToolCallId === "string" ? ev.parentToolCallId : undefined;
+        this.d.onToolEnd?.(toolName, ev.result, !!ev.isError, id, durationMs, parentToolCallId);
         const base = {
             type: "tool_execution_end",
-            toolCallId: id,
-            toolName: ev?.toolName,
-            isError: !!ev?.isError,
-            ...(ev?.durationMs !== undefined ? { durationMs: ev.durationMs } : {}),
-            ...(ev?.parentToolCallId ? { parentToolCallId: ev.parentToolCallId } : {}),
+            toolCallId: ev.toolCallId,
+            toolName: ev.toolName,
+            isError: !!ev.isError,
+            ...(ev.durationMs !== undefined ? { durationMs: ev.durationMs } : {}),
+            ...(parentToolCallId ? { parentToolCallId } : {}),
         };
         if (this.d.redact)
             return this.d.send(base);
-        const detailsMaxBytes = ev?.toolName === "gentle_ui" ? LIMITS.gentleUiDetailsMaxBytes : LIMITS.resultMaxBytes;
-        const { result, truncated } = normalizeToolResult(ev?.result, LIMITS.resultMaxBytes, this.d.resolveImageBlock, detailsMaxBytes);
+        const detailsMaxBytes = ev.toolName === "gentle_ui" ? LIMITS.gentleUiDetailsMaxBytes : LIMITS.resultMaxBytes;
+        const { result, truncated } = normalizeToolResult(ev.result, LIMITS.resultMaxBytes, this.d.resolveImageBlock, detailsMaxBytes);
         this.d.send({ ...base, result, ...(truncated ? { truncated: true } : {}) });
     }
     dispose() {

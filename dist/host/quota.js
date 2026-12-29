@@ -6,6 +6,14 @@ import { errMsg } from "../shared/util.js";
 import { run as realRun } from "./runner.js";
 import { splitCommand } from "./validate.js";
 const DEFAULT_MISSING_BACKOFF_MS = 30 * 60 * 1000;
+function isMissingBinaryError(res) {
+    if (res.timedOut)
+        return false;
+    if (res.spawnErrorCode !== undefined) {
+        return res.spawnErrorCode === "ENOENT" || res.spawnErrorCode === "EACCES";
+    }
+    return res.code === -1 && /\b(?:ENOENT|EACCES)\b/.test(res.stderr);
+}
 function parseNum(val, fallback) {
     if (typeof val === "number" && Number.isFinite(val))
         return val;
@@ -302,7 +310,7 @@ export class QuotaCollector {
             let res = null;
             if (this.resolvedCmd) {
                 res = await this.runner(this.resolvedCmd.bin, this.resolvedCmd.args, { timeoutMs: this.timeoutMs });
-                if (res.code === -1) {
+                if (isMissingBinaryError(res)) {
                     this.resolvedCmd = null;
                     res = null;
                 }
@@ -314,7 +322,7 @@ export class QuotaCollector {
                     if (script) {
                         const scriptArgs = [script, ...args];
                         const scriptRes = await this.runner(process.execPath, scriptArgs, { timeoutMs: this.timeoutMs });
-                        if (scriptRes.code !== -1) {
+                        if (!isMissingBinaryError(scriptRes)) {
                             res = scriptRes;
                             this.resolvedCmd = { bin: process.execPath, args: scriptArgs };
                             this.missingUntil = 0;
@@ -323,13 +331,13 @@ export class QuotaCollector {
                 }
                 if (!res) {
                     res = await this.runner(bin, args, { timeoutMs: this.timeoutMs });
-                    if (res.code !== -1) {
+                    if (!isMissingBinaryError(res)) {
                         this.resolvedCmd = { bin: bin, args };
                         this.missingUntil = 0;
                     }
                 }
             }
-            if (res.code === -1) {
+            if (isMissingBinaryError(res)) {
                 this.missingUntil = now + this.missingBackoffMs;
             }
             if (res.code !== 0) {

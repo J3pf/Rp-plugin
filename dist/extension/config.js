@@ -53,6 +53,7 @@ export function normalizeConfig(raw) {
         machine: r.machine && typeof r.machine === "object" ? { ...r.machine } : {},
         enabled: bool(r.enabled, d.enabled),
         e2e: bool(r.e2e, d.e2e),
+        ...(typeof r.e2eExplicit === "boolean" ? { e2eExplicit: r.e2eExplicit } : {}),
         hostAutostart: bool(r.hostAutostart ?? r.autoHost, d.hostAutostart),
         redactContent: bool(r.redactContent, d.redactContent),
         gate: {

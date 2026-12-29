@@ -153,13 +153,41 @@ export class WsTransport {
     close() {
         this.closed = true;
         this.keepalive.stop();
+        const ws = this.ws;
+        if (!ws)
+            return;
+        if (ws.readyState === WebSocket.CLOSED)
+            return;
+        if (ws.readyState === WebSocket.CONNECTING) {
+            try {
+                ws.terminate();
+            }
+            catch {
+                /* ignore */
+            }
+            return;
+        }
+        const fallback = setTimeout(() => {
+            try {
+                ws.terminate();
+            }
+            catch {
+                /* ignore */
+            }
+        }, WS_CLOSE_TERMINATE_FALLBACK_MS);
+        fallback.unref?.();
+        ws.once("close", () => clearTimeout(fallback));
         try {
-            this.ws?.close(1000);
-            const ws = this.ws;
-            setTimeout(() => ws?.terminate(), WS_CLOSE_TERMINATE_FALLBACK_MS).unref?.();
+            ws.close(1000);
         }
         catch {
-            /* ignore */
+            clearTimeout(fallback);
+            try {
+                ws.terminate();
+            }
+            catch {
+                /* ignore */
+            }
         }
     }
 }
@@ -550,7 +578,13 @@ export class Connection {
             this.setState("connected");
             if (this.transportName === "longpoll")
                 this.scheduleWsRetry();
-            this.o.onWelcome(env.d);
+            this.inWelcome = true;
+            try {
+                this.o.onWelcome(env.d);
+            }
+            finally {
+                this.inWelcome = false;
+            }
             // S30 / R4-002: re-arm AFTER the directory has been recomputed, and only when there is a pinned,
             // single, enc1 peer to seal for. Clearing the latch before that let a hostile relay answer a pin
             // mismatch with a keyless welcome, empty the issue list and silently restore clear-text sending.
@@ -950,27 +984,23 @@ export class Connection {
             return;
         }
         const mustWait = sealer.awaitDirectory?.() === true;
-        if (this.connected && !mustWait) {
+        const pipelineBusy = this.drainInFlight !== null || this.queue.length > 0 || this.sealPending > 0 || this.inWelcome;
+        if (this.connected && !mustWait && !pipelineBusy) {
             const trustedCount = typeof sealer.devices === "function" ? sealer.devices().length : 0;
             // Bypass sealChain allocation on high-frequency unsealed frames when the pipeline is idle and healthy.
+            // `prompt.open` and `prompt.resolved` always pass through `sealer.transform` so E2E sealing/stripping runs.
             if (t !== "prompt.open" &&
-                this.sealPending === 0 &&
-                !this.drainInFlight &&
-                this.queue.length === 0 &&
+                t !== "prompt.resolved" &&
                 !this.sealFailure &&
                 ((sealer.issues?.().length ?? 0) === 0 || trustedCount > 0)) {
                 this.sendEnvelope(t, d, opts);
                 return;
             }
-            // Fast path: nothing to wait for, so this seals now and keeps the timing a sealed send had before the
-            // flush rework (one hop). It still rides the shared chain AFTER a drain, so a queued send is never
-            // overtaken by a later one (R4-002) and order stays call order.
+            // Single-hop sealed fast path when pipeline is idle. Any frames arriving while this seal is in flight
+            // route into the bounded `this.queue` and flush in FIFO order once `sealPending` returns to 0.
             this.sealPending++;
             this.sealChain = this.sealChain.then(async () => {
                 try {
-                    if (this.stopped)
-                        return;
-                    await this.startDrain();
                     if (this.stopped)
                         return;
                     this.tryRecoverSealFailure(t === "prompt.open" ? { reloadOnIssues: true } : undefined);
@@ -1003,22 +1033,26 @@ export class Connection {
                 }
                 finally {
                     this.sealPending = Math.max(0, this.sealPending - 1);
+                    if (!this.stopped && this.sealPending === 0 && this.queue.length > 0 && (this.connected || this.o.sealer?.awaitDirectory?.())) {
+                        this.flush();
+                    }
                 }
             });
             return;
         }
-        // Otherwise the directory cannot answer yet, and sealing against it is exactly how a pinned session used to
-        // leak. Queue the RAW body and let the drain seal it, in call order, once the welcome has populated it.
+        // Otherwise route through the bounded queue so `sealChain` never grows unbounded past maxQueueMessages/maxQueueBytes
+        // and pre-welcome / in-flight sends preserve exact call order.
         const env = envelope(t, d, opts);
         this.enqueue(env, CRITICAL_TYPES.has(t), false, JSON.stringify(env), undefined, { t, d, opts });
         if (mustWait)
             this.armDirectoryWait();
-        if (mustWait || this.connected)
+        if (!this.inWelcome && this.sealPending === 0 && (mustWait || this.connected))
             this.flush();
     }
     /** One ordered pipeline for sealed sends and queue drains: sealing order is call order. */
     sealChain = Promise.resolve();
     sealPending = 0;
+    inWelcome = false;
     /** Set on the first sealing failure: nothing silently continues in clear for this session. */
     sealFailure = null;
     /** Target signature (`deviceId:pubkey`) active when `sealFailure` latched, preventing false recovery on the same bad key. */
@@ -1126,6 +1160,8 @@ export class Connection {
      * flight instead of racing it, so a queued send is never overtaken.
      */
     flush() {
+        if (this.sealPending > 0)
+            return;
         void this.startDrain();
     }
     startDrain() {

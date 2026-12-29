@@ -84,7 +84,7 @@ export class Broker {
         };
         this.prompts.set(p.id, p);
         this.d.send("prompt.open", body);
-        this.d.herdr?.block(p.id, body.title, herdrReported);
+        this.d.herdr?.block(p.id, typeof body.title === "string" ? body.title : "", herdrReported);
         this.d.onChange?.(this.prompts.size);
         return p;
     }

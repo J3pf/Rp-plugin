@@ -1,8 +1,10 @@
 // Bounded, secret-filtered file listing and text file reading for rp-host (File Browser + @file autocomplete).
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { readAgyStatuslineTelemetry } from "./bridge/agy-statusline.js";
 import { canonicalRootsFor, ceilingDirsFor, execGit, resolveGitRepoRoot } from "./git.js";
-import { HostError, isBlockedSecretPath, isInside, MAX_EXPORT_FILE_BYTES, resolveFileWithinRoots, resolveReadableAgyArtifact, resolveWithinRoots, } from "./validate.js";
+import { AGY_ARTIFACT_UUID_RE, HostError, isBlockedSecretPath, isInside, MAX_EXPORT_FILE_BYTES, resolveFileWithinRoots, resolveReadableAgyArtifact, resolveWithinRoots, } from "./validate.js";
 const MAX_SCAN_FILES = 4000;
 const MAX_RETURN_LIMIT = 200;
 const DEFAULT_LIMIT = 60;
@@ -172,6 +174,29 @@ function trimIncompleteUtf8Tail(buf) {
         expected = 4;
     return buf.length - leadIdx < expected ? buf.subarray(0, leadIdx) : buf;
 }
+/**
+ * When a requested Brain artifact path carries a UUID whose conversation workspace is locally
+ * resolvable (via agy-statusline telemetry), verify that workspace is inside `cfg.roots`
+ * BEFORE resolving the artifact file (preventing cross-workspace reads and existence oracles).
+ */
+export function assertAgyArtifactWorkspaceInRoots(cfg, requestedPath, homeDir = os.homedir()) {
+    const segments = requestedPath.replace(/\\/g, "/").split("/").filter(Boolean);
+    if (segments.length < 3)
+        return;
+    const brainSeg = segments[segments.length - 3]?.toLowerCase();
+    const convId = segments[segments.length - 2] ?? "";
+    if (brainSeg !== "brain" || !AGY_ARTIFACT_UUID_RE.test(convId))
+        return;
+    const telemetry = readAgyStatuslineTelemetry(convId, homeDir, Number.MAX_SAFE_INTEGER);
+    if (!telemetry?.cwd)
+        return;
+    try {
+        resolveWithinRoots(cfg, telemetry.cwd);
+    }
+    catch {
+        throw new HostError("bad_request", "artifact conversation workspace is outside allowed roots");
+    }
+}
 export function readHostFile(cfg, requestedCwd, requestedPath, opts = {}) {
     if (opts.redactContent) {
         throw new HostError("bad_request", "file reading is disabled in redactContent mode");
@@ -185,6 +210,7 @@ export function readHostFile(cfg, requestedCwd, requestedPath, opts = {}) {
     }
     catch (err) {
         if (err instanceof HostError && err.code === "bad_request" && typeof requestedPath === "string" && path.isAbsolute(requestedPath)) {
+            assertAgyArtifactWorkspaceInRoots(cfg, requestedPath, opts.homeDir);
             resolved = resolveReadableAgyArtifact(requestedPath, MAX_EXPORT_FILE_BYTES, opts.homeDir);
             isAgyArtifact = true;
         }

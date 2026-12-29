@@ -52,6 +52,33 @@ export function encodeHerdrTabId(opts) {
     const ctxPart = hasCtx ? `@${ctx.tokens}/${ctx.contextWindow}` : "";
     return `${orderPart}${donePart}${ctxPart}|${opts.tabId ?? ""}`;
 }
+export const MAX_HELLO_SUBAGENTS = 20;
+/**
+ * Projects `SubagentUpdateEvent[]` into bounded `AgentSubagentSummary[]` matching
+ * `Rp-relay/packages/protocol/src/agent.ts` (`maxItems: 20`, clipped field lengths).
+ */
+export function toAgentSubagentSummaries(events) {
+    const valid = [];
+    for (const ev of events) {
+        const taskId = typeof ev.taskId === "string" ? ev.taskId.trim().slice(0, 128) : "";
+        const agent = typeof ev.agent === "string" ? ev.agent.trim().slice(0, 200) : "";
+        const status = typeof ev.status === "string" ? ev.status.trim().slice(0, 32) : "";
+        if (!taskId || !agent || !status)
+            continue;
+        const summary = { taskId, agent, status };
+        if (typeof ev.label === "string") {
+            summary.label = ev.label.slice(0, 200);
+        }
+        if (typeof ev.startedAt === "number" && Number.isFinite(ev.startedAt)) {
+            summary.startedAt = ev.startedAt;
+        }
+        if (typeof ev.endedAt === "number" && Number.isFinite(ev.endedAt)) {
+            summary.endedAt = ev.endedAt;
+        }
+        valid.push(summary);
+    }
+    return valid.length > MAX_HELLO_SUBAGENTS ? valid.slice(-MAX_HELLO_SUBAGENTS) : valid;
+}
 /** Message types the plugin sends that must never be dropped from the outbound queue. */
 export const CRITICAL_TYPES = new Set([
     "agent.hello",

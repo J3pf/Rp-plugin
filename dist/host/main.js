@@ -185,17 +185,53 @@ export function parseServeArgs(argv) {
     }
     return out;
 }
-async function readStdinText(maxBytes = 2 * 1024 * 1024) {
-    const chunks = [];
-    let total = 0;
-    for await (const chunk of process.stdin) {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-        total += buf.length;
-        chunks.push(buf);
-        if (total >= maxBytes)
-            break;
-    }
-    return Buffer.concat(chunks).toString("utf8");
+export const STDIN_READ_TIMEOUT_MS = 5_000;
+export const SHUTDOWN_GRACE_MS = 1_500;
+export function readStdinText(maxBytes = 2 * 1024 * 1024, timeoutMs = STDIN_READ_TIMEOUT_MS, stream = process.stdin) {
+    return new Promise((resolve) => {
+        const chunks = [];
+        let total = 0;
+        let done = false;
+        const finish = () => {
+            if (done)
+                return;
+            done = true;
+            clearTimeout(timer);
+            stream.off("data", onData);
+            stream.off("end", finish);
+            stream.off("close", finish);
+            stream.off("error", finish);
+            try {
+                stream.pause?.();
+            }
+            catch {
+                /* ignore */
+            }
+            resolve(Buffer.concat(chunks, total).toString("utf8"));
+        };
+        const onData = (chunk) => {
+            if (done)
+                return;
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+            const remaining = maxBytes - total;
+            if (remaining <= 0) {
+                finish();
+                return;
+            }
+            const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+            total += slice.length;
+            chunks.push(slice);
+            if (total >= maxBytes)
+                finish();
+        };
+        const timer = setTimeout(finish, timeoutMs);
+        timer.unref?.();
+        stream.on("data", onData);
+        stream.once("end", finish);
+        stream.once("close", finish);
+        stream.once("error", finish);
+        stream.resume?.();
+    });
 }
 export async function main(argv, deps = {}) {
     const cmd = argv[0] ?? "run";
@@ -562,27 +598,36 @@ export async function main(argv, deps = {}) {
                 ],
                 onLog: (m) => console.error(`[rp-host] ${m}`),
             });
+            let resolveShutdown;
+            const shutdownDone = new Promise((resolve) => {
+                resolveShutdown = resolve;
+            });
+            const onSig = () => stop(0);
             stop = (exitCode = 0) => {
                 if (stopping)
                     return;
                 stopping = true;
+                process.exitCode = exitCode;
+                process.off("SIGINT", onSig);
+                process.off("SIGTERM", onSig);
                 clearTimeout(inboxInitialTimer);
                 clearInterval(inboxCleanupTimer);
                 manager.stopAllAcpSessions();
                 disposeGentleServerHolds();
                 bridge?.stop();
                 conn.stop();
-                // Allow a brief flush window for final close/agent.closed frames before exit.
-                const exitTimer = setTimeout(() => process.exit(exitCode), 80);
+                // Allow bounded grace window so child SIGKILL escalations (gentle-shell-server 400ms,
+                // rex 500ms, ws terminate 500ms, agy-acp 1000ms) and close frames complete before forced exit.
+                const exitTimer = setTimeout(() => process.exit(exitCode), SHUTDOWN_GRACE_MS);
                 exitTimer.unref?.();
+                resolveShutdown();
             };
             conn.start();
             bridge.start();
             console.error(`[rp-host] running (roots: ${host.roots.join(", ")})`);
-            const onSig = () => stop(0);
             process.on("SIGINT", onSig);
             process.on("SIGTERM", onSig);
-            await new Promise(() => { });
+            await shutdownDone;
             return;
         }
         default:

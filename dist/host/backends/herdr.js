@@ -110,6 +110,7 @@ export class HerdrBackend {
                         wakeOnDead = null;
                         resolve();
                     }, pollIntervalMs);
+                    timer.unref?.();
                     wakeOnDead = () => {
                         clearTimeout(timer);
                         wakeOnDead = null;

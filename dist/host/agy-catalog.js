@@ -1,24 +1,21 @@
 // Antigravity CLI (agy v1.6.4+) catalog discovery, confined Brain artifact listing,
 // conversation compaction, and atomic settings helpers.
-import { execFile } from "node:child_process";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isBlockedSecretPath, isInside, realpathNative } from "../shared/path-guard.js";
+import { atomicWriteFileSync } from "../shared/util.js";
 import { agySettingsPath, inferAgyModelProvider } from "./bridge/agy-statusline.js";
 import { createAgyServerClientFromEnv } from "./bridge/agy-server-client.js";
+import { run as execRunner } from "./runner.js";
 import { AGY_ARTIFACT_EXPORT_RE, AGY_ARTIFACT_MD_RE, AGY_ARTIFACT_UUID_RE, validateAgyConversationId, } from "./validate.js";
-function defaultExecAgy(file, args, timeoutMs) {
-    return new Promise((resolve) => {
-        execFile(file, args, { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, encoding: "utf8" }, (err, stdout, stderr) => {
-            resolve({
-                ok: !err,
-                stdout: typeof stdout === "string" ? stdout : "",
-                stderr: typeof stderr === "string" ? stderr : "",
-            });
-        });
-    });
+async function defaultExecAgy(file, args, timeoutMs) {
+    const res = await execRunner(file, args, { timeoutMs, maxBuffer: 2 * 1024 * 1024 });
+    return {
+        ok: res.code === 0,
+        stdout: res.stdout,
+        stderr: res.stderr,
+    };
 }
 export function parseAgyModelsOutput(stdout) {
     const items = [];
@@ -141,7 +138,12 @@ export async function listAgyConversations(deps = {}, limit = 30) {
 }
 export async function handleHostAgyCatalog(d = {}, deps = {}) {
     const now = deps.nowMs ?? Date.now();
-    if (!d.refresh && !deps.exec && cachedCatalog && now - cachedCatalog.at < CATALOG_CACHE_TTL_MS) {
+    const redact = Boolean(deps.redactContent);
+    if (!d.refresh &&
+        !deps.exec &&
+        cachedCatalog &&
+        cachedCatalog.redactContent === redact &&
+        now - cachedCatalog.at < CATALOG_CACHE_TTL_MS) {
         return cachedCatalog.result;
     }
     const exec = deps.exec ?? defaultExecAgy;
@@ -184,7 +186,7 @@ export async function handleHostAgyCatalog(d = {}, deps = {}) {
         serverRunning,
     };
     if (!deps.exec) {
-        cachedCatalog = { at: now, result };
+        cachedCatalog = { at: now, redactContent: redact, result };
     }
     return result;
 }
@@ -326,9 +328,7 @@ export function updateAgySettingsKey(key, value, home = os.homedir()) {
         }
     }
     settings[key] = value;
-    const tmp = `${sp}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(settings, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-    fs.renameSync(tmp, sp);
+    atomicWriteFileSync(sp, JSON.stringify(settings, null, 2) + "\n", 0o600);
     return true;
 }
 export function availableEffortsForAgyModel(modelId) {

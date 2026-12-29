@@ -4,10 +4,10 @@
 // Security invariant: every returned workspace path is canonicalized and
 // verified with `resolveWithinRoots(cfg, root)` — anything outside `cfg.roots`
 // is silently dropped so host root confinement can never be bypassed.
-import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { run as execRunner } from "./runner.js";
 import { resolveWithinRoots } from "./validate.js";
 const DEFAULT_TIMEOUT_MS = 2_000;
 const MAX_BUFFER_BYTES = 256 * 1024;
@@ -16,20 +16,14 @@ const MAX_WORKSPACES = 64;
 const MAX_NAME_LEN = 120;
 const MAX_PATH_LEN = 1024;
 const WORKSPACE_SOURCE = "gentle-shell-desktop";
-function defaultExecGsd(timeoutMs) {
-    return new Promise((resolve) => {
-        execFile("gsd", ["workspace", "list", "--json"], {
-            timeout: timeoutMs,
-            maxBuffer: MAX_BUFFER_BYTES,
-            windowsHide: true,
-        }, (err, stdout) => {
-            if (err || typeof stdout !== "string" || !stdout.trim()) {
-                resolve(null);
-                return;
-            }
-            resolve(stdout);
-        });
+async function defaultExecGsd(timeoutMs) {
+    const res = await execRunner("gsd", ["workspace", "list", "--json"], {
+        timeoutMs,
+        maxBuffer: MAX_BUFFER_BYTES,
     });
+    if (res.code !== 0 || !res.stdout.trim())
+        return null;
+    return res.stdout;
 }
 export function resolveGentleDesktopDataDir(env = process.env, platform = process.platform, homeDir = os.homedir()) {
     const override = env.GENTLE_SHELL_GPUI_DATA_DIR?.trim();

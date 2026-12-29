@@ -11,7 +11,26 @@ export function stripAnsi(s) {
         .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
         .replace(/\x1b/g, "");
 }
-/** Write a file atomically via same-directory temp file + chmod + rename. */
+const ATOMIC_RENAME_RETRY_DELAYS_MS = [15, 30, 60, 120];
+const SLEEP_WAIT_ARRAY = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+function sleepSyncMs(ms) {
+    if (ms <= 0)
+        return;
+    if (SLEEP_WAIT_ARRAY) {
+        try {
+            Atomics.wait(SLEEP_WAIT_ARRAY, 0, 0, ms);
+            return;
+        }
+        catch {
+            /* fall through to busy wait if Atomics.wait is disallowed on this thread */
+        }
+    }
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+        /* brief bounded fallback wait */
+    }
+}
+/** Write a file atomically via same-directory temp file + chmod + rename (with Windows EPERM/EBUSY retry). */
 export function atomicWriteFileSync(filePath, content, mode = 0o600) {
     const dir = path.dirname(filePath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -24,7 +43,20 @@ export function atomicWriteFileSync(filePath, content, mode = 0o600) {
         catch {
             /* ignore on platforms without POSIX modes */
         }
-        fs.renameSync(tmp, filePath);
+        for (let attempt = 0;; attempt++) {
+            try {
+                fs.renameSync(tmp, filePath);
+                return;
+            }
+            catch (renameErr) {
+                const code = renameErr?.code;
+                if ((code === "EPERM" || code === "EBUSY") && attempt < ATOMIC_RENAME_RETRY_DELAYS_MS.length) {
+                    sleepSyncMs(ATOMIC_RENAME_RETRY_DELAYS_MS[attempt]);
+                    continue;
+                }
+                throw renameErr;
+            }
+        }
     }
     catch (err) {
         try {

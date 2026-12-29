@@ -5,18 +5,29 @@ export const run = (cmd, args, opts = {}) => new Promise((resolve) => {
     let settled = false;
     const child = execFile(cmd, args, {
         cwd: opts.cwd,
-        env: opts.env ? { ...process.env, ...opts.env } : process.env,
+        env: opts.env ? (opts.replaceEnv ? opts.env : { ...process.env, ...opts.env }) : process.env,
         timeout: timeoutMs,
         windowsHide: true,
-        maxBuffer: 4 * 1024 * 1024,
+        maxBuffer: opts.maxBuffer ?? 4 * 1024 * 1024,
     }, (err, stdout, stderr) => {
         if (settled)
             return;
         settled = true;
         clearTimeout(killTimer);
         if (err) {
-            const code = typeof err.code === "number" ? err.code : -1;
-            resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr || errMsg(err)) });
+            const rawCode = err.code;
+            const code = typeof rawCode === "number" ? rawCode : -1;
+            const spawnErrorCode = typeof rawCode === "string" ? rawCode : undefined;
+            const killed = Boolean(err.killed);
+            const signal = err.signal;
+            const timedOut = killed && Boolean(signal);
+            resolve({
+                code,
+                stdout: String(stdout ?? ""),
+                stderr: String(stderr || errMsg(err)),
+                ...(spawnErrorCode ? { spawnErrorCode } : {}),
+                ...(timedOut ? { timedOut: true } : {}),
+            });
         }
         else {
             resolve({ code: 0, stdout: String(stdout), stderr: String(stderr) });
@@ -32,7 +43,7 @@ export const run = (cmd, args, opts = {}) => new Promise((resolve) => {
         catch {
             /* ignore */
         }
-        resolve({ code: -1, stdout: "", stderr: "command timed out (SIGKILL)" });
+        resolve({ code: -1, stdout: "", stderr: "command timed out (SIGKILL)", timedOut: true });
     }, timeoutMs + 2_000);
     killTimer.unref?.();
 });

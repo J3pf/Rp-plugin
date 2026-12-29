@@ -42,9 +42,9 @@ function truncateGenericArgs(parsed) {
     return safeArgs;
 }
 /** Normalize a Codex `function_call` or `custom_tool_call` payload into a canonical RemotePi tool card. */
-export function normalizeCodexToolCall(payload, lineIdx) {
+export function normalizeCodexToolCall(payload, lineIdx, fallbackId) {
     const rawId = payload.call_id ?? payload.id;
-    const toolCallId = typeof rawId === "string" && rawId.trim() ? rawId.trim() : `codex:${lineIdx}`;
+    const toolCallId = typeof rawId === "string" && rawId.trim() ? rawId.trim() : fallbackId ?? `codex:${lineIdx}`;
     const rawName = typeof payload.name === "string" && payload.name.trim() ? payload.name.trim() : "tool";
     const rawInput = payload.arguments !== undefined ? payload.arguments : payload.input;
     const parsed = parseAgyArgs(rawInput);
@@ -162,7 +162,7 @@ function extractMessageBlocksText(content, role) {
     }
     return parts.join("\n").trim();
 }
-function extractReasoningSummary(summary) {
+export function extractCodexReasoningSummary(summary) {
     if (typeof summary === "string")
         return summary.trim();
     if (!Array.isArray(summary))
@@ -195,7 +195,7 @@ function extractToolOutputText(rawOutput) {
         return String(rawOutput);
     }
 }
-function isCodexToolOutputError(payload, rawOut) {
+export function isCodexToolOutputError(payload, rawOut) {
     if (payload.is_error === true)
         return true;
     const trimmed = rawOut.trim();
@@ -235,7 +235,9 @@ export class CodexTranscriptReader {
     transcriptPath;
     redact;
     offset = 0;
-    remainder = "";
+    remainder = Buffer.alloc(0);
+    fileIno;
+    fileDev;
     lineIndex = 0;
     lastTimestampMs = 0;
     lastCompactionAt = 0;
@@ -326,7 +328,12 @@ export class CodexTranscriptReader {
     }
     pollNewEvents() {
         const liveEvents = [];
-        const chunk = readTranscriptChunk(this.transcriptPath, this.offset, this.remainder);
+        const chunk = readTranscriptChunk(this.transcriptPath, {
+            offset: this.offset,
+            remainder: this.remainder,
+            ino: this.fileIno,
+            dev: this.fileDev,
+        });
         if (!chunk)
             return liveEvents;
         if (chunk.reset) {
@@ -337,6 +344,8 @@ export class CodexTranscriptReader {
         }
         this.offset = chunk.nextOffset;
         this.remainder = chunk.nextRemainder;
+        this.fileIno = chunk.ino;
+        this.fileDev = chunk.dev;
         if (chunk.lines.length > 0) {
             for (let li = 0; li < chunk.lines.length; li++) {
                 const line = chunk.lines[li].trim();
@@ -352,9 +361,10 @@ export class CodexTranscriptReader {
                 if (!rec || typeof rec !== "object")
                     continue;
                 const idx = this.lineIndex++;
-                const beforeEntriesLen = this.entries.length;
-                this.processRecord(rec, idx, liveEvents);
                 const lineByteStart = chunk.lineByteStarts[li];
+                const eidBase = typeof lineByteStart === "number" ? `codex:o${lineByteStart}` : `codex:${idx}`;
+                const beforeEntriesLen = this.entries.length;
+                this.processRecord(rec, idx, eidBase, liveEvents);
                 if (typeof lineByteStart === "number") {
                     for (let ei = beforeEntriesLen; ei < this.entries.length; ei++) {
                         this.entryByteOffsets.set(this.entries[ei].eid, lineByteStart);
@@ -372,8 +382,13 @@ export class CodexTranscriptReader {
         return liveEvents;
     }
     resetState() {
+        this.offset = 0;
+        this.remainder = Buffer.alloc(0);
+        this.fileIno = undefined;
+        this.fileDev = undefined;
         this.lineIndex = 0;
         this.lastTimestampMs = 0;
+        this.lastCompactionAt = 0;
         this.entries = [];
         this.entryByteOffsets.clear();
         this.hadEarlierBytesOnDisk = false;
@@ -404,7 +419,7 @@ export class CodexTranscriptReader {
         this.lastTimestampMs = ms;
         return ms;
     }
-    processRecord(rec, lineIdx, outEvents) {
+    processRecord(rec, lineIdx, eidBase, outEvents) {
         const type = rec.type;
         if (!type || type === "session_meta" || type === "world_state")
             return;
@@ -418,18 +433,18 @@ export class CodexTranscriptReader {
             return;
         }
         if (type === "compacted") {
-            this.emitCompaction(rec, payload, lineIdx, outEvents);
+            this.emitCompaction(rec, payload, eidBase, outEvents);
             return;
         }
         if (type === "event_msg") {
-            this.handleEventMsg(rec, payload, lineIdx, outEvents);
+            this.handleEventMsg(rec, payload, eidBase, outEvents);
             return;
         }
         if (type === "response_item") {
-            this.handleResponseItem(rec, payload, lineIdx, outEvents);
+            this.handleResponseItem(rec, payload, lineIdx, eidBase, outEvents);
         }
     }
-    emitCompaction(rec, payload, lineIdx, outEvents) {
+    emitCompaction(rec, payload, eidBase, outEvents) {
         const at = this.nextTimestamp(rec.timestamp);
         // Avoid duplicate notes when Codex emits both event_msg/context_compacted and top-level compacted back-to-back.
         if (this.lastCompactionAt > 0 && at - this.lastCompactionAt <= 5_000)
@@ -441,18 +456,18 @@ export class CodexTranscriptReader {
             (typeof payload.summary === "string" && payload.summary.trim()) ||
             "Contexto de conversación compactado";
         const summary = truncateBytes(rawMsg, LIMITS.resultMaxBytes).text;
-        const eid = `codex:${lineIdx}:compact`;
+        const eid = `${eidBase}:compact`;
         this.entries.push({ eid, kind: "compaction", at, msg: isRedacted ? {} : { summary } });
         outEvents.push({ type: "session_compact", ...(isRedacted ? {} : { summary }) });
     }
-    handleEventMsg(rec, payload, lineIdx, outEvents) {
+    handleEventMsg(rec, payload, eidBase, outEvents) {
         const pType = payload.type;
         if (pType === "token_count") {
             this.handleTokenCount(payload);
             return;
         }
         if (pType === "context_compacted" || pType === "compacted") {
-            this.emitCompaction(rec, payload, lineIdx, outEvents);
+            this.emitCompaction(rec, payload, eidBase, outEvents);
             return;
         }
         if (pType === "task_started") {
@@ -469,7 +484,7 @@ export class CodexTranscriptReader {
             const text = payload.message.trim();
             if (!text)
                 return;
-            this.emitUserMessage("event_msg", text, rec.timestamp, lineIdx, outEvents);
+            this.emitUserMessage("event_msg", text, rec.timestamp, eidBase, outEvents);
             return;
         }
         if (pType === "agent_message") {
@@ -478,7 +493,7 @@ export class CodexTranscriptReader {
             const text = payload.message.trim();
             if (!text)
                 return;
-            this.emitAssistantMessage("event_msg", text, rec.timestamp, lineIdx, outEvents);
+            this.emitAssistantMessage("event_msg", text, rec.timestamp, eidBase, outEvents);
         }
     }
     handleTokenCount(payload) {
@@ -509,7 +524,7 @@ export class CodexTranscriptReader {
             contextPercent: percent,
         };
     }
-    handleResponseItem(rec, payload, lineIdx, outEvents) {
+    handleResponseItem(rec, payload, lineIdx, eidBase, outEvents) {
         const pType = payload.type;
         if (pType === "message") {
             const role = payload.role;
@@ -519,26 +534,26 @@ export class CodexTranscriptReader {
                 const text = extractMessageBlocksText(payload.content, "user");
                 if (!text)
                     return;
-                this.emitUserMessage("response_item", text, rec.timestamp, lineIdx, outEvents);
+                this.emitUserMessage("response_item", text, rec.timestamp, eidBase, outEvents);
                 return;
             }
             if (role === "assistant") {
                 const text = extractMessageBlocksText(payload.content, "assistant");
                 if (!text)
                     return;
-                this.emitAssistantMessage("response_item", text, rec.timestamp, lineIdx, outEvents);
+                this.emitAssistantMessage("response_item", text, rec.timestamp, eidBase, outEvents);
             }
             return;
         }
         if (pType === "reasoning") {
-            const summary = extractReasoningSummary(payload.summary);
+            const summary = extractCodexReasoningSummary(payload.summary);
             if (!summary)
                 return;
             const isRedacted = this.redact();
             if (isRedacted)
                 return;
             const at = this.nextTimestamp(rec.timestamp);
-            const eid = `codex:${lineIdx}`;
+            const eid = eidBase;
             const thinking = truncateBytes(summary, LIMITS.thinkingMaxBytes).text;
             const msg = {
                 role: "assistant",
@@ -553,9 +568,9 @@ export class CodexTranscriptReader {
             this.lastUserEmit = null;
             this.lastAssistantEmit = null;
             const at = this.nextTimestamp(rec.timestamp);
-            const eid = `codex:${lineIdx}`;
+            const eid = eidBase;
             const isRedacted = this.redact();
-            const norm = normalizeCodexToolCall(payload, lineIdx);
+            const norm = normalizeCodexToolCall(payload, lineIdx, eidBase);
             const toolCallBlock = {
                 type: "toolCall",
                 id: norm.toolCallId,
@@ -597,10 +612,10 @@ export class CodexTranscriptReader {
             this.lastUserEmit = null;
             this.lastAssistantEmit = null;
             const at = this.nextTimestamp(rec.timestamp);
-            const eid = `codex:${lineIdx}`;
+            const eid = eidBase;
             const isRedacted = this.redact();
             const rawId = payload.call_id ?? payload.id;
-            const toolCallId = typeof rawId === "string" && rawId.trim() ? rawId.trim() : `codex:${lineIdx}`;
+            const toolCallId = typeof rawId === "string" && rawId.trim() ? rawId.trim() : eidBase;
             const pending = this.pendingTools.get(toolCallId);
             if (pending) {
                 this.pendingTools.delete(toolCallId);
@@ -632,7 +647,7 @@ export class CodexTranscriptReader {
             });
         }
     }
-    emitUserMessage(source, text, rawTs, lineIdx, outEvents) {
+    emitUserMessage(source, text, rawTs, eidBase, outEvents) {
         if (this.lastUserEmit && this.lastUserEmit.source !== source && this.lastUserEmit.text === text) {
             this.lastUserEmit = null;
             return;
@@ -644,7 +659,7 @@ export class CodexTranscriptReader {
             this.lastTopic = extractSessionTopic(text);
         }
         const at = this.nextTimestamp(rawTs);
-        const eid = `codex:${lineIdx}`;
+        const eid = eidBase;
         const isRedacted = this.redact();
         const contentBlocks = [{ type: "text", text: truncateBytes(text, LIMITS.resultMaxBytes).text }];
         if (!isRedacted) {
@@ -662,7 +677,7 @@ export class CodexTranscriptReader {
             outEvents.push({ type: "message_end", message: msg });
         }
     }
-    emitAssistantMessage(source, text, rawTs, lineIdx, outEvents) {
+    emitAssistantMessage(source, text, rawTs, eidBase, outEvents) {
         if (this.lastAssistantEmit && this.lastAssistantEmit.source !== source && this.lastAssistantEmit.text === text) {
             this.lastAssistantEmit = null;
             return;
@@ -670,7 +685,7 @@ export class CodexTranscriptReader {
         this.lastUserEmit = null;
         this.lastAssistantEmit = { source, text };
         const at = this.nextTimestamp(rawTs);
-        const eid = `codex:${lineIdx}`;
+        const eid = eidBase;
         const isRedacted = this.redact();
         const usageField = this.lastUsage ? { usage: { ...this.lastUsage } } : {};
         const contentBlocks = [{ type: "text", text: truncateBytes(text, LIMITS.resultMaxBytes).text }];

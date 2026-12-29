@@ -661,21 +661,43 @@ export class RexAdapter {
                 this.wakeEventReconnect = null;
             }
             clearReconnectTimer();
+            const target = child;
+            const listener = currentOnData;
+            child = null;
+            currentOnData = null;
             try {
-                if (currentOnData)
-                    child?.stdout?.removeListener("data", currentOnData);
+                if (listener)
+                    target?.stdout?.removeListener("data", listener);
                 // Only signal a process that exists. A spawn whose ENOENT has not been delivered yet still holds a
                 // pid-less libuv handle, and killing it sends the signal to process group 0: rex missing killed the
                 // whole caller (test runner first, then the host) instead of a child that never started.
-                const pid = child?.pid;
-                if (typeof pid === "number" && pid > 0)
-                    child?.kill("SIGTERM");
+                const pid = target?.pid;
+                if (target && typeof pid === "number" && pid > 0) {
+                    let settled = false;
+                    const killTimer = setTimeout(() => {
+                        if (settled)
+                            return;
+                        settled = true;
+                        try {
+                            target.kill("SIGKILL");
+                        }
+                        catch {
+                            /* ignore */
+                        }
+                    }, 500);
+                    killTimer.unref?.();
+                    const clearKill = () => {
+                        settled = true;
+                        clearTimeout(killTimer);
+                    };
+                    target.once("exit", clearKill);
+                    target.once("close", clearKill);
+                    target.kill("SIGTERM");
+                }
             }
             catch {
                 /* ignore */
             }
-            child = null;
-            currentOnData = null;
         };
     }
 }

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { realpathNative } from "../shared/path-guard.js";
 import { atomicWriteFileSync, errMsg } from "../shared/util.js";
 import { expandHome, hostConfigPath } from "../shared/platform.js";
 import { TUNNEL_PROVIDERS } from "./serve/index.js";
@@ -96,12 +97,17 @@ export function withDetectedRoots(cfg, home) {
         const dir = path.resolve(expandHome(c, home));
         try {
             if (fs.statSync(dir).isDirectory()) {
-                const real = fs.realpathSync.native(dir); // native: also folds case on case-insensitive disks
+                const real = realpathNative(dir); // native: also folds case on case-insensitive disks
                 if (!found.has(real))
                     found.set(real, dir);
             }
         }
-        catch { }
+        catch (err) {
+            const code = err?.code;
+            if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "EACCES" && code !== "EPERM") {
+                throw err;
+            }
+        }
     }
     return found.size ? { ...cfg, roots: [...found.values()] } : cfg;
 }
@@ -157,10 +163,10 @@ export function addRoot(p, dir, home) {
     if (abs === path.parse(abs).root)
         throw new Error("refusing to use the filesystem root as a project folder");
     const raw = readRawHostConfig(p);
-    const real = fs.realpathSync.native(abs);
+    const real = realpathNative(abs);
     const roots = explicitRoots(raw, home);
     if (!roots.some((r) => { try {
-        return fs.realpathSync.native(path.resolve(expandHome(r, home))) === real;
+        return realpathNative(path.resolve(expandHome(r, home))) === real;
     }
     catch {
         return false;

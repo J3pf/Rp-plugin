@@ -1,12 +1,13 @@
-import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { b64url, loadOrCreateMachineIdentity } from "../shared/e2e/identity.js";
 import { machineKeyPath } from "../shared/platform.js";
 import { atomicWriteFileSync } from "../shared/util.js";
+import { run as execRunner } from "../host/runner.js";
 import { resolveRelayCommand, splitCommand } from "../host/serve/relay.js";
 import { startServe } from "../host/serve/index.js";
+import { sanitizeChildEnv } from "../host/serve/tunnel.js";
 import { pairMachine as defaultPairMachine } from "./pair.js";
 /**
  * `rp://pair?u=&c=&k=&f=&n=` — v2 adds the endpoint kind and the fingerprint.
@@ -27,11 +28,10 @@ export function buildPairUri(f) {
 const MACHINE_FILE = "machine.json";
 function relayCliDefault(configPath, relayCommand, relayPath) {
     const prefix = resolveRelayCommand({ relayCommand, relayPath });
-    return (args) => new Promise((resolve) => {
-        execFile(prefix[0], [...prefix.slice(1), ...args, "--config", configPath], { timeout: 60_000, env: { ...process.env, NO_COLOR: "1" }, windowsHide: true }, (err, stdout, stderr) => {
-            const code = err && typeof err.code === "number" ? Number(err.code) : err ? 1 : 0;
-            resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
-        });
+    return (args) => execRunner(prefix[0], [...prefix.slice(1), ...args, "--config", configPath], {
+        timeoutMs: 60_000,
+        env: sanitizeChildEnv(process.env, { NO_COLOR: "1" }),
+        replaceEnv: true,
     });
 }
 function readStoredMachine(file) {
@@ -56,7 +56,7 @@ export async function startDirectMode(req) {
     }
     const deps = req.deps ?? {};
     const configPath = path.join(req.dataDir, "relay.json");
-    const identity = req.e2e === true ? loadOrCreateMachineIdentity(req.keyPath ?? machineKeyPath()).identity : null;
+    const identity = req.e2e !== false ? loadOrCreateMachineIdentity(req.keyPath ?? machineKeyPath()).identity : null;
     const runServe = deps.startServe ?? startServe;
     const cli = deps.relayCli ?? ((args, cfg) => relayCliDefault(cfg, req.relayCommand, req.relayPath)(args));
     const pair = deps.pairMachine ?? defaultPairMachine;

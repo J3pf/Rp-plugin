@@ -6,12 +6,23 @@ const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_HOLD_TTL_MS = 120_000;
 const MAX_ACTIVE_HOLDS = 4;
 const MAX_LINE_BYTES = 1024 * 1024;
+const CLOSE_KILL_ESCALATION_MS = 350;
+const HANDSHAKE_HELLO_WAIT_MS = 20;
+const HANDSHAKE_UNSOLICITED_SESSIONS_WAIT_MS = 10;
 const SAVED_ID_RE = /^[0-9a-f]{16}$/;
 const DAILY_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+/** Error returned by `gentle-shell-server` via `{ type: "error" | "refused" }` frames (non-HostError so callers can redact/format). */
+export class GentleServerProtocolError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = "GentleServerProtocolError";
+    }
+}
 const activeHolds = new Map();
-function releaseHold(sessionId) {
+let holdGeneration = 0;
+function releaseHold(sessionId, expected) {
     const existing = activeHolds.get(sessionId);
-    if (!existing)
+    if (!existing || (expected && existing !== expected))
         return;
     activeHolds.delete(sessionId);
     clearTimeout(existing.timer);
@@ -19,6 +30,7 @@ function releaseHold(sessionId) {
 }
 /** Closes any active TTL-bounded `gentle-shell-server` hold sessions (called on host shutdown). */
 export function disposeGentleServerHolds() {
+    holdGeneration += 1;
     for (const sessionId of [...activeHolds.keys()]) {
         releaseHold(sessionId);
     }
@@ -99,12 +111,15 @@ function extractCapabilities(hello) {
  * Spawns a `gentle-shell-server stdio` bridge and immediately sends the required
  * `{"type":"hello","version":1}` client handshake before any command frames.
  */
-function openGentleServerSession(opts, onHello) {
+function openGentleServerSession(opts, hooks) {
+    const resolvedHooks = typeof hooks === "function" ? { onHello: hooks } : (hooks ?? {});
     const bin = resolveBinary(opts.binary);
     const defaultTimeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const child = opts.spawnStdio
         ? opts.spawnStdio(bin, ["stdio"])
-        : spawn(bin, ["stdio"], { stdio: ["pipe", "pipe", "pipe"] });
+        : spawn(bin, ["stdio"], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    child.stdout?.setEncoding?.("utf8");
+    child.stderr?.setEncoding?.("utf8");
     let closed = false;
     let exited = false;
     let buf = "";
@@ -169,7 +184,7 @@ function openGentleServerSession(opts, onHello) {
                         /* ignore */
                     }
                 }
-            }, 500);
+            }, CLOSE_KILL_ESCALATION_MS);
             killTimer.unref?.();
         }
     };
@@ -183,6 +198,7 @@ function openGentleServerSession(opts, onHello) {
             clearTimeout(killTimer);
             killTimer = null;
         }
+        resolvedHooks.onExit?.();
         const detail = stderrTail.trim();
         failWaiter(new Error(detail || `gentle-shell-server exited (${code ?? "unknown"})`));
     });
@@ -204,11 +220,11 @@ function openGentleServerSession(opts, onHello) {
     const handleParsed = (parsed) => {
         if (parsed.type === "hello") {
             helloFrame = parsed;
-            onHello?.(parsed);
+            resolvedHooks.onHello?.(parsed);
         }
         if (parsed.type === "refused" || parsed.type === "error") {
             const msg = String(parsed.message ?? parsed.error ?? "gentle-shell-server error");
-            failWaiter(new HostError("bad_request", msg));
+            failWaiter(new GentleServerProtocolError(msg));
             return;
         }
         if (waiter && waiter.match(parsed)) {
@@ -222,7 +238,7 @@ function openGentleServerSession(opts, onHello) {
     child.stdout?.on("data", (chunk) => {
         if (closed)
             return;
-        buf += String(chunk);
+        buf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
         if (Buffer.byteLength(buf, "utf8") > MAX_LINE_BYTES) {
             failWaiter(new Error("gentle-shell-server response exceeded limit"));
             close();
@@ -277,6 +293,38 @@ function openGentleServerSession(opts, onHello) {
             waiter = { match, resolve, reject, timer, quietTimer };
         });
     };
+    const waitForHandshake = async (helloWaitMs = HANDSHAKE_HELLO_WAIT_MS, unsolicitedWaitMs = HANDSHAKE_UNSOLICITED_SESSIONS_WAIT_MS) => {
+        if (terminalError)
+            throw terminalError;
+        if (!helloFrame) {
+            await awaitFrame((m) => m.type === "hello", {
+                timeoutMs: defaultTimeoutMs,
+                settleQuietMs: helloWaitMs,
+            });
+        }
+        if (terminalError)
+            throw terminalError;
+        if (helloFrame && !bufferedFrames.some((f) => f.type === "sessions")) {
+            const maybeSessions = await awaitFrame((m) => m.type === "sessions", {
+                timeoutMs: defaultTimeoutMs,
+                settleQuietMs: unsolicitedWaitMs,
+            });
+            if (maybeSessions.type === "sessions" && bufferedFrames.length < 64) {
+                bufferedFrames.push(maybeSessions);
+            }
+        }
+    };
+    const takeBufferedSessions = () => {
+        let latest = null;
+        for (let i = bufferedFrames.length - 1; i >= 0; i--) {
+            if (bufferedFrames[i]?.type === "sessions") {
+                latest = bufferedFrames[i];
+                break;
+            }
+        }
+        bufferedFrames.length = 0;
+        return latest;
+    };
     const drainBuffered = () => {
         bufferedFrames.length = 0;
     };
@@ -287,7 +335,16 @@ function openGentleServerSession(opts, onHello) {
     catch (err) {
         terminalError = err instanceof Error ? err : new Error(String(err));
     }
-    return { write, awaitFrame, drainBuffered, hello: () => helloFrame, close };
+    return {
+        write,
+        awaitFrame,
+        waitForHandshake,
+        takeBufferedSessions,
+        drainBuffered,
+        hello: () => helloFrame,
+        hasExited: () => exited || closed,
+        close,
+    };
 }
 /**
  * Opens a short-lived `gentle-shell-server stdio` pipe, sends the v1 `hello` handshake plus
@@ -414,6 +471,56 @@ function mapSessionItem(raw, redact) {
         sessionFile: !redact && typeof raw.sessionFile === "string" ? raw.sessionFile.slice(0, 1024) : null,
     };
 }
+function isSessionCwdAllowed(cfg, rawCwd) {
+    if (typeof rawCwd !== "string" || !rawCwd.trim())
+        return true;
+    try {
+        resolveWithinRoots(cfg, rawCwd);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+function filterSessionsWithinRoots(cfg, rawSessions, redact) {
+    if (!Array.isArray(rawSessions))
+        return [];
+    const out = [];
+    for (const item of rawSessions) {
+        if (out.length >= 200)
+            break;
+        if (!item || typeof item !== "object")
+            continue;
+        const raw = item;
+        if (!isSessionCwdAllowed(cfg, raw.cwd))
+            continue;
+        const mapped = mapSessionItem(raw, redact);
+        if (mapped)
+            out.push(mapped);
+    }
+    return out;
+}
+/**
+ * Completes the initial `hello` handshake (draining any immediate unsolicited post-`hello`
+ * `sessions` broadcast), checks session root confinement against `cfg.roots`, and drains
+ * pre-command buffered frames so mutating commands cannot resolve on a stale snapshot.
+ */
+async function prepareTargetedGentleSession(session, cfg, sessionId) {
+    await session.waitForHandshake();
+    let listed = session.takeBufferedSessions();
+    if (!listed) {
+        const listPending = session.awaitFrame((m) => m.type === "sessions");
+        session.write({ type: "list" });
+        listed = await listPending;
+    }
+    session.drainBuffered();
+    const rawSessions = Array.isArray(listed.sessions) ? listed.sessions : [];
+    const match = rawSessions.find((s) => s && typeof s.id === "string" && s.id === sessionId) ?? null;
+    if (match && typeof match.cwd === "string" && match.cwd.trim()) {
+        resolveWithinRoots(cfg, match.cwd);
+    }
+    return match;
+}
 export async function handleHostGentleSessions(req, opts) {
     const action = req.action;
     const redact = !!opts.redactContent;
@@ -429,12 +536,7 @@ export async function handleHostGentleSessions(req, opts) {
         switch (action) {
             case "list": {
                 const res = await sendGentleServerFrame({ type: "list" }, (m) => m.type === "sessions", opts, { onHello });
-                const sessions = Array.isArray(res.sessions)
-                    ? res.sessions
-                        .map((item) => mapSessionItem(item, redact))
-                        .filter((s) => s !== null)
-                        .slice(0, 200)
-                    : [];
+                const sessions = filterSessionsWithinRoots(opts.cfg, res.sessions, redact);
                 return { available: true, ok: true, action, sessions, ...capsField() };
             }
             case "wake":
@@ -442,18 +544,41 @@ export async function handleHostGentleSessions(req, opts) {
                 // Upstream `gentle-shell-server` undoes an undoable close via `attach`.
                 const sessionId = validateSessionId(req.sessionId);
                 releaseHold(sessionId);
-                await sendGentleServerFrame({ type: "attach", session: sessionId }, (m) => (m.type === "snapshot" && m.session === sessionId) || (action === "undo" && m.type === "sessions"), opts, { onHello });
+                const session = openGentleServerSession(opts, { onHello });
+                try {
+                    await prepareTargetedGentleSession(session, opts.cfg, sessionId);
+                    const pending = session.awaitFrame((m) => (m.type === "snapshot" && m.session === sessionId) ||
+                        (action === "undo" &&
+                            m.type === "sessions" &&
+                            (!Array.isArray(m.sessions) ||
+                                m.sessions.some((s) => s && s.id === sessionId && s.closed !== true))));
+                    session.write({ type: "attach", session: sessionId });
+                    await pending;
+                }
+                finally {
+                    session.close();
+                }
                 return { available: true, ok: true, action, sessionId, ...capsField() };
             }
             case "hibernate": {
                 const sessionId = validateSessionId(req.sessionId);
                 releaseHold(sessionId);
-                const res = await sendGentleServerFrame({ type: "hibernate", session: sessionId }, (m) => m.type === "sessions", opts, { onHello });
+                const session = openGentleServerSession(opts, { onHello });
+                let res;
+                try {
+                    await prepareTargetedGentleSession(session, opts.cfg, sessionId);
+                    const pending = session.awaitFrame((m) => (m.type === "hibernated" && (!m.session || m.session === sessionId)) ||
+                        (m.type === "sessions" &&
+                            (!Array.isArray(m.sessions) ||
+                                !m.sessions.some((s) => s && s.id === sessionId && s.hibernated !== true))));
+                    session.write({ type: "hibernate", session: sessionId });
+                    res = await pending;
+                }
+                finally {
+                    session.close();
+                }
                 const sessions = Array.isArray(res.sessions)
-                    ? res.sessions
-                        .map((item) => mapSessionItem(item, redact))
-                        .filter((s) => s !== null)
-                        .slice(0, 200)
+                    ? filterSessionsWithinRoots(opts.cfg, res.sessions, redact)
                     : undefined;
                 return { available: true, ok: true, action, sessionId, ...(sessions ? { sessions } : {}), ...capsField() };
             }
@@ -463,7 +588,19 @@ export async function handleHostGentleSessions(req, opts) {
                 const undo = typeof req.undoSeconds === "number" && Number.isInteger(req.undoSeconds)
                     ? Math.max(1, Math.min(600, req.undoSeconds))
                     : undefined;
-                await sendGentleServerFrame({ type: "close", session: sessionId, ...(undo !== undefined ? { undo } : {}) }, (m) => (m.type === "detached" && m.session === sessionId) || m.type === "sessions", opts, { onHello });
+                const session = openGentleServerSession(opts, { onHello });
+                try {
+                    await prepareTargetedGentleSession(session, opts.cfg, sessionId);
+                    const pending = session.awaitFrame((m) => (m.type === "detached" && m.session === sessionId) ||
+                        (m.type === "sessions" &&
+                            (!Array.isArray(m.sessions) ||
+                                !m.sessions.some((s) => s && s.id === sessionId && s.closed !== true))));
+                    session.write({ type: "close", session: sessionId, ...(undo !== undefined ? { undo } : {}) });
+                    await pending;
+                }
+                finally {
+                    session.close();
+                }
                 return { available: true, ok: true, action, sessionId, ...capsField() };
             }
             case "details": {
@@ -479,15 +616,25 @@ export async function handleHostGentleSessions(req, opts) {
                 const sessionId = validateSessionId(req.sessionId);
                 const subagent = validateSubagentId(req.subagentId);
                 const reqId = `rp-${crypto.randomBytes(6).toString("hex")}`;
-                const res = await sendGentleServerFrame({
-                    type: "request",
-                    session: sessionId,
-                    id: reqId,
-                    command: {
-                        type: "get_session_details",
-                        ...(subagent ? { subagent } : {}),
-                    },
-                }, (m) => (m.type === "response" || m.type === "session_details") && (m.id === reqId || m.requestId === reqId), opts, { onHello });
+                const session = openGentleServerSession(opts, { onHello });
+                let res;
+                try {
+                    await prepareTargetedGentleSession(session, opts.cfg, sessionId);
+                    const pending = session.awaitFrame((m) => (m.type === "response" || m.type === "session_details") && (m.id === reqId || m.requestId === reqId));
+                    session.write({
+                        type: "request",
+                        session: sessionId,
+                        id: reqId,
+                        command: {
+                            type: "get_session_details",
+                            ...(subagent ? { subagent } : {}),
+                        },
+                    });
+                    res = await pending;
+                }
+                finally {
+                    session.close();
+                }
                 if (res.success === false || res.ok === false) {
                     return {
                         available: true,
@@ -528,18 +675,18 @@ export async function handleHostGentleSessions(req, opts) {
                 // Keep the `stdio` connection alive for a bounded TTL so `gentle-shell-server`'s
                 // connection-scoped `Client.held` set protects the sleeping session during inspection.
                 const sessionId = validateSessionId(req.sessionId);
-                releaseHold(sessionId);
-                while (activeHolds.size >= MAX_ACTIVE_HOLDS) {
-                    const oldest = activeHolds.keys().next().value;
-                    if (!oldest)
-                        break;
-                    releaseHold(oldest);
-                }
-                const holdSession = openGentleServerSession(opts, onHello);
+                const gen = holdGeneration;
+                let entry = null;
+                const holdSession = openGentleServerSession(opts, {
+                    onHello,
+                    onExit: () => {
+                        if (entry)
+                            releaseHold(sessionId, entry);
+                    },
+                });
                 try {
-                    const pending = holdSession.awaitFrame((m) => (m.type === "held" && (!m.session || m.session === sessionId)) ||
-                        m.type === "sessions" ||
-                        m.type === "ack", { settleQuietMs: 150 });
+                    await prepareTargetedGentleSession(holdSession, opts.cfg, sessionId);
+                    const pending = holdSession.awaitFrame((m) => (m.type === "held" && (!m.session || m.session === sessionId)) || m.type === "ack", { settleQuietMs: 150 });
                     holdSession.write({ type: "hold", session: sessionId });
                     await pending;
                 }
@@ -547,25 +694,44 @@ export async function handleHostGentleSessions(req, opts) {
                     holdSession.close();
                     throw err;
                 }
+                if (gen !== holdGeneration || holdSession.hasExited()) {
+                    holdSession.close();
+                    return {
+                        available: true,
+                        ok: false,
+                        action,
+                        sessionId,
+                        error: "gentle-shell-server session closed before hold could be registered",
+                        ...capsField(),
+                    };
+                }
+                releaseHold(sessionId);
+                while (activeHolds.size >= MAX_ACTIVE_HOLDS) {
+                    const oldest = activeHolds.keys().next().value;
+                    if (!oldest)
+                        break;
+                    releaseHold(oldest);
+                }
                 const ttlMs = Math.max(50, opts.holdTtlMs ?? DEFAULT_HOLD_TTL_MS);
-                const timer = setTimeout(() => {
-                    releaseHold(sessionId);
+                const currentEntry = {
+                    close: holdSession.close,
+                    timer: null,
+                };
+                entry = currentEntry;
+                currentEntry.timer = setTimeout(() => {
+                    releaseHold(sessionId, currentEntry);
                 }, ttlMs);
-                timer.unref?.();
-                activeHolds.set(sessionId, { close: holdSession.close, timer });
+                currentEntry.timer.unref?.();
+                activeHolds.set(sessionId, currentEntry);
                 return { available: true, ok: true, action, sessionId, ...capsField() };
             }
             case "restart_if_idle": {
                 const sessionId = validateSessionId(req.sessionId);
                 releaseHold(sessionId);
                 // Resolve cwd and sessionFile strictly server-side from `list` over a single stdio session.
-                const session = openGentleServerSession(opts, onHello);
+                const session = openGentleServerSession(opts, { onHello });
                 try {
-                    const listedPending = session.awaitFrame((m) => m.type === "sessions");
-                    session.write({ type: "list" });
-                    const listed = await listedPending;
-                    const rawSessions = Array.isArray(listed.sessions) ? listed.sessions : [];
-                    const match = rawSessions.find((s) => s && typeof s.id === "string" && s.id === sessionId);
+                    const match = await prepareTargetedGentleSession(session, opts.cfg, sessionId);
                     if (!match || typeof match.cwd !== "string" || !match.cwd.trim()) {
                         return {
                             available: true,
@@ -578,7 +744,6 @@ export async function handleHostGentleSessions(req, opts) {
                     }
                     const safeCwd = resolveWithinRoots(opts.cfg, match.cwd);
                     const resume = typeof match.sessionFile === "string" && match.sessionFile.trim() ? match.sessionFile.trim() : undefined;
-                    session.drainBuffered();
                     const restartPending = session.awaitFrame((m) => (m.type === "restarted" && (!m.session || m.session === sessionId)) ||
                         (m.type === "snapshot" && m.session === sessionId) ||
                         m.type === "sessions");

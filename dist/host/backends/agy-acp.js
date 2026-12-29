@@ -11,21 +11,19 @@ import { resolveInboxDir } from "../../extension/config.js";
 import { pendingAnswers, routeInbound } from "../../extension/inbound.js";
 import { Broker, parseOptionIndex } from "../../extension/prompts/broker.js";
 import { Classifier, promptContext } from "../../extension/prompts/classify.js";
-import { createSealer } from "../../extension/sealing.js";
+import { SessionSealingController } from "../../extension/sealing-session.js";
 import { LIMITS, truncateJsonValue } from "../../extension/forwarder.js";
-import { SNAPSHOT_LIMIT } from "../../extension/snapshot.js";
+import { MAX_SNAPSHOT_BYTES, SNAPSHOT_LIMIT } from "../../extension/snapshot.js";
 import { pluginVersion } from "../../extension/version.js";
-import { loadOrCreateMachineIdentity } from "../../shared/e2e/identity.js";
-import { hasSealed } from "../../shared/e2e/seal.js";
-import { machineKeyPath } from "../../shared/platform.js";
 import { newId, } from "../../shared/protocol.js";
 import { LruSet, errMsg, safeUser, splitCommand, truncateBytes } from "../../shared/util.js";
-import { availableEffortsForAgyModel, compactAgyConversations, listAgyConversations, listAgyModels, readAgySettingsSummary, } from "../agy-catalog.js";
-import { createAgyServerClientFromEnv } from "../bridge/agy-server-client.js";
+import { availableEffortsForAgyModel, readAgySettingsSummary } from "../agy-catalog.js";
+import { applyAgyModeControl, buildAgyModelsPayload, buildAgySessionsPayload, compactAgyConversationsControl, renameAgySessionControl, } from "../bridge/agy-control-helpers.js";
 import { inferAgyModelProvider } from "../bridge/agy-statusline.js";
 import { realpathOrNull, resolveSafeFileCandidate } from "../bridge/agy-normalize.js";
 import { resolveAgyTranscriptPath } from "../bridge/agy-paths.js";
 import { findTranscriptOffsetBeforeTail, readEarlierTranscriptPage } from "../bridge/earlier-history.js";
+import { buildBoundedTranscriptSnapshot } from "../bridge/transcript-reader.js";
 import { readGitHeadAndDirty } from "../git.js";
 import { HostError, isInside, validateAgyAgentName, validateAgyConversationId, validateAgyMode, validateAgyModelId, } from "../validate.js";
 const MAX_ACP_LINE_BYTES = 4 * 1024 * 1024;
@@ -33,7 +31,10 @@ const MAX_ACP_STDERR_BYTES = 16 * 1024;
 const DEFAULT_RPC_TIMEOUT_MS = 60_000;
 const PROMPT_RPC_TIMEOUT_MS = 30 * 60 * 1000;
 const PERMISSION_PROMPT_TIMEOUT_MS = 300_000;
+const DEFAULT_KILL_GRACE_MS = 1_000;
 const MAX_SNAPSHOT_ENTRIES = SNAPSHOT_LIMIT;
+const MAX_STREAM_BUFFER_BYTES = 128 * 1024;
+const MAX_TURN_TOOL_CALLS = 64;
 /** Build validated CLI arguments for `agy acp --stdio --dangerously-skip-permissions=false`. */
 export function buildAgyAcpArgs(opts) {
     const args = [...(opts.prefixArgs ?? []), "acp", "--stdio", "--dangerously-skip-permissions=false"];
@@ -85,10 +86,22 @@ export class AgyAcpClient {
             env: this.opts.env ?? process.env,
             shell: false,
             stdio: ["pipe", "pipe", "pipe"],
+            windowsHide: true,
+            ...(process.platform !== "win32" ? { detached: true } : {}),
         });
         this.child = child;
         child.stdout.setEncoding("utf8");
         child.stderr.setEncoding("utf8");
+        const onPipeError = (streamName) => (err) => {
+            this.opts.onLog?.(`agy-acp ${streamName} error: ${errMsg(err)}`);
+            const active = this.child;
+            this.handleProcessClosed(null, null, err);
+            if (active)
+                this.terminateChild(active);
+        };
+        child.stdin.on("error", onPipeError("stdin"));
+        child.stdout.on("error", onPipeError("stdout"));
+        child.stderr.on("error", onPipeError("stderr"));
         child.stdout.on("data", (chunk) => this.onStdout(chunk));
         child.stderr.on("data", (chunk) => {
             this.stderrBuf += chunk;
@@ -98,11 +111,44 @@ export class AgyAcpClient {
         });
         child.on("error", (err) => {
             this.opts.onLog?.(`agy-acp process error: ${errMsg(err)}`);
+            const active = this.child;
             this.handleProcessClosed(null, null, err);
+            if (active)
+                this.terminateChild(active);
         });
         child.on("close", (code, signal) => {
             this.handleProcessClosed(code, signal);
         });
+    }
+    signalChild(child, sig) {
+        if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
+            try {
+                process.kill(-child.pid, sig);
+                return;
+            }
+            catch {
+                /* fall through to direct child.kill */
+            }
+        }
+        try {
+            child.kill(sig);
+        }
+        catch {
+            /* ignore */
+        }
+    }
+    terminateChild(child) {
+        if (child.exitCode !== null || child.signalCode !== null)
+            return;
+        this.signalChild(child, "SIGTERM");
+        const graceMs = Math.max(50, this.opts.killGraceMs ?? DEFAULT_KILL_GRACE_MS);
+        const killTimer = setTimeout(() => {
+            if (child.exitCode === null && child.signalCode === null) {
+                this.signalChild(child, "SIGKILL");
+            }
+        }, graceMs);
+        killTimer.unref?.();
+        child.once("exit", () => clearTimeout(killTimer));
     }
     onStdout(chunk) {
         if (this.closed)
@@ -111,25 +157,8 @@ export class AgyAcpClient {
             this.opts.onLog?.("agy-acp stdout line exceeded max buffer; terminating process");
             const child = this.child;
             this.handleProcessClosed(null, null, new Error("agy-acp stdout line exceeded max buffer"));
-            if (child && child.exitCode === null) {
-                try {
-                    child.kill("SIGTERM");
-                }
-                catch {
-                    /* ignore */
-                }
-                const killTimer = setTimeout(() => {
-                    if (child.exitCode === null) {
-                        try {
-                            child.kill("SIGKILL");
-                        }
-                        catch {
-                            /* ignore */
-                        }
-                    }
-                }, 3_000);
-                killTimer.unref?.();
-            }
+            if (child)
+                this.terminateChild(child);
             return;
         }
         this.stdoutBuf += chunk;
@@ -213,6 +242,10 @@ export class AgyAcpClient {
         }
         catch (err) {
             this.opts.onLog?.(`agy-acp stdin write failed: ${errMsg(err)}`);
+            const active = this.child;
+            this.handleProcessClosed(null, null, err);
+            if (active)
+                this.terminateChild(active);
         }
     }
     request(method, params = {}, timeoutMs = DEFAULT_RPC_TIMEOUT_MS) {
@@ -306,24 +339,8 @@ export class AgyAcpClient {
             this.pending.delete(id);
         }
         this.child = null;
-        if (child && child.exitCode === null) {
-            try {
-                child.kill("SIGTERM");
-            }
-            catch {
-                /* ignore */
-            }
-            const killTimer = setTimeout(() => {
-                if (child.exitCode === null) {
-                    try {
-                        child.kill("SIGKILL");
-                    }
-                    catch {
-                        /* ignore */
-                    }
-                }
-            }, 3_000);
-            killTimer.unref?.();
+        if (child) {
+            this.terminateChild(child);
         }
     }
 }
@@ -339,7 +356,7 @@ export class AgyAcpSession {
     client;
     conn;
     broker;
-    sealer;
+    sealing;
     sessionId = null;
     status = "idle";
     lastError = null;
@@ -348,16 +365,21 @@ export class AgyAcpSession {
     closeTimer = null;
     entries = [];
     entriesTruncated = false;
+    entryTranscriptOffsets = new Map();
+    resumedBaseOffset = 0;
     todos = [];
     activeModelId = null;
     activeMode = null;
     streamText = "";
+    streamTextBytes = 0;
     streamThinking = "";
+    streamThinkingBytes = 0;
     turnMessageStarted = false;
     thinkingBlockIndex = null;
     textBlockIndex = null;
     nextContentIndex = 0;
     turnToolCalls = [];
+    emittedTurnToolCallIds = new Set();
     sessionName;
     git = null;
     promptInFlight = false;
@@ -369,44 +391,20 @@ export class AgyAcpSession {
         this.agentId = `${d.machineId}:acp-${d.spawnId}`;
         this.activeModelId = d.agyOptions?.model ?? null;
         this.activeMode = d.agyOptions?.mode ?? null;
-        if (d.sealer !== undefined) {
-            this.sealer = d.sealer;
-        }
-        else if (!d.cfg.e2e || d.keyPath === null || (d.keyPath === undefined && d.connectionFactory)) {
-            this.sealer = null;
-        }
-        else {
-            try {
-                const keyPath = d.keyPath ?? machineKeyPath();
-                const stored = loadOrCreateMachineIdentity(keyPath);
-                this.sealer = createSealer({
-                    identity: stored.identity,
-                    pins: stored.devicePins,
-                    savePins: stored.saveDevicePins,
-                    loadPins: () => {
-                        if (!fs.existsSync(keyPath)) {
-                            throw new Error(`machine key at ${keyPath} is missing; refusing to reload device pins`);
-                        }
-                        const reloaded = loadOrCreateMachineIdentity(keyPath);
-                        if (reloaded.identity.keyId !== stored.identity.keyId) {
-                            throw new Error(`machine key at ${keyPath} changed; refusing to reload device pins`);
-                        }
-                        return reloaded.devicePins;
-                    },
-                    ctx: () => ({
-                        agentId: this.agentId,
-                        agentLabel: this.d.name,
-                        machineId: this.d.machineId,
-                        machineName: this.d.cfg.machine.name ?? os.hostname(),
-                        machineContext: this.d.cfg.machine.context ?? "personal",
-                    }),
-                    onLog: d.onLog,
-                });
-            }
-            catch {
-                this.sealer = null;
-            }
-        }
+        const resolvedKeyPath = d.keyPath !== undefined ? d.keyPath : d.connectionFactory ? null : undefined;
+        this.sealing = new SessionSealingController({
+            enabled: d.cfg.e2e,
+            sealer: d.sealer,
+            keyPath: resolvedKeyPath,
+            ctx: () => ({
+                agentId: this.agentId,
+                agentLabel: this.sessionName,
+                machineId: this.d.machineId,
+                machineName: this.d.cfg.machine.name ?? os.hostname(),
+                machineContext: this.d.cfg.machine.context ?? "personal",
+            }),
+            onLog: (m) => this.d.onLog?.(`[${this.agentId}] ${m}`),
+        });
         this.client = new AgyAcpClient({
             command: d.command ?? "agy",
             prefixArgs: d.prefixArgs,
@@ -430,10 +428,10 @@ export class AgyAcpSession {
             token: d.token,
             agentId: this.agentId,
             instance: this.instance,
-            sealer: this.sealer ?? undefined,
+            sealer: this.sealing.sealer ?? undefined,
             makeHello: () => this.makeHello(),
             onWelcome: (w) => this.onWelcome(w),
-            onDevicesUpdate: (u) => this.applyDeviceDirectory(u.devices),
+            onDevicesUpdate: (u) => this.sealing.applyDeviceDirectory(u.devices),
             onMessage: (env) => this.onRelayMessage(env),
             onLog: d.onLog,
             onSealFailure: (m) => d.onLog?.(`[${this.agentId}] ${m}`),
@@ -458,6 +456,9 @@ export class AgyAcpSession {
             ? await this.client.loadSession(this.d.agyOptions.resumeConversationId, this.d.cwd)
             : await this.client.newSession(this.d.cwd);
         this.sessionId = res.sessionId;
+        if (this.d.agyOptions?.resumeConversationId) {
+            this.resumedBaseOffset = this.statTranscriptSize();
+        }
         if (this.d.agyOptions?.model) {
             await this.client.setModel(this.sessionId, this.d.agyOptions.model).catch((e) => {
                 this.d.onLog?.(`[${this.agentId}] setModel failed: ${errMsg(e)}`);
@@ -483,11 +484,57 @@ export class AgyAcpSession {
         const status = this.effectiveStatus();
         this.conn.sendDirect("agent.status", { status, ...(detail ? { detail } : {}) });
     }
-    pushEntry(entry) {
+    statTranscriptSize() {
+        const transcriptPath = this.resolveConfinedBrainTranscriptPath();
+        if (!transcriptPath)
+            return 0;
+        try {
+            const st = fs.lstatSync(transcriptPath);
+            if (st.isSymbolicLink() || !st.isFile() || st.size <= 0)
+                return 0;
+            return st.size;
+        }
+        catch {
+            return 0;
+        }
+    }
+    isLineBoundaryOffset(transcriptPath, offset) {
+        if (offset <= 0)
+            return false;
+        let fd = null;
+        try {
+            const st = fs.lstatSync(transcriptPath);
+            if (st.isSymbolicLink() || !st.isFile() || offset > st.size)
+                return false;
+            fd = fs.openSync(transcriptPath, "r");
+            const b = Buffer.allocUnsafe(1);
+            const n = fs.readSync(fd, b, 0, 1, offset - 1);
+            return n === 1 && b[0] === 0x0a;
+        }
+        catch {
+            return false;
+        }
+        finally {
+            if (fd !== null) {
+                try {
+                    fs.closeSync(fd);
+                }
+                catch {
+                    /* ignore */
+                }
+            }
+        }
+    }
+    pushEntry(entry, transcriptOffset) {
+        const offset = transcriptOffset ?? this.statTranscriptSize();
         this.entries.push(entry);
+        this.entryTranscriptOffsets.set(entry.eid, offset);
         if (this.entries.length > MAX_SNAPSHOT_ENTRIES) {
             this.entriesTruncated = true;
-            this.entries.splice(0, this.entries.length - MAX_SNAPSHOT_ENTRIES);
+            const removed = this.entries.splice(0, this.entries.length - MAX_SNAPSHOT_ENTRIES);
+            for (const old of removed) {
+                this.entryTranscriptOffsets.delete(old.eid);
+            }
         }
     }
     resolveConfinedBrainTranscriptPath() {
@@ -510,62 +557,47 @@ export class AgyAcpSession {
             return null;
         return resolved.realPath;
     }
-    resolveSnapshotHistoryBefore() {
-        if (!this.entriesTruncated)
+    resolveSnapshotHistoryBefore(snapshotEntries, isTruncated) {
+        if (snapshotEntries.length === 0)
             return null;
         const transcriptPath = this.resolveConfinedBrainTranscriptPath();
         if (!transcriptPath)
             return null;
+        const oldest = snapshotEntries[0];
+        const trackedOffset = this.entryTranscriptOffsets.get(oldest.eid);
+        if (trackedOffset !== undefined &&
+            trackedOffset > 0 &&
+            (isTruncated || this.resumedBaseOffset > 0) &&
+            this.isLineBoundaryOffset(transcriptPath, trackedOffset)) {
+            return `off:${trackedOffset}`;
+        }
+        if (!isTruncated)
+            return null;
         return findTranscriptOffsetBeforeTail({
             transcriptPath,
             format: "agy",
-            tailCount: this.entries.length,
+            tailCount: snapshotEntries.length,
             redact: this.d.cfg.redactContent,
         });
+    }
+    buildSnapshotPayload() {
+        const bounded = buildBoundedTranscriptSnapshot(this.entries, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_BYTES);
+        const isTruncated = bounded.truncated || this.entriesTruncated;
+        const historyBefore = this.resolveSnapshotHistoryBefore(bounded.entries, isTruncated);
+        return {
+            epoch: this.epoch,
+            seq: this.seq,
+            entries: bounded.entries,
+            truncated: bounded.truncated || Boolean(historyBefore),
+            ...(historyBefore ? { historyBefore } : {}),
+            lastActivityAt: Date.now(),
+        };
     }
     sendEvent(e) {
         if (this.disposed || this.closeTimer)
             return;
         this.seq += 1;
         this.conn.send("agent.event", { epoch: this.epoch, seq: this.seq, e });
-    }
-    applyDeviceDirectory(devices) {
-        if (!this.sealer)
-            return;
-        try {
-            this.sealer.reloadPins?.();
-        }
-        catch (err) {
-            this.d.onLog?.(`[${this.agentId}] e2e: failed to reload device pins: ${errMsg(err)}`);
-        }
-        try {
-            this.sealer.updateDevices(devices, { trustFirstUse: true });
-            for (const issue of this.sealer.issues?.() ?? []) {
-                this.d.onLog?.(`[${this.agentId}] e2e: ${issue}`);
-            }
-        }
-        catch (err) {
-            this.d.onLog?.(`[${this.agentId}] e2e: failed to persist device pins; sealing refused (${errMsg(err)})`);
-        }
-    }
-    buildHelloOpenPrompts() {
-        const raw = this.broker.openPrompts();
-        if (!this.sealer || raw.length === 0)
-            return raw;
-        if (this.sealer.awaitDirectory())
-            return [];
-        if ((this.sealer.issues?.().length ?? 0) > 0 && (this.sealer.devices?.().length ?? 0) === 0)
-            return [];
-        const sealed = [];
-        for (const prompt of raw) {
-            try {
-                sealed.push(this.sealer.sealPromptOpen(prompt));
-            }
-            catch (err) {
-                this.d.onLog?.(`[${this.agentId}] e2e: failed to seal hello openPrompt ${prompt.promptId}: ${errMsg(err)}`);
-            }
-        }
-        return sealed;
     }
     makeHello() {
         const rawBranch = this.git?.branch ?? null;
@@ -597,36 +629,20 @@ export class AgyAcpSession {
             thinking: this.d.agyOptions?.effort ?? null,
             status: this.effectiveStatus(),
             ...(this.lastError && !this.d.cfg.redactContent ? { lastError: this.lastError } : {}),
-            caps: this.sealer?.caps ?? [],
-            openPrompts: this.buildHelloOpenPrompts(),
-            todos: this.todos.length > 0 ? { tasks: this.todos } : null,
+            caps: this.sealing.caps,
+            openPrompts: this.sealing.buildHelloOpenPrompts(this.broker.openPrompts()),
+            todos: !this.d.cfg.redactContent && this.todos.length > 0 ? { tasks: this.todos } : null,
         };
     }
     onWelcome(w) {
-        this.applyDeviceDirectory(w.devices);
-        const historyBefore = this.resolveSnapshotHistoryBefore();
-        this.conn.sendDirect("agent.snapshot", {
-            epoch: this.epoch,
-            seq: this.seq,
-            entries: this.entries,
-            truncated: Boolean(historyBefore),
-            ...(historyBefore ? { historyBefore } : {}),
-            lastActivityAt: Date.now(),
-        });
+        this.sealing.applyDeviceDirectory(w.devices);
+        this.conn.sendDirect("agent.snapshot", this.buildSnapshotPayload());
+        this.conn.dropQueuedEventsUpTo?.(this.seq);
         this.syncStatus(this.status === "error" && !this.d.cfg.redactContent ? this.lastError : null);
         for (const p of pendingAnswers(w)) {
-            if (this.sealer) {
-                try {
-                    const unsealed = this.sealer.unsealInbound("prompt.answer", p);
-                    this.broker.handleAnswer(unsealed.promptId, unsealed.answer);
-                }
-                catch {
-                    /* ignore */
-                }
-            }
-            else if (!hasSealed(p.answer)) {
-                this.broker.handleAnswer(p.promptId, p.answer);
-            }
+            const unsealed = this.sealing.unsealPendingAnswer(p.promptId, p.answer, p.deviceId);
+            if (unsealed)
+                this.broker.handleAnswer(unsealed.promptId, unsealed.answer);
         }
     }
     onRelayMessage(env) {
@@ -641,15 +657,7 @@ export class AgyAcpSession {
             promptAnswer: (id, answer) => void this.broker.handleAnswer(id, answer),
             promptCancel: (id) => this.broker.handleCancel(id),
             resync: () => {
-                const historyBefore = this.resolveSnapshotHistoryBefore();
-                this.conn.send("agent.snapshot", {
-                    epoch: this.epoch,
-                    seq: this.seq,
-                    entries: this.entries,
-                    truncated: Boolean(historyBefore),
-                    ...(historyBefore ? { historyBefore } : {}),
-                    lastActivityAt: Date.now(),
-                });
+                this.conn.send("agent.snapshot", this.buildSnapshotPayload());
             },
             error: (code, message) => this.d.onLog?.(`[${this.agentId}] relay error ${code}: ${message}`),
         });
@@ -724,6 +732,7 @@ export class AgyAcpSession {
                     blocks.push(textBlock);
             }
             for (const tc of this.turnToolCalls) {
+                this.emittedTurnToolCallIds.add(tc.id);
                 blocks.push({
                     type: "toolCall",
                     id: tc.id,
@@ -732,8 +741,15 @@ export class AgyAcpSession {
                 });
             }
         }
+        else {
+            for (const tc of this.turnToolCalls) {
+                this.emittedTurnToolCallIds.add(tc.id);
+            }
+        }
         this.streamText = "";
+        this.streamTextBytes = 0;
         this.streamThinking = "";
+        this.streamThinkingBytes = 0;
         this.turnToolCalls = [];
         this.turnMessageStarted = false;
         this.thinkingBlockIndex = null;
@@ -745,6 +761,23 @@ export class AgyAcpSession {
         this.pushEntry({ eid: `acp:a:${this.seq + 1}`, kind: "assistant", at, msg });
         if (!isRedacted) {
             this.sendEvent({ type: "message_end", message: msg });
+        }
+    }
+    appendBoundedStream(kind, delta) {
+        const currentBytes = kind === "text" ? this.streamTextBytes : this.streamThinkingBytes;
+        const remaining = MAX_STREAM_BUFFER_BYTES - currentBytes;
+        if (remaining <= 0)
+            return;
+        const deltaBytes = Buffer.byteLength(delta, "utf8");
+        const piece = deltaBytes <= remaining ? delta : truncateBytes(delta, remaining).text;
+        const addedBytes = deltaBytes <= remaining ? deltaBytes : Buffer.byteLength(piece, "utf8");
+        if (kind === "text") {
+            this.streamText += piece;
+            this.streamTextBytes += addedBytes;
+        }
+        else {
+            this.streamThinking += piece;
+            this.streamThinkingBytes += addedBytes;
         }
     }
     ensureTurnMessageStarted() {
@@ -766,7 +799,7 @@ export class AgyAcpSession {
                 return;
             if (this.textBlockIndex === null)
                 this.textBlockIndex = this.nextContentIndex++;
-            this.streamText += delta;
+            this.appendBoundedStream("text", delta);
             if (!isRedacted) {
                 this.ensureTurnMessageStarted();
                 this.sendEvent({
@@ -785,7 +818,7 @@ export class AgyAcpSession {
                 return;
             if (this.thinkingBlockIndex === null)
                 this.thinkingBlockIndex = this.nextContentIndex++;
-            this.streamThinking += delta;
+            this.appendBoundedStream("thinking", delta);
             if (!isRedacted) {
                 this.ensureTurnMessageStarted();
                 this.sendEvent({
@@ -800,18 +833,22 @@ export class AgyAcpSession {
         if (kind === "tool_call") {
             const toolCallId = String(u.toolCallId ?? newId());
             const toolName = isRedacted ? String(u.kind ?? "tool") : String(u.title ?? u.kind ?? "tool");
-            const args = (u.rawInput && typeof u.rawInput === "object" ? u.rawInput : {});
-            const tcRecord = { id: toolCallId, name: toolName, arguments: isRedacted ? {} : args };
+            const rawArgs = u.rawInput && typeof u.rawInput === "object" ? u.rawInput : {};
+            const truncatedArgs = isRedacted ? {} : truncateJsonValue(rawArgs, LIMITS.toolArgsMaxBytes).value;
+            const safeArgs = truncatedArgs && typeof truncatedArgs === "object" && !Array.isArray(truncatedArgs)
+                ? truncatedArgs
+                : { value: truncatedArgs };
+            const tcRecord = { id: toolCallId, name: toolName, arguments: isRedacted ? {} : safeArgs };
             const existingIdx = this.turnToolCalls.findIndex((t) => t.id === toolCallId);
             if (existingIdx >= 0)
                 this.turnToolCalls[existingIdx] = tcRecord;
-            else
+            else if (this.turnToolCalls.length < MAX_TURN_TOOL_CALLS)
                 this.turnToolCalls.push(tcRecord);
             this.sendEvent({
                 type: "tool_execution_start",
                 toolCallId,
                 toolName,
-                ...(isRedacted ? {} : { args }),
+                ...(isRedacted ? {} : { args: safeArgs }),
             });
             this.syncStatus(isRedacted ? null : toolName.slice(0, 80));
             return;
@@ -826,15 +863,20 @@ export class AgyAcpSession {
                     ? JSON.stringify(u.rawOutput)
                     : "";
             if (status === "completed" || status === "failed") {
-                if (!this.turnToolCalls.some((t) => t.id === toolCallId)) {
+                if (!this.emittedTurnToolCallIds.has(toolCallId) &&
+                    !this.turnToolCalls.some((t) => t.id === toolCallId) &&
+                    this.turnToolCalls.length < MAX_TURN_TOOL_CALLS) {
                     this.turnToolCalls.push({ id: toolCallId, name: toolName, arguments: {} });
                 }
+                const now = Date.now();
+                // Flush accumulated assistant content/toolCall blocks BEFORE recording tool_result so snapshot order stays causal.
+                this.flushAssistantTurn(now);
                 const isError = status === "failed";
                 const content = isRedacted ? [] : [{ type: "text", text: truncateBytes(outText, LIMITS.resultMaxBytes).text }];
                 this.pushEntry({
                     eid: `acp:t:${toolCallId}`,
                     kind: "tool_result",
-                    at: Date.now(),
+                    at: now,
                     msg: { role: "toolResult", toolCallId, toolName, isError, content },
                 });
                 this.sendEvent({
@@ -893,14 +935,18 @@ export class AgyAcpSession {
         if (rawOpts.length === 0)
             return { outcome: "cancelled" };
         const isRedacted = this.d.cfg.redactContent;
-        const toolTitle = params.toolCall?.title || params.toolCall?.kind || "tool";
+        const toolTitle = isRedacted
+            ? params.toolCall?.kind || "tool"
+            : params.toolCall?.title || params.toolCall?.kind || "tool";
         const rawInputStr = params.toolCall?.rawInput !== undefined
             ? typeof params.toolCall.rawInput === "string"
                 ? params.toolCall.rawInput
                 : JSON.stringify(params.toolCall.rawInput)
             : "";
         const displayCmd = isRedacted ? "[redacted]" : rawInputStr || toolTitle;
-        const labels = rawOpts.map((o) => o.name || o.optionId);
+        const labels = isRedacted
+            ? rawOpts.map((o, i) => o.kind || `[option ${i + 1}]`)
+            : rawOpts.map((o) => o.name || o.optionId);
         try {
             const answer = await promptContext.run({
                 category: "permission",
@@ -975,12 +1021,14 @@ export class AgyAcpSession {
         }
         if (b.clientMsgId)
             this.seenClientMsgIds.add(b.clientMsgId);
+        this.emittedTurnToolCallIds.clear();
+        const preTurnOffset = this.statTranscriptSize();
         const at = Date.now();
         const isRedacted = this.d.cfg.redactContent;
         const userMsg = isRedacted
             ? { role: "user", timestamp: at }
             : { role: "user", timestamp: at, content: [{ type: "text", text: truncateBytes(text, LIMITS.resultMaxBytes).text }] };
-        this.pushEntry({ eid: `acp:u:${this.seq + 1}`, kind: "user", at, msg: userMsg });
+        this.pushEntry({ eid: `acp:u:${this.seq + 1}`, kind: "user", at, msg: userMsg }, preTurnOffset);
         if (!isRedacted) {
             this.sendEvent({ type: "message_end", message: userMsg });
         }
@@ -1036,21 +1084,11 @@ export class AgyAcpSession {
         };
         try {
             const activeModelId = this.activeModelId ?? readAgySettingsSummary(this.d.homeDir).model ?? null;
-            const activeProvider = activeModelId ? inferAgyModelProvider(activeModelId) : "google";
             switch (req.action) {
                 case "get_state":
                 case "list_models": {
-                    const models = await listAgyModels();
-                    return reply({
-                        ok: true,
-                        agy: this.buildControlState(),
-                        models: {
-                            available: models.length > 0,
-                            activeProvider,
-                            activeModelId,
-                            items: models.map((m) => ({ ...m, active: activeModelId !== null && m.id === activeModelId })),
-                        },
-                    });
+                    const models = await buildAgyModelsPayload(activeModelId);
+                    return reply({ ok: true, agy: this.buildControlState(), models });
                 }
                 case "set_model": {
                     if (!this.sessionId)
@@ -1059,67 +1097,46 @@ export class AgyAcpSession {
                     await this.client.setModel(this.sessionId, modelId);
                     this.activeModelId = modelId;
                     this.conn.sendDirect("agent.hello", this.makeHello());
-                    const models = await listAgyModels();
-                    return reply({
-                        ok: true,
-                        agy: this.buildControlState(),
-                        models: {
-                            available: models.length > 0,
-                            activeProvider: inferAgyModelProvider(modelId),
-                            activeModelId: modelId,
-                            items: models.map((m) => ({ ...m, active: m.id === modelId })),
-                        },
-                    });
+                    const models = await buildAgyModelsPayload(modelId);
+                    return reply({ ok: true, agy: this.buildControlState(), models });
                 }
                 case "set_agy_mode": {
                     if (!this.sessionId)
                         return reply({ ok: false, error: "ACP session not initialized" });
-                    const mode = validateAgyMode(req.agyMode);
-                    await this.client.setMode(this.sessionId, mode);
-                    this.activeMode = mode;
+                    const sessionId = this.sessionId;
+                    const res = await applyAgyModeControl({
+                        rawMode: req.agyMode,
+                        applyAcp: (mode) => this.client.setMode(sessionId, mode),
+                    });
+                    if (!res.ok)
+                        return reply({ ok: false, error: res.error });
+                    this.activeMode = res.mode;
                     this.conn.sendDirect("agent.hello", this.makeHello());
                     return reply({ ok: true, agy: this.buildControlState() });
                 }
                 case "list_sessions": {
                     const acpSessions = await this.client.listSessions().catch(() => []);
-                    const items = acpSessions.length > 0
-                        ? acpSessions.map((s) => ({
-                            id: s.sessionId,
-                            name: this.d.cfg.redactContent ? "[redacted]" : (s.title || s.sessionId.slice(0, 8)),
-                            modified: s.updatedAt ? Date.parse(s.updatedAt) || 0 : 0,
-                            firstMessage: this.d.cfg.redactContent ? "[redacted]" : (s.title || ""),
-                            project: s.cwd || this.d.cwd,
-                            current: s.sessionId === this.sessionId,
-                        }))
-                        : (await listAgyConversations({ redactContent: this.d.cfg.redactContent }, 30)).map((c) => ({
-                            id: c.id,
-                            name: c.title,
-                            modified: c.modifiedAt ? Date.parse(c.modifiedAt.replace(" ", "T")) || 0 : 0,
-                            firstMessage: c.title,
-                            project: this.d.cwd,
-                            current: c.id === this.sessionId,
-                        }));
-                    return reply({
-                        ok: true,
-                        agy: this.buildControlState(),
-                        sessions: { available: true, canSwitch: false, items },
+                    const sessions = await buildAgySessionsPayload({
+                        redactContent: this.d.cfg.redactContent,
+                        cwd: this.d.cwd,
+                        currentSessionId: this.sessionId,
+                        acpSessions,
                     });
+                    return reply({ ok: true, agy: this.buildControlState(), sessions });
                 }
                 case "rename_session": {
-                    const rawName = typeof req.name === "string" ? req.name.replace(/[\r\n\x00-\x1f]/g, " ").trim() : "";
-                    if (!rawName || rawName.length > 120)
-                        return reply({ ok: false, error: "invalid session name" });
-                    const serverClient = this.sessionId ? createAgyServerClientFromEnv() : null;
-                    if (serverClient && this.sessionId) {
-                        await serverClient.updateConversation(this.sessionId, { title: rawName });
-                    }
-                    this.sessionName = rawName;
+                    const res = await renameAgySessionControl({
+                        sessionId: this.sessionId,
+                        rawName: req.name,
+                    });
+                    if (!res.ok)
+                        return reply({ ok: false, error: res.error });
+                    this.sessionName = res.name;
                     this.conn.sendDirect("agent.hello", this.makeHello());
                     return reply({ ok: true, agy: this.buildControlState() });
                 }
                 case "compact_conversations": {
-                    const ids = Array.isArray(req.conversationIds) ? req.conversationIds : [];
-                    const res = await compactAgyConversations(ids);
+                    const res = await compactAgyConversationsControl(req.conversationIds);
                     return reply({ ok: res.ok, ...(res.error ? { error: res.error } : {}), agy: this.buildControlState() });
                 }
                 default:
@@ -1165,6 +1182,7 @@ export class AgyAcpBackend {
     deps;
     name = "acp";
     sessions = new Map();
+    closingSessions = new Set();
     constructor(deps) {
         this.deps = deps;
     }
@@ -1184,6 +1202,7 @@ export class AgyAcpBackend {
         if (!this.deps.relay) {
             throw new HostError("internal", "acp backend requires active relay session credentials");
         }
+        let created = null;
         const session = new AgyAcpSession({
             spawnId: req.spawnId,
             cwd: req.cwd,
@@ -1201,8 +1220,11 @@ export class AgyAcpBackend {
             keyPath: this.deps.relay.keyPath,
             onEnded: (id) => {
                 this.sessions.delete(id);
+                if (created)
+                    this.closingSessions.delete(created);
             },
         });
+        created = session;
         try {
             await session.start();
         }
@@ -1225,7 +1247,8 @@ export class AgyAcpBackend {
         const session = this.sessions.get(rec.spawnId);
         if (session) {
             this.sessions.delete(rec.spawnId);
-            session.stop();
+            this.closingSessions.add(session);
+            session.closeWithReason("pane_closed");
         }
     }
     stopAll() {
@@ -1233,6 +1256,10 @@ export class AgyAcpBackend {
             s.stop();
         }
         this.sessions.clear();
+        for (const s of [...this.closingSessions]) {
+            s.stop();
+        }
+        this.closingSessions.clear();
     }
     getActiveSessionCount() {
         return this.sessions.size;

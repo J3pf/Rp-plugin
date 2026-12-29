@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { Connection } from "../extension/connection.js";
 import { resolveInboxDir } from "../extension/config.js";
-import { createSealer } from "../extension/sealing.js";
+import { SessionSealingController } from "../extension/sealing-session.js";
 import { relayBlobFetcher, resolveAttachments } from "../extension/attachments.js";
 import { routeInbound, pendingAnswers } from "../extension/inbound.js";
 import { Broker, parseOptionIndex } from "../extension/prompts/broker.js";
@@ -15,12 +15,12 @@ import { ALLOW, ALLOW_SESSION, DENY, DENY_REASON, allowKey, compilePatterns, dec
 import { collectSnapshotToolCallIds } from "../extension/snapshot.js";
 import { pluginVersion } from "../extension/version.js";
 import { run as realRun } from "./runner.js";
-import { availableEffortsForAgyModel, compactAgyConversations, listAgyConversations, listAgyModels, readAgySettingsSummary, updateAgySettingsKey, } from "./agy-catalog.js";
-import { validateAgyEffort, validateAgyMode, validateAgyModelId } from "./validate.js";
+import { availableEffortsForAgyModel, readAgySettingsSummary, updateAgySettingsKey, } from "./agy-catalog.js";
+import { validateAgyEffort, validateAgyModelId } from "./validate.js";
 import { AgyTranscriptReader, resolveAgyTranscriptPath } from "./agy-transcript.js";
+import { applyAgyModeControl, buildAgyModelsPayload, buildAgySessionsPayload, compactAgyConversationsControl, renameAgySessionControl, } from "./bridge/agy-control-helpers.js";
 import { parseOsc94Progress } from "./bridge/agy-normalize.js";
 import { inferAgyModelProvider, readAgyStatuslineTelemetry } from "./bridge/agy-statusline.js";
-import { createAgyServerClientFromEnv } from "./bridge/agy-server-client.js";
 import { resolveAgyRootConversationId } from "./bridge/agy-paths.js";
 import { ClaudeTranscriptReader } from "./claude-transcript.js";
 import { CodexTranscriptReader } from "./codex-transcript.js";
@@ -31,11 +31,9 @@ import { AgyGateServer } from "./bridge/gate-server.js";
 import { MAX_AGY_QUESTIONNAIRE_BATCH, buildAskQuestionKeystrokePlan, buildAskQuestionPromptSpec, deliverAskQuestionPlanWithAdapter, } from "./bridge/agy-ask-question.js";
 import { HerdrAdapter } from "./bridge/multiplexer.js";
 import { extractRecentCommandOutput, herdrPriorityStatusRank, mapHerdrAgentStatus, normalizeProgress, parseHerdrAgentList, readHerdrPanelSortMode, serializeDevPortsSpec, sortHerdrAgentsForDisplay, } from "./bridge/herdr-discovery.js";
-import { configDir, machineKeyPath } from "../shared/platform.js";
-import { loadOrCreateMachineIdentity } from "../shared/e2e/identity.js";
-import { hasSealed } from "../shared/e2e/seal.js";
+import { configDir } from "../shared/platform.js";
 import { AgentMediaUploader } from "../shared/media-upload.js";
-import { encodeHerdrTabId, newId, } from "../shared/protocol.js";
+import { encodeHerdrTabId, newId, toAgentSubagentSummaries, } from "../shared/protocol.js";
 import { LruSet, atomicWriteFileSync, errMsg, safeUser, stripAnsi, truncateBytes } from "../shared/util.js";
 export { extractRecentCommandOutput, gateSocketPath, herdrPriorityStatusRank, installAgyHooks, mapHerdrAgentStatus, parseHerdrAgentList, parseTerminalContextUsage, readExternalAgentContextUsage, readExternalAgentMetadata, readExternalAgentModel, readHerdrPanelSortMode, runAgyHook, sortHerdrAgentsForDisplay, };
 const OPTIMISTIC_WORKING_MS = 8_000;
@@ -60,6 +58,8 @@ export class BridgedAgentSession {
     conn;
     seq = 0;
     disposed = false;
+    closing = false;
+    stopListeners = [];
     git = null;
     gitInFlight = null;
     transcriptReader = null;
@@ -103,7 +103,7 @@ export class BridgedAgentSession {
     handledAskQuestionKeys = new LruSet(100);
     askQuestionPollTimer = null;
     mediaUploader;
-    sealer;
+    sealing;
     mediaPendingQueue = [];
     mediaQueuedKeys = new Set();
     mediaActiveCount = 0;
@@ -149,17 +149,30 @@ export class BridgedAgentSession {
             herdr: null,
             onChange: () => this.reconcileStatus(),
         });
-        this.sealer = this.buildSealer();
+        const resolvedKeyPath = d.keyPath !== undefined ? d.keyPath : d.connectionFactory ? null : undefined;
+        this.sealing = new SessionSealingController({
+            enabled: !d.retireOnly && d.cfg.e2e,
+            sealer: d.sealer,
+            keyPath: resolvedKeyPath,
+            ctx: () => ({
+                agentId: this.agentId,
+                agentLabel: this.sessionDisplayName(),
+                machineId: this.d.machineId,
+                machineName: this.d.cfg.machine.name ?? os.hostname(),
+                machineContext: this.d.cfg.machine.context ?? "personal",
+            }),
+            onLog: (m) => this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] ${m}`),
+        });
         const makeConn = d.connectionFactory ?? ((o) => new Connection(o));
         this.conn = makeConn({
-            sealer: this.sealer ?? undefined,
+            sealer: this.sealing.sealer ?? undefined,
             relayUrl: d.relayUrl,
             token: d.token,
             agentId: this.agentId,
             instance: this.instance,
             makeHello: () => this.makeHello(),
             onWelcome: (w) => this.onWelcome(w),
-            onDevicesUpdate: (u) => this.applyDeviceDirectory(u.devices),
+            onDevicesUpdate: (u) => this.sealing.applyDeviceDirectory(u.devices),
             onMessage: (env) => this.onRelayMessage(env),
             onLog: (m) => d.onLog?.(`[${this.info.agent}:${this.info.paneId}] ${m}`),
             onSealFailure: (m) => d.onLog?.(`[${this.info.agent}:${this.info.paneId}] ${m}`),
@@ -183,96 +196,12 @@ export class BridgedAgentSession {
     get conversationId() {
         return this.info.sessionId;
     }
-    buildSealer() {
-        if (this.d.sealer !== undefined)
-            return this.d.sealer;
-        if (this.d.retireOnly || !this.d.cfg.e2e)
-            return null;
-        const keyPath = this.d.keyPath !== undefined
-            ? this.d.keyPath
-            : this.d.connectionFactory
-                ? null
-                : machineKeyPath();
-        if (!keyPath)
-            return null;
-        try {
-            const stored = loadOrCreateMachineIdentity(keyPath);
-            return createSealer({
-                identity: stored.identity,
-                pins: stored.devicePins,
-                savePins: stored.saveDevicePins,
-                loadPins: () => {
-                    if (!fs.existsSync(keyPath)) {
-                        throw new Error(`machine key at ${keyPath} is missing; refusing to reload device pins`);
-                    }
-                    const reloaded = loadOrCreateMachineIdentity(keyPath);
-                    if (reloaded.identity.keyId !== stored.identity.keyId) {
-                        throw new Error(`machine key at ${keyPath} changed; refusing to reload device pins`);
-                    }
-                    return reloaded.devicePins;
-                },
-                ctx: () => ({
-                    agentId: this.agentId,
-                    agentLabel: this.sessionDisplayName(),
-                    machineId: this.d.machineId,
-                    machineName: this.d.cfg.machine.name ?? os.hostname(),
-                    machineContext: this.d.cfg.machine.context ?? "personal",
-                }),
-                onLog: (m) => this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] ${m}`),
-            });
-        }
-        catch (err) {
-            this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] e2e disabled: ${errMsg(err)}`);
-            return null;
-        }
-    }
-    applyDeviceDirectory(devices) {
-        if (!this.sealer)
+    onStopped(listener) {
+        if (this.disposed) {
+            listener();
             return;
-        try {
-            this.sealer.reloadPins?.();
         }
-        catch (err) {
-            this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] e2e: failed to reload device pins from disk (${errMsg(err)})`);
-        }
-        try {
-            this.sealer.updateDevices(devices, { trustFirstUse: true });
-            for (const issue of this.sealer.issues()) {
-                this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] e2e: ${issue}`);
-            }
-        }
-        catch (err) {
-            this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] e2e: failed to persist device pins; sealing refused (${errMsg(err)})`);
-        }
-    }
-    buildHelloOpenPrompts() {
-        const open = this.broker.openPrompts();
-        if (!this.sealer || open.length === 0)
-            return open;
-        if (this.sealer.issues().length > 0) {
-            try {
-                this.sealer.reloadPins?.();
-            }
-            catch (err) {
-                this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] e2e: failed to reload device pins from disk (${errMsg(err)})`);
-            }
-        }
-        if ((this.sealer.issues().length > 0 && this.sealer.devices().length === 0) || this.sealer.awaitDirectory()) {
-            this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] e2e: omitting ${open.length} openPrompt(s) from agent.hello until device directory is trusted`);
-            return [];
-        }
-        if (this.sealer.pins().length === 0 && this.sealer.devices().length === 0)
-            return open;
-        const sealed = [];
-        for (const prompt of open) {
-            try {
-                sealed.push(this.sealer.sealPromptOpen(prompt));
-            }
-            catch (err) {
-                this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] e2e: refusing to emit unsealed openPrompt in agent.hello (${errMsg(err)})`);
-            }
-        }
-        return sealed;
+        this.stopListeners.push(listener);
     }
     buildTranscriptMediaOptions() {
         return {
@@ -629,7 +558,7 @@ export class BridgedAgentSession {
         return raw ? raw.slice(0, 140) : null;
     }
     syncStatus() {
-        if (this.disposed)
+        if (this.disposed || this.closing)
             return;
         const status = this.effectiveStatus();
         const detail = status === "working"
@@ -643,7 +572,7 @@ export class BridgedAgentSession {
         this.scheduleNextPoll();
     }
     reconcileStatus() {
-        if (this.disposed)
+        if (this.disposed || this.closing)
             return;
         const prev = this.lastEmittedStatus;
         const next = this.effectiveStatus();
@@ -746,7 +675,7 @@ export class BridgedAgentSession {
     }
     makeHello() {
         this.clearOrderHelloTimer();
-        const subagents = this.transcriptReader?.getSubagents() ?? [];
+        const subagents = toAgentSubagentSummaries(this.transcriptReader?.getSubagents() ?? []);
         const todos = this.transcriptReader?.getTodos?.() ?? [];
         const name = this.sessionDisplayName();
         this.lastSentName = name;
@@ -802,14 +731,16 @@ export class BridgedAgentSession {
             thinking,
             status: this.effectiveStatus(),
             ...(this.resolveErrorDetail() ? { lastError: this.resolveErrorDetail() } : {}),
-            caps: this.sealer?.caps ?? [],
-            openPrompts: this.buildHelloOpenPrompts(),
+            caps: this.sealing.caps,
+            openPrompts: this.sealing.buildHelloOpenPrompts(this.broker.openPrompts()),
             todos: todos.length > 0 ? { tasks: todos } : null,
-            ...(subagents.length > 0 ? { subagents: subagents.slice(-20) } : {}),
+            ...(subagents.length > 0 ? { subagents } : {}),
         };
     }
     onWelcome(w) {
-        this.applyDeviceDirectory(w.devices);
+        this.sealing.applyDeviceDirectory(w.devices);
+        if (this.closing)
+            return;
         const canSkipSnapshot = this.initialSnapshotSent &&
             !this.conn.needsSnapshot &&
             typeof w.lastSeq === "number" &&
@@ -833,26 +764,10 @@ export class BridgedAgentSession {
         this.syncModelIfChanged();
         this.conn.needsSnapshot = false;
         for (const p of pendingAnswers(w)) {
-            const unsealed = this.unsealPendingAnswer(p);
+            const unsealed = this.sealing.unsealPendingAnswer(p.promptId, p.answer, p.deviceId);
             if (unsealed)
                 this.broker.handleAnswer(unsealed.promptId, unsealed.answer);
         }
-    }
-    unsealPendingAnswer(p) {
-        if (this.sealer) {
-            try {
-                return this.sealer.unsealInbound("prompt.answer", p);
-            }
-            catch (err) {
-                this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] e2e: failed to unseal pending prompt.answer ${p.promptId}: ${errMsg(err)}`);
-                return null;
-            }
-        }
-        if (hasSealed(p.answer)) {
-            this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] e2e: dropping sealed pending prompt.answer ${p.promptId} without sealer`);
-            return null;
-        }
-        return p;
     }
     sendSnapshotBody(direct, body) {
         if (direct) {
@@ -968,7 +883,7 @@ export class BridgedAgentSession {
         });
     }
     sendEvent(e) {
-        if (this.disposed)
+        if (this.disposed || this.closing)
             return;
         this.seq += 1;
         this.conn.send("agent.event", { epoch: this.epoch, seq: this.seq, e });
@@ -1028,7 +943,7 @@ export class BridgedAgentSession {
         return [...byId.values()];
     }
     scheduleNextPoll() {
-        if (this.disposed)
+        if (this.disposed || this.closing)
             return;
         if (this.pollTimer)
             clearTimeout(this.pollTimer);
@@ -1069,7 +984,7 @@ export class BridgedAgentSession {
         return true;
     }
     drainTranscriptEvents(reconcileAsk = true) {
-        if (this.disposed || !this.transcriptReader)
+        if (this.disposed || this.closing || !this.transcriptReader)
             return;
         if (!this.watcher)
             this.setupFileWatcher();
@@ -1128,7 +1043,7 @@ export class BridgedAgentSession {
         }
     }
     pollTranscriptNow() {
-        if (this.disposed)
+        if (this.disposed || this.closing)
             return Promise.resolve();
         if (this.pollInFlight)
             return this.pollInFlight;
@@ -1274,6 +1189,8 @@ export class BridgedAgentSession {
         }
     }
     onRelayMessage(env) {
+        if (this.disposed || this.closing)
+            return;
         routeInbound(env, {
             userMessage: (b) => void this.handleUserMessage(b),
             agentControl: (req) => void this.handleAgentControl(req),
@@ -1346,7 +1263,7 @@ export class BridgedAgentSession {
         };
     }
     async handleAgentControl(req) {
-        if (this.disposed)
+        if (this.disposed || this.closing)
             return;
         const reply = (body) => {
             this.conn.send("agent.control.result", {
@@ -1361,33 +1278,11 @@ export class BridgedAgentSession {
         try {
             const live = this.readLiveAgyTelemetry();
             const activeModelId = live?.modelId || this.lastSentModelId || readAgySettingsSummary(this.d.homeDir).model || null;
-            const activeProvider = activeModelId ? inferAgyModelProvider(activeModelId) : "google";
             switch (req.action) {
-                case "get_state": {
-                    const models = await listAgyModels();
-                    return reply({
-                        ok: true,
-                        agy: this.buildAgyControlState(),
-                        models: {
-                            available: models.length > 0,
-                            activeProvider,
-                            activeModelId,
-                            items: models.map((m) => ({ ...m, active: activeModelId !== null && m.id === activeModelId })),
-                        },
-                    });
-                }
+                case "get_state":
                 case "list_models": {
-                    const models = await listAgyModels();
-                    return reply({
-                        ok: true,
-                        agy: this.buildAgyControlState(),
-                        models: {
-                            available: models.length > 0,
-                            activeProvider,
-                            activeModelId,
-                            items: models.map((m) => ({ ...m, active: activeModelId !== null && m.id === activeModelId })),
-                        },
-                    });
+                    const models = await buildAgyModelsPayload(activeModelId);
+                    return reply({ ok: true, agy: this.buildAgyControlState(), models });
                 }
                 case "set_model": {
                     const modelId = validateAgyModelId(req.modelId);
@@ -1398,17 +1293,8 @@ export class BridgedAgentSession {
                     if (effortMatch && activeModelId && modelId.replace(/-(low|medium|high|xhigh|max)$/i, "") === activeModelId.replace(/-(low|medium|high|xhigh|max)$/i, "")) {
                         await this.deliverAgySlashCommand(`/effort ${effortMatch[1].toLowerCase()}`);
                     }
-                    const models = await listAgyModels();
-                    return reply({
-                        ok: true,
-                        agy: this.buildAgyControlState(),
-                        models: {
-                            available: models.length > 0,
-                            activeProvider: inferAgyModelProvider(modelId),
-                            activeModelId: modelId,
-                            items: models.map((m) => ({ ...m, active: m.id === modelId })),
-                        },
-                    });
+                    const models = await buildAgyModelsPayload(modelId);
+                    return reply({ ok: true, agy: this.buildAgyControlState(), models });
                 }
                 case "set_effort": {
                     const effort = validateAgyEffort(req.effort);
@@ -1431,53 +1317,31 @@ export class BridgedAgentSession {
                     return reply({ ok: true, agy: { ...this.buildAgyControlState(), showThinking: enabled } });
                 }
                 case "set_agy_mode": {
-                    const mode = validateAgyMode(req.agyMode);
-                    if (!updateAgySettingsKey("agentMode", mode === "default" ? "" : mode, this.d.homeDir)) {
-                        return reply({ ok: false, error: "failed to update agy settings.json" });
-                    }
-                    return reply({ ok: true, agy: { ...this.buildAgyControlState(), mode } });
+                    const res = await applyAgyModeControl({ rawMode: req.agyMode, homeDir: this.d.homeDir });
+                    if (!res.ok)
+                        return reply({ ok: false, error: res.error });
+                    return reply({ ok: true, agy: { ...this.buildAgyControlState(), mode: res.mode } });
                 }
                 case "rename_session": {
-                    const rawName = typeof req.name === "string" ? req.name.replace(/[\r\n\x00-\x1f]/g, " ").trim() : "";
-                    if (!rawName || rawName.length > 120)
-                        return reply({ ok: false, error: "invalid session name" });
-                    const serverClient = this.info.sessionId ? createAgyServerClientFromEnv() : null;
-                    if (serverClient && this.info.sessionId) {
-                        try {
-                            await serverClient.updateConversation(this.info.sessionId, { title: rawName });
-                            return reply({ ok: true, agy: { ...this.buildAgyControlState(), conversationTitle: rawName } });
-                        }
-                        catch {
-                            /* fall back to TUI /rename */
-                        }
-                    }
-                    const sent = await this.deliverAgySlashCommand(`/rename ${rawName}`);
-                    if (!sent)
-                        return reply({ ok: false, error: "failed to deliver /rename command" });
-                    return reply({ ok: true, agy: { ...this.buildAgyControlState(), conversationTitle: rawName } });
+                    const res = await renameAgySessionControl({
+                        sessionId: this.info.sessionId,
+                        rawName: req.name,
+                        fallbackDeliver: (name) => this.deliverAgySlashCommand(`/rename ${name}`),
+                    });
+                    if (!res.ok)
+                        return reply({ ok: false, error: res.error });
+                    return reply({ ok: true, agy: { ...this.buildAgyControlState(), conversationTitle: res.name } });
                 }
                 case "list_sessions": {
-                    const convs = await listAgyConversations({ redactContent: this.d.cfg.redactContent }, 30);
-                    return reply({
-                        ok: true,
-                        agy: this.buildAgyControlState(),
-                        sessions: {
-                            available: true,
-                            canSwitch: false,
-                            items: convs.map((c) => ({
-                                id: c.id,
-                                name: c.title,
-                                modified: c.modifiedAt ? Date.parse(c.modifiedAt.replace(" ", "T")) || 0 : 0,
-                                firstMessage: c.sizeLabel ? `${c.title} (${c.sizeLabel})` : c.title,
-                                project: this.info.cwd || "",
-                                current: c.id === this.info.sessionId,
-                            })),
-                        },
+                    const sessions = await buildAgySessionsPayload({
+                        redactContent: this.d.cfg.redactContent,
+                        cwd: this.info.cwd || "",
+                        currentSessionId: this.info.sessionId,
                     });
+                    return reply({ ok: true, agy: this.buildAgyControlState(), sessions });
                 }
                 case "compact_conversations": {
-                    const ids = Array.isArray(req.conversationIds) ? req.conversationIds : [];
-                    const res = await compactAgyConversations(ids);
+                    const res = await compactAgyConversationsControl(req.conversationIds);
                     return reply({ ok: res.ok, ...(res.error ? { error: res.error } : {}), agy: this.buildAgyControlState() });
                 }
                 default:
@@ -1494,7 +1358,7 @@ export class BridgedAgentSession {
         return run;
     }
     async deliverUserMessage(b) {
-        if (this.disposed)
+        if (this.disposed || this.closing)
             return;
         const sendAck = (disposition, method, error = null) => this.conn.send("user.message.ack", {
             clientMsgId: b.clientMsgId,
@@ -1631,7 +1495,7 @@ export class BridgedAgentSession {
     }
     /** Ask the mobile phone to approve/deny a PreToolUse tool execution in agy. */
     async requestGateApproval(req) {
-        if (this.disposed)
+        if (this.disposed || this.closing)
             return { decision: "ask", reason: "RP: sesión cerrada; confirmar en terminal" };
         if (this.allowed.has(req.key))
             return { decision: "allow" };
@@ -1730,7 +1594,7 @@ export class BridgedAgentSession {
      * immediately when resolved locally in the terminal.
      */
     reconcileAskQuestion() {
-        if (this.disposed || !this.transcriptReader?.getPendingAskQuestion)
+        if (this.disposed || this.closing || !this.transcriptReader?.getPendingAskQuestion)
             return;
         const pending = this.transcriptReader.getPendingAskQuestion();
         if (this.activeAskQuestion && (!pending || pending.key !== this.activeAskQuestion.key)) {
@@ -1789,6 +1653,10 @@ export class BridgedAgentSession {
         const plan = buildAskQuestionKeystrokePlan(spec, answer, questionOffset);
         if (!plan || !this.info.paneId) {
             this.d.onLog?.(`[${this.agentId}] rejected malformed or undeliverable ask_question answer`);
+            if (questionOffset > 0 || !this.info.paneId) {
+                // Earlier batches were already typed into the TUI (or pane is unavailable): never reset back to offset 0.
+                this.handledAskQuestionKeys.add(key);
+            }
             this.activeAskQuestion = null;
             this.broker.ack(prompt.id, false);
             this.broker.close(prompt);
@@ -1889,9 +1757,47 @@ export class BridgedAgentSession {
         this.gitInFlight = p;
         return p;
     }
+    teardownActivity() {
+        this.clearCompacting();
+        this.clearOptimisticWorking();
+        this.clearOrderHelloTimer();
+        this.clearGitRefreshTimer();
+        this.clearAskQuestionPollTimer();
+        this.activeAskQuestion = null;
+        this.deliveringAskQuestionKey = null;
+        if (this.mediaSnapshotTimer)
+            clearTimeout(this.mediaSnapshotTimer);
+        this.mediaSnapshotTimer = null;
+        this.mediaPendingQueue = [];
+        this.mediaQueuedKeys.clear();
+        if (this.reconnectDebounce)
+            clearTimeout(this.reconnectDebounce);
+        this.reconnectDebounce = null;
+        if (this.commandTimer)
+            clearTimeout(this.commandTimer);
+        this.commandTimer = null;
+        if (this.pollTimer)
+            clearTimeout(this.pollTimer);
+        this.pollTimer = null;
+        if (this.watchDebounce)
+            clearTimeout(this.watchDebounce);
+        this.watchDebounce = null;
+        if (this.watcher) {
+            try {
+                this.watcher.close();
+            }
+            catch {
+                /* ignore */
+            }
+            this.watcher = null;
+        }
+        this.broker.shutdown();
+    }
     closeFromHerdr(reason = "pane_closed", graceMs = 250) {
-        if (this.disposed || this.closeTimer)
+        if (this.disposed || this.closing || this.closeTimer)
             return;
+        this.closing = true;
+        this.teardownActivity();
         if (this.startTimer) {
             clearTimeout(this.startTimer);
             this.startTimer = null;
@@ -1912,6 +1818,8 @@ export class BridgedAgentSession {
         }
         else {
             void this.conn.whenConnected(3_000).then((ok) => {
+                if (this.disposed)
+                    return;
                 if (ok)
                     finishClose();
                 else
@@ -1923,47 +1831,24 @@ export class BridgedAgentSession {
         if (this.disposed)
             return;
         this.disposed = true;
-        this.clearCompacting();
-        this.clearOptimisticWorking();
-        this.clearOrderHelloTimer();
-        this.clearGitRefreshTimer();
-        this.clearAskQuestionPollTimer();
-        this.activeAskQuestion = null;
-        this.deliveringAskQuestionKey = null;
+        this.closing = true;
         if (this.closeTimer)
             clearTimeout(this.closeTimer);
         this.closeTimer = null;
-        if (this.mediaSnapshotTimer)
-            clearTimeout(this.mediaSnapshotTimer);
-        this.mediaSnapshotTimer = null;
-        this.mediaPendingQueue = [];
-        this.mediaQueuedKeys.clear();
-        if (this.reconnectDebounce)
-            clearTimeout(this.reconnectDebounce);
-        this.reconnectDebounce = null;
-        if (this.commandTimer)
-            clearTimeout(this.commandTimer);
-        this.commandTimer = null;
         if (this.startTimer)
             clearTimeout(this.startTimer);
         this.startTimer = null;
-        if (this.pollTimer)
-            clearTimeout(this.pollTimer);
-        this.pollTimer = null;
-        if (this.watchDebounce)
-            clearTimeout(this.watchDebounce);
-        this.watchDebounce = null;
-        if (this.watcher) {
+        this.teardownActivity();
+        this.conn.stop();
+        const listeners = this.stopListeners.splice(0, this.stopListeners.length);
+        for (const fn of listeners) {
             try {
-                this.watcher.close();
+                fn();
             }
             catch {
                 /* ignore */
             }
-            this.watcher = null;
         }
-        this.broker.shutdown();
-        this.conn.stop();
     }
 }
 export class HerdrAgentBridge {
@@ -1974,6 +1859,7 @@ export class HerdrAgentBridge {
     closedPanesUntil = new Map();
     persistedSessions = new Map();
     retiringOrphans = new Set();
+    orphanTimers = new Set();
     pollTimer = null;
     eventDebounceTimer = null;
     pollPromise = null;
@@ -2086,6 +1972,31 @@ export class HerdrAgentBridge {
             /* best effort */
         }
     }
+    closeAndTrackSession(session, reason = "pane_closed", fallbackMs = 5_000) {
+        this.retiringOrphans.add(session);
+        let timer = null;
+        const cleanup = () => {
+            this.retiringOrphans.delete(session);
+            if (timer) {
+                clearTimeout(timer);
+                this.orphanTimers.delete(timer);
+                timer = null;
+            }
+        };
+        session.onStopped(cleanup);
+        session.closeFromHerdr(reason);
+        if (!this.retiringOrphans.has(session))
+            return;
+        const t = setTimeout(() => {
+            this.orphanTimers.delete(t);
+            timer = null;
+            session.stop();
+            this.retiringOrphans.delete(session);
+        }, fallbackMs);
+        timer = t;
+        this.orphanTimers.add(t);
+        t.unref?.();
+    }
     /** Immediately close and suppress any bridged session running in `paneId` when closed via rp-host. */
     notifyPaneClosed(paneId) {
         if (!paneId)
@@ -2094,7 +2005,7 @@ export class HerdrAgentBridge {
         let changed = false;
         for (const [key, session] of this.sessionsByKey.entries()) {
             if (session.paneId === paneId) {
-                session.closeFromHerdr("pane_closed");
+                this.closeAndTrackSession(session, "pane_closed");
                 this.sessionsByKey.delete(key);
                 this.missingPolls.delete(key);
                 this.gateCreatedAt.delete(key);
@@ -2176,10 +2087,13 @@ export class HerdrAgentBridge {
         }
         this.unsubscribes = [];
         this.gate.stop();
+        for (const t of this.orphanTimers)
+            clearTimeout(t);
+        this.orphanTimers.clear();
         for (const s of this.sessionsByKey.values())
             s.stop();
         this.sessionsByKey.clear();
-        for (const s of this.retiringOrphans)
+        for (const s of [...this.retiringOrphans])
             s.stop();
         this.retiringOrphans.clear();
         this.missingPolls.clear();
@@ -2216,13 +2130,7 @@ export class HerdrAgentBridge {
             sealer: null,
             retireOnly: true,
         });
-        this.retiringOrphans.add(orphan);
-        orphan.closeFromHerdr("pane_closed");
-        const t = setTimeout(() => {
-            orphan.stop();
-            this.retiringOrphans.delete(orphan);
-        }, 5_000);
-        t.unref?.();
+        this.closeAndTrackSession(orphan, "pane_closed", 5_000);
     }
     disconnectAdapterSessions(adapterName, failures) {
         let disconnected = 0;
@@ -2328,7 +2236,7 @@ export class HerdrAgentBridge {
                             }
                             for (const k of prevSession.allowed.keys())
                                 inheritedAllowed.push(k);
-                            prevSession.closeFromHerdr("pane_closed");
+                            this.closeAndTrackSession(prevSession, "pane_closed");
                             this.sessionsByKey.delete(prevKey);
                             this.missingPolls.delete(prevKey);
                             this.gateCreatedAt.delete(prevKey);
@@ -2375,7 +2283,7 @@ export class HerdrAgentBridge {
                     continue;
                 const misses = (this.missingPolls.get(key) ?? 0) + 1;
                 if (misses >= 2) {
-                    session.closeFromHerdr("pane_closed");
+                    this.closeAndTrackSession(session, "pane_closed");
                     this.sessionsByKey.delete(key);
                     this.missingPolls.delete(key);
                     this.gateCreatedAt.delete(key);
@@ -2422,7 +2330,7 @@ export class HerdrAgentBridge {
             if (session.broker.openCount > 0)
                 continue;
             if (now - createdAt >= idleTtlMs) {
-                session.closeFromHerdr("pane_closed");
+                this.closeAndTrackSession(session, "pane_closed");
                 this.sessionsByKey.delete(key);
                 this.missingPolls.delete(key);
                 this.gateCreatedAt.delete(key);
@@ -2511,7 +2419,9 @@ export class HerdrAgentBridge {
                         }
                     }
                     if (oldestKey) {
-                        this.sessionsByKey.get(oldestKey)?.closeFromHerdr("pane_closed");
+                        const oldestSession = this.sessionsByKey.get(oldestKey);
+                        if (oldestSession)
+                            this.closeAndTrackSession(oldestSession, "pane_closed");
                         this.sessionsByKey.delete(oldestKey);
                         this.missingPolls.delete(oldestKey);
                         this.gateCreatedAt.delete(oldestKey);
@@ -2557,7 +2467,9 @@ export class HerdrAgentBridge {
                         this.notifyPaneClosed(closedPaneId);
                     }
                     const mapKey = this.sessionMapKey(adapter.name, closedKey);
-                    if (this.sessionsByKey.has(mapKey)) {
+                    const existing = this.sessionsByKey.get(mapKey);
+                    if (existing) {
+                        this.closeAndTrackSession(existing, "pane_closed");
                         this.sessionsByKey.delete(mapKey);
                         this.missingPolls.delete(mapKey);
                         this.gateCreatedAt.delete(mapKey);

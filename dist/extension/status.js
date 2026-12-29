@@ -101,6 +101,15 @@ export class StatusTracker {
         this.detail = undefined;
         this.push();
     }
+    /** Transitions to idle on agent_settled while preserving an active error state until the next agent_start. */
+    settle() {
+        this.compacting = false;
+        if (this.base !== "error") {
+            this.base = "idle";
+            this.detail = undefined;
+        }
+        this.push();
+    }
     setCompacting(v) {
         this.compacting = v;
         this.push();

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { realpathNative } from "../shared/path-guard.js";
-import { safeUser } from "../shared/util.js";
+import { atomicWriteFileSync, safeUser } from "../shared/util.js";
 import { run as realRun } from "./runner.js";
 function isVersionedNodePath(nodePath) {
     const normalized = nodePath.replace(/\\/g, "/");
@@ -569,8 +569,7 @@ async function installLinuxService(spec, home, searchEnv, run) {
     };
     const f = systemdUnitPath(home);
     const hadUnit = fs.existsSync(f);
-    fs.mkdirSync(path.dirname(f), { recursive: true });
-    fs.writeFileSync(f, systemdUnit(installedSpec));
+    atomicWriteFileSync(f, systemdUnit(installedSpec), 0o644);
     let warning = "";
     const linger = await checkLinger(undefined, run);
     if (!linger.lingering) {
@@ -617,9 +616,8 @@ async function installDarwinService(spec, home, searchEnv, run) {
     };
     const f = launchdPath(home);
     const hadPlist = fs.existsSync(f);
-    fs.mkdirSync(path.dirname(f), { recursive: true });
     fs.mkdirSync(path.join(home, "Library", "Logs"), { recursive: true });
-    fs.writeFileSync(f, launchdPlist(installedSpec));
+    atomicWriteFileSync(f, launchdPlist(installedSpec), 0o644);
     const domain = launchdDomain();
     if (hadPlist) {
         const bootout = await run("launchctl", ["bootout", `${domain}/${LAUNCHD_LABEL}`]);

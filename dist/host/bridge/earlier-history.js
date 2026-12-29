@@ -5,7 +5,7 @@ import { LIMITS, truncateJsonValue } from "../../extension/forwarder.js";
 import { truncateBytes } from "../../shared/util.js";
 import { extractAgyUserText, normalizeAgyToolCalls, stepTimestampMs, toNonNegInt, } from "./agy-normalize.js";
 import { normalizeClaudeToolUse } from "../claude-transcript.js";
-import { normalizeCodexToolCall } from "../codex-transcript.js";
+import { extractCodexReasoningSummary, isCodexToolOutputError, normalizeCodexToolCall, } from "../codex-transcript.js";
 export const EARLIER_HISTORY_DEFAULT_LIMIT = 50;
 export const EARLIER_HISTORY_MAX_LIMIT = 200;
 export const EARLIER_HISTORY_MAX_BYTES = 180_000;
@@ -62,9 +62,10 @@ function readReverseLineChunk(fd, endOffset) {
         const slice = n === len ? buf : buf.subarray(0, n);
         let firstCompletePos = 0;
         if (start > 0) {
-            const firstNl = slice.indexOf(0x0a);
+            const searchEnd = slice[slice.length - 1] === 0x0a ? slice.length - 1 : slice.length;
+            const firstNl = slice.subarray(0, searchEnd).indexOf(0x0a);
             if (firstNl < 0) {
-                if (windowBytes >= MAX_SINGLE_LINE_BYTES || start === 0) {
+                if (windowBytes >= MAX_SINGLE_LINE_BYTES) {
                     // Giant single line without newline: skip safely to avoid stalling.
                     return { lines: [], nextEndOffset: start, bytesRead: totalRead };
                 }
@@ -399,37 +400,44 @@ function parseClaudeChunkLines(lines, redact) {
             }
             if (!Array.isArray(content))
                 continue;
+            const toolResultBlocks = [];
+            const textBlocks = [];
             for (let bi = 0; bi < content.length; bi++) {
                 const block = content[bi];
                 if (!block || typeof block !== "object")
                     continue;
                 if (block.type === "tool_result") {
                     const toolCallId = typeof block.tool_use_id === "string" ? block.tool_use_id.trim() : "";
-                    if (!toolCallId)
-                        continue;
-                    const at = nextAt(entry.timestamp);
-                    const toolName = toolNames.get(toolCallId) ?? "tool";
-                    const isError = block.is_error === true;
-                    const { text } = truncateBytes(extractClaudeToolResultText(block.content), LIMITS.resultMaxBytes);
-                    const msg = redact
-                        ? { role: "toolResult", toolCallId, toolName, isError }
-                        : { role: "toolResult", toolCallId, toolName, isError, content: [{ type: "text", text }] };
-                    out.push({
-                        byteStart: item.byteStart,
-                        entry: { eid: `claude:${baseId}:tr:${bi}`, kind: "tool_result", at, msg },
-                    });
+                    if (toolCallId)
+                        toolResultBlocks.push({ bi, block, toolCallId });
                 }
                 else if (block.type === "text" && typeof block.text === "string" && !isClaudeCmdNoise(block.text)) {
-                    const at = nextAt(entry.timestamp);
-                    const msg = redact
-                        ? { role: "user", timestamp: at }
-                        : {
-                            role: "user",
-                            timestamp: at,
-                            content: [{ type: "text", text: truncateBytes(block.text.trim(), LIMITS.resultMaxBytes).text }],
-                        };
-                    out.push({ byteStart: item.byteStart, entry: { eid: `claude:${baseId}:txt:${bi}`, kind: "user", at, msg } });
+                    textBlocks.push({ bi, text: block.text });
                 }
+            }
+            for (const { bi, block, toolCallId } of toolResultBlocks) {
+                const at = nextAt(entry.timestamp);
+                const toolName = toolNames.get(toolCallId) ?? "tool";
+                const isError = block.is_error === true;
+                const { text } = truncateBytes(extractClaudeToolResultText(block.content), LIMITS.resultMaxBytes);
+                const msg = redact
+                    ? { role: "toolResult", toolCallId, toolName, isError }
+                    : { role: "toolResult", toolCallId, toolName, isError, content: [{ type: "text", text }] };
+                out.push({
+                    byteStart: item.byteStart,
+                    entry: { eid: `claude:${baseId}:tr:${bi}`, kind: "tool_result", at, msg },
+                });
+            }
+            for (const { bi, text } of textBlocks) {
+                const at = nextAt(entry.timestamp);
+                const msg = redact
+                    ? { role: "user", timestamp: at }
+                    : {
+                        role: "user",
+                        timestamp: at,
+                        content: [{ type: "text", text: truncateBytes(text.trim(), LIMITS.resultMaxBytes).text }],
+                    };
+                out.push({ byteStart: item.byteStart, entry: { eid: `claude:${baseId}:txt:${bi}`, kind: "user", at, msg } });
             }
             continue;
         }
@@ -502,7 +510,7 @@ function extractCodexText(content, role) {
     }
     return parts.join("\n").trim();
 }
-function parseCodexChunkLines(lines, redact, startAtByteZero) {
+function parseCodexChunkLines(lines, redact) {
     const out = [];
     const toolNames = new Map();
     let lastAt = 0;
@@ -531,7 +539,7 @@ function parseCodexChunkLines(lines, redact, startAtByteZero) {
         if (!rec || typeof rec !== "object")
             continue;
         const idx = lineIdx++;
-        const eidBase = startAtByteZero ? `codex:${idx}` : `codex:o${item.byteStart}`;
+        const eidBase = `codex:o${item.byteStart}`;
         const type = rec.type;
         if (!type || type === "session_meta" || type === "world_state" || type === "turn_context")
             continue;
@@ -625,11 +633,24 @@ function parseCodexChunkLines(lines, redact, startAtByteZero) {
                     out.push({ byteStart: item.byteStart, entry: { eid: eidBase, kind: "assistant", at, msg } });
                 }
             }
+            else if (pType === "reasoning") {
+                const summary = extractCodexReasoningSummary(payload.summary);
+                if (!summary || redact)
+                    continue;
+                const at = nextAt(rec.timestamp);
+                const thinking = truncateBytes(summary, LIMITS.thinkingMaxBytes).text;
+                const msg = {
+                    role: "assistant",
+                    timestamp: at,
+                    content: [{ type: "thinking", thinking }],
+                };
+                out.push({ byteStart: item.byteStart, entry: { eid: eidBase, kind: "assistant", at, msg } });
+            }
             else if (pType === "function_call" || pType === "custom_tool_call") {
                 lastUser = null;
                 lastAssistant = null;
                 const at = nextAt(rec.timestamp);
-                const norm = normalizeCodexToolCall(payload, idx);
+                const norm = normalizeCodexToolCall(payload, idx, eidBase);
                 toolNames.set(norm.toolCallId, norm.name);
                 const msg = redact
                     ? { role: "assistant", timestamp: at }
@@ -647,12 +668,21 @@ function parseCodexChunkLines(lines, redact, startAtByteZero) {
                 const rawId = payload.call_id ?? payload.id;
                 const toolCallId = typeof rawId === "string" && rawId.trim() ? rawId.trim() : eidBase;
                 const toolName = toolNames.get(toolCallId) ?? (typeof payload.name === "string" && payload.name.trim() ? payload.name.trim() : "tool");
-                const rawOut = payload.output === undefined || payload.output === null
-                    ? ""
-                    : typeof payload.output === "string"
-                        ? payload.output
-                        : JSON.stringify(payload.output);
-                const isError = payload.is_error === true;
+                let rawOut = "";
+                if (payload.output !== undefined && payload.output !== null) {
+                    if (typeof payload.output === "string") {
+                        rawOut = payload.output;
+                    }
+                    else {
+                        try {
+                            rawOut = JSON.stringify(payload.output);
+                        }
+                        catch {
+                            rawOut = String(payload.output);
+                        }
+                    }
+                }
+                const isError = isCodexToolOutputError(payload, rawOut);
                 const { text } = truncateBytes(rawOut, LIMITS.resultMaxBytes);
                 const msg = redact
                     ? { role: "toolResult", toolCallId, toolName, isError }
@@ -663,15 +693,96 @@ function parseCodexChunkLines(lines, redact, startAtByteZero) {
     }
     return out;
 }
-function parseChunkByFormat(format, lines, redact, startAtByteZero) {
+function parseChunkByFormat(format, lines, redact) {
     switch (format) {
         case "agy":
             return parseAgyChunkLines(lines, redact);
         case "claude":
             return parseClaudeChunkLines(lines, redact);
         case "codex":
-            return parseCodexChunkLines(lines, redact, startAtByteZero);
+            return parseCodexChunkLines(lines, redact);
     }
+}
+function stitchChunksInOrder(prefixChunks, trailingLines) {
+    const out = [];
+    for (let i = prefixChunks.length - 1; i >= 0; i--) {
+        const chunk = prefixChunks[i];
+        for (let j = 0; j < chunk.length; j++) {
+            out.push(chunk[j]);
+        }
+    }
+    for (let j = 0; j < trailingLines.length; j++) {
+        out.push(trailingLines[j]);
+    }
+    return out;
+}
+function hasUnresolvedToolResult(items) {
+    for (const item of items) {
+        if (item.entry.kind !== "tool_result")
+            continue;
+        const msg = item.entry.msg;
+        if (msg && typeof msg === "object" && msg.toolName === "tool") {
+            return true;
+        }
+    }
+    return false;
+}
+function selectEarlierPageFromParsed(available, limit, maxBytes, hasEarlierBytesOnDisk) {
+    const picked = [];
+    let totalBytes = 2; // []
+    let hasMore = false;
+    let cutMidLine = false;
+    let stoppedByBudget = false;
+    let firstPickedIndex = available.length;
+    for (let i = available.length - 1; i >= 0; i--) {
+        const item = available[i];
+        if (picked.length >= limit) {
+            hasMore = true;
+            const oldestPicked = picked[picked.length - 1];
+            if (oldestPicked && item.byteStart === oldestPicked.byteStart) {
+                cutMidLine = true;
+            }
+            stoppedByBudget = true;
+            break;
+        }
+        const serializedBytes = Buffer.byteLength(JSON.stringify(item.entry), "utf8");
+        const extra = serializedBytes + (picked.length > 0 ? 1 : 0);
+        if (totalBytes + extra > maxBytes) {
+            if (picked.length === 0) {
+                const msgBudget = Math.max(512, maxBytes - 512);
+                const bounded = {
+                    ...item.entry,
+                    msg: truncateJsonValue(item.entry.msg, msgBudget).value,
+                };
+                if (totalBytes + Buffer.byteLength(JSON.stringify(bounded), "utf8") <= maxBytes) {
+                    picked.push({ entry: bounded, byteStart: item.byteStart });
+                    firstPickedIndex = i;
+                }
+                if (i > 0 && available[i - 1].byteStart === item.byteStart) {
+                    cutMidLine = true;
+                }
+                if (i > 0 || hasEarlierBytesOnDisk)
+                    hasMore = true;
+            }
+            else {
+                const oldestPicked = picked[picked.length - 1];
+                if (oldestPicked && item.byteStart === oldestPicked.byteStart) {
+                    cutMidLine = true;
+                }
+                hasMore = true;
+            }
+            stoppedByBudget = true;
+            break;
+        }
+        picked.push(item);
+        firstPickedIndex = i;
+        totalBytes += extra;
+    }
+    if (!stoppedByBudget && hasEarlierBytesOnDisk && picked.length > 0) {
+        hasMore = true;
+    }
+    picked.reverse();
+    return { picked, hasMore, cutMidLine, stoppedByBudget, firstPickedIndex };
 }
 /**
  * Stateless reverse-chunk reader over a confined JSONL transcript file.
@@ -703,7 +814,8 @@ export function readEarlierTranscriptPage(opts) {
     }
     try {
         let endOffset = st.size;
-        let tailPrefixEntries = [];
+        let trailingLines = [];
+        let anchorCutoff = { kind: "none" };
         let scannedBytes = 0;
         const offsetMatch = OFFSET_CURSOR_RE.exec(cursor);
         if (offsetMatch) {
@@ -713,15 +825,12 @@ export function readEarlierTranscriptPage(opts) {
                 if (!Number.isSafeInteger(parsed) || parsed < 0) {
                     return { entries: [], historyBefore: null, hasMore: false };
                 }
+                anchorCutoff = { kind: "anchored", byteStart: parsed, anchorEid };
                 if (parsed < st.size) {
                     const single = readSingleLineAt(fd, parsed, st.size);
                     scannedBytes += single.bytesRead;
                     if (single.line) {
-                        const parsedLine = parseChunkByFormat(opts.format, [single.line], opts.redact, parsed === 0);
-                        const matchIdx = parsedLine.findIndex((p) => p.entry.eid === anchorEid);
-                        if (matchIdx >= 0) {
-                            tailPrefixEntries = parsedLine.slice(0, matchIdx);
-                        }
+                        trailingLines = [single.line];
                     }
                 }
                 endOffset = Math.min(parsed, st.size);
@@ -740,11 +849,16 @@ export function readEarlierTranscriptPage(opts) {
             while (scanEnd > 0 && scannedBytes < MAX_REVERSE_SCAN_BYTES) {
                 const chunk = readReverseLineChunk(fd, scanEnd);
                 scannedBytes += chunk.bytesRead;
-                const parsed = parseChunkByFormat(opts.format, chunk.lines, opts.redact, chunk.nextEndOffset === 0);
+                const parsed = parseChunkByFormat(opts.format, chunk.lines, opts.redact);
                 const matchIdx = parsed.findIndex((p) => p.entry.eid === cursor);
                 if (matchIdx >= 0) {
-                    tailPrefixEntries = parsed.slice(0, matchIdx);
+                    trailingLines = chunk.lines;
                     endOffset = chunk.nextEndOffset;
+                    anchorCutoff = {
+                        kind: "eid",
+                        cursorEid: cursor,
+                        fallbackByteStart: parsed[matchIdx].byteStart,
+                    };
                     found = true;
                     break;
                 }
@@ -756,71 +870,87 @@ export function readEarlierTranscriptPage(opts) {
                 return { entries: [], historyBefore: null, hasMore: false };
             }
         }
-        const picked = [];
-        let totalBytes = 2; // []
-        let hasMore = false;
-        let cutMidLine = false;
-        const appendChunkBackward = (items) => {
-            for (let i = items.length - 1; i >= 0; i--) {
-                const item = items[i];
-                if (picked.length >= limit) {
-                    hasMore = true;
-                    const oldestPicked = picked[picked.length - 1];
-                    if (oldestPicked && item.byteStart === oldestPicked.byteStart) {
-                        cutMidLine = true;
-                    }
-                    return true;
-                }
-                const serializedBytes = Buffer.byteLength(JSON.stringify(item.entry), "utf8");
-                const extra = serializedBytes + (picked.length > 0 ? 1 : 0);
-                if (totalBytes + extra > maxBytes) {
-                    if (picked.length === 0) {
-                        const msgBudget = Math.max(512, maxBytes - 512);
-                        const bounded = {
-                            ...item.entry,
-                            msg: truncateJsonValue(item.entry.msg, msgBudget).value,
-                        };
-                        if (totalBytes + Buffer.byteLength(JSON.stringify(bounded), "utf8") <= maxBytes) {
-                            picked.push({ entry: bounded, byteStart: item.byteStart });
-                        }
-                        if (i > 0 && items[i - 1].byteStart === item.byteStart) {
-                            cutMidLine = true;
-                        }
-                        if (i > 0 || endOffset > 0)
-                            hasMore = true;
-                    }
-                    else {
-                        const oldestPicked = picked[picked.length - 1];
-                        if (oldestPicked && item.byteStart === oldestPicked.byteStart) {
-                            cutMidLine = true;
-                        }
-                        hasMore = true;
-                    }
-                    return true;
-                }
-                picked.push(item);
-                totalBytes += extra;
+        const prefixChunks = [];
+        const sliceBeforeAnchor = (parsed) => {
+            if (anchorCutoff.kind === "none")
+                return parsed;
+            if (anchorCutoff.kind === "anchored") {
+                const matchIdx = parsed.findIndex((p) => p.byteStart === anchorCutoff.byteStart && p.entry.eid === anchorCutoff.anchorEid);
+                if (matchIdx >= 0)
+                    return parsed.slice(0, matchIdx);
+                return parsed.filter((p) => p.byteStart < anchorCutoff.byteStart);
             }
-            return false;
+            const matchIdx = parsed.findIndex((p) => p.entry.eid === anchorCutoff.cursorEid);
+            if (matchIdx >= 0)
+                return parsed.slice(0, matchIdx);
+            return parsed.filter((p) => p.byteStart < anchorCutoff.fallbackByteStart);
         };
-        let stoppedByBudget = false;
-        if (tailPrefixEntries.length > 0) {
-            stoppedByBudget = appendChunkBackward(tailPrefixEntries);
+        const evaluateStitched = (cachedSingleChunkParsed) => {
+            const parsed = cachedSingleChunkParsed ??
+                parseChunkByFormat(opts.format, stitchChunksInOrder(prefixChunks, trailingLines), opts.redact);
+            const available = sliceBeforeAnchor(parsed);
+            const selection = selectEarlierPageFromParsed(available, limit, maxBytes, endOffset > 0);
+            return { available, selection };
+        };
+        let estimatedCount = 0;
+        let estimatedBytes = 0;
+        let didToolLookbehind = false;
+        let latestEval = null;
+        if (trailingLines.length > 0) {
+            latestEval = evaluateStitched();
+            estimatedCount = latestEval.available.length;
+            for (const p of latestEval.available) {
+                estimatedBytes += Buffer.byteLength(JSON.stringify(p.entry), "utf8") + 1;
+            }
         }
-        while (!stoppedByBudget && endOffset > 0 && scannedBytes < MAX_REVERSE_SCAN_BYTES) {
-            const chunk = readReverseLineChunk(fd, endOffset);
-            scannedBytes += chunk.bytesRead;
-            const nextEnd = chunk.nextEndOffset;
-            const parsed = parseChunkByFormat(opts.format, chunk.lines, opts.redact, nextEnd === 0);
-            endOffset = nextEnd;
-            stoppedByBudget = appendChunkBackward(parsed);
-            if (!stoppedByBudget && nextEnd === 0)
-                break;
+        const isSatisfied = (ev) => {
+            if (!ev.selection.stoppedByBudget || ev.selection.picked.length === 0)
+                return false;
+            if (endOffset <= 0)
+                return true;
+            if (ev.selection.firstPickedIndex === 0)
+                return false;
+            if (!didToolLookbehind && hasUnresolvedToolResult(ev.selection.picked)) {
+                didToolLookbehind = true;
+                return false;
+            }
+            return true;
+        };
+        if (!(latestEval && isSatisfied(latestEval))) {
+            while (endOffset > 0 && scannedBytes < MAX_REVERSE_SCAN_BYTES) {
+                const chunk = readReverseLineChunk(fd, endOffset);
+                scannedBytes += chunk.bytesRead;
+                const nextEnd = chunk.nextEndOffset;
+                if (nextEnd >= endOffset)
+                    break;
+                endOffset = nextEnd;
+                let chunkEntryCount = 0;
+                let singleChunkParsed;
+                if (chunk.lines.length > 0) {
+                    prefixChunks.push(chunk.lines);
+                    const chunkParsed = parseChunkByFormat(opts.format, chunk.lines, opts.redact);
+                    chunkEntryCount = chunkParsed.length;
+                    if (prefixChunks.length === 1 && trailingLines.length === 0) {
+                        singleChunkParsed = chunkParsed;
+                    }
+                    estimatedCount += chunkParsed.length;
+                    for (const p of chunkParsed) {
+                        estimatedBytes += Buffer.byteLength(JSON.stringify(p.entry), "utf8") + 1;
+                    }
+                }
+                const reachedEnd = endOffset === 0 || scannedBytes >= MAX_REVERSE_SCAN_BYTES;
+                if (reachedEnd || (chunkEntryCount > 0 && (estimatedCount > limit || estimatedBytes > maxBytes))) {
+                    latestEval = evaluateStitched(singleChunkParsed);
+                    if (isSatisfied(latestEval))
+                        break;
+                    estimatedCount = latestEval.available.length;
+                }
+            }
         }
-        if (!stoppedByBudget && endOffset > 0 && picked.length > 0) {
-            hasMore = true;
+        if (!latestEval) {
+            latestEval = evaluateStitched();
         }
-        picked.reverse();
+        const { picked, hasMore, cutMidLine } = latestEval.selection;
         const entries = picked.map((p) => p.entry);
         const oldest = picked[0];
         let historyBefore = null;
@@ -854,7 +984,7 @@ export function readEarlierTranscriptPage(opts) {
     }
 }
 /**
- * Find the byte offset cursor (`off:<byteStart>`) strictly before the last `tailCount`
+ * Find the byte offset cursor (`off:<byteStart>` or anchored `off:<byteStart>:<eid>`) strictly before the last `tailCount`
  * parsed entries in a JSONL transcript. Returns `null` when the file has `<= tailCount`
  * entries or cannot be safely read, preventing EOF-based tail duplication.
  */
@@ -882,28 +1012,51 @@ export function findTranscriptOffsetBeforeTail(opts) {
     try {
         let endOffset = st.size;
         let scannedBytes = 0;
-        let remaining = tailCount;
-        let boundaryOffset = null;
+        let estimatedCount = 0;
+        const prefixChunks = [];
+        let latestParsed = null;
         while (endOffset > 0 && scannedBytes < MAX_REVERSE_SCAN_BYTES) {
             const chunk = readReverseLineChunk(fd, endOffset);
             scannedBytes += chunk.bytesRead;
             const nextEnd = chunk.nextEndOffset;
-            const parsed = parseChunkByFormat(opts.format, chunk.lines, opts.redact, nextEnd === 0);
-            for (let i = parsed.length - 1; i >= 0; i--) {
-                remaining -= 1;
-                if (remaining === 0) {
-                    const boundaryItem = parsed[i];
-                    const hasEarlierInChunk = i > 0;
-                    const hasEarlierInFile = nextEnd > 0;
-                    if ((hasEarlierInChunk || hasEarlierInFile) && boundaryItem.byteStart > 0) {
-                        boundaryOffset = boundaryItem.byteStart;
-                    }
-                    return boundaryOffset !== null ? `off:${boundaryOffset}` : null;
-                }
-            }
-            if (nextEnd >= endOffset || nextEnd === 0)
+            if (nextEnd >= endOffset)
                 break;
             endOffset = nextEnd;
+            let chunkEntryCount = 0;
+            let singleChunkParsed;
+            if (chunk.lines.length > 0) {
+                prefixChunks.push(chunk.lines);
+                const chunkParsed = parseChunkByFormat(opts.format, chunk.lines, opts.redact);
+                chunkEntryCount = chunkParsed.length;
+                if (prefixChunks.length === 1) {
+                    singleChunkParsed = chunkParsed;
+                }
+                estimatedCount += chunkParsed.length;
+            }
+            const reachedEnd = endOffset === 0 || scannedBytes >= MAX_REVERSE_SCAN_BYTES;
+            if (reachedEnd || (chunkEntryCount > 0 && estimatedCount > tailCount)) {
+                const parsed = singleChunkParsed ?? parseChunkByFormat(opts.format, stitchChunksInOrder(prefixChunks, []), opts.redact);
+                latestParsed = parsed;
+                if (parsed.length > tailCount || reachedEnd) {
+                    break;
+                }
+                estimatedCount = parsed.length;
+            }
+        }
+        if (!latestParsed || latestParsed.length < tailCount) {
+            return null;
+        }
+        const boundaryIdx = latestParsed.length - tailCount;
+        const boundaryItem = latestParsed[boundaryIdx];
+        const hasEarlierSibling = boundaryIdx > 0 && latestParsed[boundaryIdx - 1].byteStart === boundaryItem.byteStart;
+        const hasEarlierInChunk = boundaryIdx > 0;
+        const hasEarlierInFile = endOffset > 0;
+        if (hasEarlierSibling && boundaryItem.entry.eid) {
+            const anchored = `off:${boundaryItem.byteStart}:${boundaryItem.entry.eid}`;
+            return Buffer.byteLength(anchored, "utf8") <= MAX_CURSOR_BYTES ? anchored : boundaryItem.entry.eid;
+        }
+        if ((hasEarlierInChunk || hasEarlierInFile) && boundaryItem.byteStart > 0) {
+            return `off:${boundaryItem.byteStart}`;
         }
         return null;
     }

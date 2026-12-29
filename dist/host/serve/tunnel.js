@@ -1,7 +1,24 @@
-import { execFile } from "node:child_process";
 import os from "node:os";
 import { errMsg } from "../../shared/util.js";
+import { run as execRunner } from "../runner.js";
 import { ChildSupervisor } from "./supervisor.js";
+const SCRUBBED_CHILD_ENV_KEYS = ["RP_SERVE_TUNNEL_TOKEN", "ANTIGRAVITY_CSRF_TOKEN", "ENGRAM_HTTP_TOKEN"];
+/** Clone a process env for spawned serve/tunnel children, stripping unrelated parent secrets first. */
+export function sanitizeChildEnv(baseEnv = process.env, extra) {
+    const out = { ...baseEnv };
+    for (const key of SCRUBBED_CHILD_ENV_KEYS) {
+        delete out[key];
+    }
+    if (extra) {
+        for (const [k, v] of Object.entries(extra)) {
+            if (v === undefined)
+                delete out[k];
+            else
+                out[k] = v;
+        }
+    }
+    return out;
+}
 const DEFAULT_TIMEOUT_MS = 60_000;
 const VIRTUAL_IFACE_RE = /^(docker|br-|veth|virbr|cni|flannel|kube|podman|tailscale|utun|tun|tap|wg|lo(?:\d|$)|virtualbox|vboxnet|vmware|vmnet)/i;
 function isRfc1918Ipv4(ip) {
@@ -140,6 +157,7 @@ async function startCloudflared(opts) {
             "--url",
             `http://127.0.0.1:${opts.localPort}`,
         ],
+        env: sanitizeChildEnv(process.env),
         onLog: (line) => {
             opts.onLog(line);
             const parsed = parseCloudflaredUrl(line);
@@ -322,7 +340,7 @@ async function startCloudflareNamed(opts) {
         name: "cloudflared",
         command: prefix[0],
         args: [...prefix.slice(1), "tunnel", "--no-autoupdate", "run"],
-        env: { ...process.env, TUNNEL_TOKEN: token },
+        env: sanitizeChildEnv(process.env, { TUNNEL_TOKEN: token }),
         onLog: (line) => {
             const safe = redactSecret(line, token);
             opts.onLog(safe);
@@ -430,10 +448,9 @@ export async function startTunnel(opts) {
     }
 }
 function defaultRunner(command, args) {
-    return new Promise((resolve) => {
-        execFile(command, args, { timeout: 30_000, windowsHide: true }, (err, stdout, stderr) => {
-            const code = err && typeof err.code === "number" ? Number(err.code) : err ? 1 : 0;
-            resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
-        });
+    return execRunner(command, args, {
+        timeoutMs: 30_000,
+        env: sanitizeChildEnv(process.env),
+        replaceEnv: true,
     });
 }

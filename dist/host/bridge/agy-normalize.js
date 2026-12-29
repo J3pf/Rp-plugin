@@ -489,50 +489,60 @@ export function readFullStepsMap(transcriptPath) {
     }
     return map;
 }
-/** Read newly appended complete JSONL lines from a transcript file since `offset`. */
-export function readTranscriptChunk(filePath, offset, remainder) {
+/** Read newly appended complete JSONL lines from a transcript file since `state.offset`. */
+export function readTranscriptChunk(filePath, state) {
     let stat;
     try {
-        stat = fs.statSync(filePath);
+        stat = fs.lstatSync(filePath);
     }
     catch {
         return null;
     }
-    if (!stat.isFile())
+    if (stat.isSymbolicLink() || !stat.isFile())
         return null;
     let reset = false;
-    let curOffset = offset;
-    let curRemainder = remainder;
-    if (stat.size < curOffset) {
+    let curOffset = state.offset;
+    let curRemainder = state.remainder;
+    if ((state.ino !== undefined && stat.ino !== state.ino) ||
+        (state.dev !== undefined && stat.dev !== state.dev) ||
+        stat.size < curOffset) {
         reset = true;
         curOffset = 0;
-        curRemainder = "";
+        curRemainder = Buffer.alloc(0);
     }
     let midLineSeek = false;
     if (curOffset === 0 && stat.size > AGY_TAIL_WINDOW_BYTES) {
         curOffset = stat.size - AGY_TAIL_WINDOW_BYTES;
-        curRemainder = "";
+        curRemainder = Buffer.alloc(0);
         midLineSeek = true;
     }
     else if (stat.size - curOffset > MAX_POLL_DELTA_BYTES) {
         curOffset = stat.size - MAX_POLL_DELTA_BYTES;
-        curRemainder = "";
+        curRemainder = Buffer.alloc(0);
         midLineSeek = true;
     }
     const deltaBytes = stat.size - curOffset;
     if (deltaBytes <= 0) {
-        return { reset, nextOffset: curOffset, nextRemainder: curRemainder, lines: [], lineByteStarts: [], skippedLeadingBytes: midLineSeek };
+        return {
+            reset,
+            nextOffset: curOffset,
+            nextRemainder: curRemainder,
+            ino: stat.ino,
+            dev: stat.dev,
+            lines: [],
+            lineByteStarts: [],
+            skippedLeadingBytes: midLineSeek,
+        };
     }
     const readStartOffset = curOffset;
-    const remainderBytes = Buffer.byteLength(curRemainder, "utf8");
-    let chunk = "";
+    let rawBuf;
     try {
         const fd = fs.openSync(filePath, "r");
         try {
             const buf = Buffer.allocUnsafe(deltaBytes);
             const bytesRead = fs.readSync(fd, buf, 0, deltaBytes, curOffset);
             curOffset += bytesRead;
-            chunk = curRemainder + buf.subarray(0, bytesRead).toString("utf8");
+            rawBuf = bytesRead === deltaBytes ? buf : buf.subarray(0, bytesRead);
         }
         finally {
             fs.closeSync(fd);
@@ -541,23 +551,49 @@ export function readTranscriptChunk(filePath, offset, remainder) {
     catch {
         return null;
     }
-    const rawParts = chunk.split("\n");
-    let nextRemainder = rawParts.pop() ?? "";
-    if (Buffer.byteLength(nextRemainder, "utf8") > MAX_REMAINDER_BYTES) {
-        nextRemainder = "";
-    }
+    const combined = curRemainder.length > 0 ? Buffer.concat([curRemainder, rawBuf]) : rawBuf;
+    const baseByteOffset = Math.max(0, readStartOffset - curRemainder.length);
+    const lines = [];
     const lineByteStarts = [];
-    let cursorByte = Math.max(0, readStartOffset - remainderBytes);
-    for (const part of rawParts) {
-        lineByteStarts.push(cursorByte);
-        cursorByte += Buffer.byteLength(part, "utf8") + 1;
+    let pos = 0;
+    let droppedFirstPartial = false;
+    while (pos < combined.length) {
+        const nl = combined.indexOf(0x0a, pos);
+        if (nl < 0)
+            break;
+        if (midLineSeek && !droppedFirstPartial) {
+            droppedFirstPartial = true;
+        }
+        else {
+            const lineEnd = nl > pos && combined[nl - 1] === 0x0d ? nl - 1 : nl;
+            lines.push(combined.subarray(pos, lineEnd).toString("utf8"));
+            lineByteStarts.push(baseByteOffset + pos);
+        }
+        pos = nl + 1;
     }
-    const lines = rawParts;
-    if (midLineSeek && lines.length > 0) {
-        lines.shift();
-        lineByteStarts.shift();
+    let nextRemainder;
+    if (pos < combined.length) {
+        const remLen = combined.length - pos;
+        if ((midLineSeek && !droppedFirstPartial) || remLen > MAX_REMAINDER_BYTES) {
+            nextRemainder = Buffer.alloc(0);
+        }
+        else {
+            nextRemainder = Buffer.from(combined.subarray(pos));
+        }
     }
-    return { reset, nextOffset: curOffset, nextRemainder, lines, lineByteStarts, skippedLeadingBytes: midLineSeek };
+    else {
+        nextRemainder = Buffer.alloc(0);
+    }
+    return {
+        reset,
+        nextOffset: curOffset,
+        nextRemainder,
+        ino: stat.ino,
+        dev: stat.dev,
+        lines,
+        lineByteStarts,
+        skippedLeadingBytes: midLineSeek,
+    };
 }
 function extractSpawnedRef(obj, out) {
     if (!obj || typeof obj !== "object")

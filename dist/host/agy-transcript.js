@@ -73,7 +73,9 @@ export class AgyTranscriptReader {
     redact;
     resolveModel;
     offset = 0;
-    remainder = "";
+    remainder = Buffer.alloc(0);
+    fileIno;
+    fileDev;
     lastStepIndex = -1;
     pendingTools = [];
     entries = [];
@@ -378,7 +380,12 @@ export class AgyTranscriptReader {
     /** Read any newly appended lines from transcript.jsonl and active child transcripts, converting them into live events. */
     pollNewEvents() {
         const liveEvents = [];
-        const chunk = readTranscriptChunk(this.transcriptPath, this.offset, this.remainder);
+        const chunk = readTranscriptChunk(this.transcriptPath, {
+            offset: this.offset,
+            remainder: this.remainder,
+            ino: this.fileIno,
+            dev: this.fileDev,
+        });
         if (chunk) {
             if (chunk.reset) {
                 this.lastStepIndex = -1;
@@ -393,6 +400,7 @@ export class AgyTranscriptReader {
                 this.bgTasks.clear();
                 this.todos = [];
                 this.activeSchedule = null;
+                this.lastTopic = null;
                 this.lastModel = null;
                 this.lastContextUsage = null;
                 this.fullStepsCache = null;
@@ -402,6 +410,8 @@ export class AgyTranscriptReader {
             }
             this.offset = chunk.nextOffset;
             this.remainder = chunk.nextRemainder;
+            this.fileIno = chunk.ino;
+            this.fileDev = chunk.dev;
             if (chunk.lines.length > 0) {
                 let fullStepsMap;
                 for (let li = 0; li < chunk.lines.length; li++) {
@@ -657,6 +667,7 @@ export class AgyTranscriptReader {
         if (st && !st.isSymbolicLink() && st.isFile()) {
             const unchangedVerified = cursor.verifiedIno !== undefined &&
                 st.ino === cursor.verifiedIno &&
+                (cursor.fileDev === undefined || st.dev === cursor.fileDev) &&
                 st.mtimeMs === cursor.verifiedMtimeMs &&
                 st.size === cursor.verifiedSize &&
                 st.size === cursor.offset;
@@ -666,7 +677,12 @@ export class AgyTranscriptReader {
                     cursor.verifiedMtimeMs = st.mtimeMs;
                     cursor.verifiedSize = st.size;
                     cursor.lastActivityAt = Math.max(cursor.lastActivityAt, st.mtimeMs);
-                    chunk = readTranscriptChunk(cursor.transcriptPath, cursor.offset, cursor.remainder);
+                    chunk = readTranscriptChunk(cursor.transcriptPath, {
+                        offset: cursor.offset,
+                        remainder: cursor.remainder,
+                        ino: cursor.fileIno,
+                        dev: cursor.fileDev,
+                    });
                 }
                 else {
                     cursor.verifiedIno = undefined;
@@ -687,6 +703,8 @@ export class AgyTranscriptReader {
             }
             cursor.offset = chunk.nextOffset;
             cursor.remainder = chunk.nextRemainder;
+            cursor.fileIno = chunk.ino;
+            cursor.fileDev = chunk.dev;
             for (const rawLine of chunk.lines) {
                 const line = rawLine.trim();
                 if (!line.startsWith("{"))
@@ -1301,7 +1319,7 @@ export class AgyTranscriptReader {
                             convId: ref.conversationId,
                             transcriptPath: childPath,
                             offset: 0,
-                            remainder: "",
+                            remainder: Buffer.alloc(0),
                             lastStepIndex: -1,
                             tools: [],
                             toolCalls: 0,

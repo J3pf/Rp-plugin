@@ -5,6 +5,7 @@ import http from "node:http";
 import https from "node:https";
 import path from "node:path";
 import { getProxyAgent, toHttpUrl } from "../shared/http.js";
+import { assertAgyArtifactWorkspaceInRoots } from "./files.js";
 import { HostError, MAX_EXPORT_FILE_BYTES, resolveExportableAgyArtifact, resolveFileWithinRoots, resolveWithinRoots, } from "./validate.js";
 function sanitizeHeaderFilename(name) {
     return name.replace(/[\r\n"\\]/g, "_").slice(0, 200) || "file";
@@ -200,6 +201,7 @@ export async function exportHostFile(opts) {
     }
     catch (err) {
         if (err instanceof HostError && err.code === "bad_request" && typeof opts.path === "string" && path.isAbsolute(opts.path)) {
+            assertAgyArtifactWorkspaceInRoots(opts.cfg, opts.path, opts.homeDir);
             resolved = resolveExportableAgyArtifact(opts.path, maxBytes, opts.homeDir);
         }
         else {

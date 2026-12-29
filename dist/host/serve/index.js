@@ -3,7 +3,8 @@ import path from "node:path";
 import { configDir, expandHome } from "../../shared/platform.js";
 import { errMsg } from "../../shared/util.js";
 import { buildRelayConfig, pickFreePort, resolveRelayCommand, startRelayProcess, waitForHealth, writeRelayConfig, } from "./relay.js";
-import { startTunnel } from "./tunnel.js";
+import { sanitizeChildEnv, startTunnel } from "./tunnel.js";
+export { sanitizeChildEnv };
 export const TUNNEL_PROVIDERS = [
     "cloudflared",
     "cloudflare-named",
@@ -169,7 +170,7 @@ export async function startServe(o) {
                             onFatal: handleFatal,
                             signal: stopController.signal,
                             timeoutMs: o.healthTimeoutMs,
-                            env: { ...process.env, RP_SERVE_CHILD: "1" },
+                            env: sanitizeChildEnv(process.env, { RP_SERVE_CHILD: "1" }),
                         });
                         if (stopped) {
                             await next.stop();
@@ -225,7 +226,7 @@ export async function startServe(o) {
                 onFatal: handleFatal,
                 signal: bootSignal,
                 timeoutMs: o.healthTimeoutMs,
-                env: { ...process.env, RP_SERVE_CHILD: "1" },
+                env: sanitizeChildEnv(process.env, { RP_SERVE_CHILD: "1" }),
             });
         })();
         reloadChain = bootPromise.catch(() => { });
