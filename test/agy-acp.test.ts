@@ -340,6 +340,9 @@ describe("Phase 5: Hybrid agy acp JSON-RPC backend", () => {
     const fakeSealer: any = {
       caps: ["e2e:enc1"],
       awaitDirectory: () => false,
+      issues: () => [],
+      pins: () => [],
+      devices: () => updatedDevices,
       updateDevices(devs: any[]) {
         updatedDevices.push(...devs);
       },

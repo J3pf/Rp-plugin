@@ -200,7 +200,8 @@ describe("gentle-shell-server host bridge", () => {
     expect(det.ok).toBe(true);
     expect(det.details).toMatchObject({ asked: "Fix the build", said: "All tests pass now.", subagent: { id: "sub-9" } });
     expect(mock.sent[0]).toEqual({ type: "hello", version: 1 });
-    expect(mock.sent[1]).toMatchObject({
+    expect(mock.sent[1]).toEqual({ type: "list" });
+    expect(mock.sent[2]).toMatchObject({
       type: "request",
       session: "s-idle",
       command: { type: "get_session_details", subagent: "sub-9" },
@@ -422,12 +423,16 @@ describe("gentle-shell-server host bridge", () => {
       }
     });
 
-    await expect(
-      handleHostGentleSessions(
-        { machineId: "m1", action: "restart_if_idle", sessionId: "s-busy" },
-        { cfg, spawnStdio: errMock.spawnStdio },
-      ),
-    ).rejects.toThrow("session is busy");
+    const busyRes = await handleHostGentleSessions(
+      { machineId: "m1", action: "restart_if_idle", sessionId: "s-busy" },
+      { cfg, spawnStdio: errMock.spawnStdio },
+    );
+    expect(busyRes).toEqual({
+      available: true,
+      ok: false,
+      action: "restart_if_idle",
+      error: "session is busy",
+    });
 
     // Case 2: server emits an extra unsolicited `sessions` frame right after `list`, then responds asynchronously to `restart`.
     let restartAckSent = false;
