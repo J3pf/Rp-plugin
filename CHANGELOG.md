@@ -5,6 +5,15 @@ All notable changes to `@j3pf/pi-rp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.1] - 2027-01-01
+
+Correcciones de seguimiento de transcripciones y cambio de conversación en `rp-host`.
+
+### Fixed
+- **Conversaciones AGY promovidas desde subagentes (`agy-paths.ts`, `herdr-bridge.ts`)**: preserva el `sessionId` explícito cuando un panel de terminal ejecuta `agy --conversation <id>`, detecta y memoriza conversaciones que reciben `USER_INPUT` interactivo (ventana de `512 KiB`) para no desviarlas de vuelta a la conversación padre anterior, y enruta hooks `Stop` / aprobaciones de gate a la sesión activa más cercana en la cadena de ancestros.
+- **Desajuste de transcript AGY y rotación de `epoch` (`herdr-bridge.ts`)**: `isTranscriptReaderMismatched()` ahora valida también la ruta resuelta de AGY, y `syncTranscriptReader()` rota `epoch`, reinicia `seq` y re-anuncia `agent.hello` al cambiar de archivo de transcript en el mismo panel para evitar mezclar historial previo.
+- **Invalidación de caché de sesiones Claude sin `sessionId` (`external-metadata.ts`)**: `findClaudeProjectJsonl()` verifica `dirMtimeMs` de la carpeta del proyecto para detectar inmediatamente archivos `.jsonl` nuevos creados tras `/clear` o `/new`.
+
 ## [0.12.0] - 2026-12-29
 
 Integración completa de **AGY v1.6.4+** (backend `acp` opt-in, catálogo/artefactos Brain, hooks con firma HMAC `overwrite` y telemetría `agy-statusline`/`piquota`), **Gentle Shell v0.1.39+** (`hello` v1 stdio con `hold` acotado por TTL, `restart_if_idle` y **Perfiles v2**), paginadores stateless de historial pre-compactación (`agent.history.earlier`), `PromptContext` sellado E2E y endurecimiento completo **4R**.
