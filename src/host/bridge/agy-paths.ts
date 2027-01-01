@@ -7,7 +7,40 @@ import { isInside } from "../validate.ts";
 
 export const AGY_TAIL_WINDOW_BYTES = 512 * 1024;
 const AGY_HEAD_INSPECT_BYTES = 16 * 1024;
+const AGY_INTERACTIVE_TAIL_INSPECT_BYTES = AGY_TAIL_WINDOW_BYTES;
 const AGY_PARENT_SENDER_RE = /\[Message\]\s+timestamp=\S+\s+sender=([A-Za-z0-9_.:-]+)/;
+const AGY_EXPLICIT_CONV_RE = /--conversation(?:=|\s+)([A-Za-z0-9_-]{8,128})/i;
+
+/** Returns true when a terminal pane title/cmdline explicitly targets `conversationId` via `--conversation`. */
+export function hasExplicitAgyConversationArg(
+  title: string | null | undefined,
+  conversationId: string | null | undefined,
+): boolean {
+  if (!title || !conversationId) return false;
+  const m = AGY_EXPLICIT_CONV_RE.exec(title);
+  return Boolean(m?.[1] && m[1].toLowerCase() === conversationId.toLowerCase());
+}
+
+function hasInteractiveUserInputInTail(transcriptPath: string): boolean {
+  const tail = readTailBuffer(transcriptPath, AGY_INTERACTIVE_TAIL_INSPECT_BYTES);
+  if (!tail) return false;
+  const text = tail.buf.toString("utf8");
+  const lines = text.split("\n");
+  const startIdx = tail.start > 0 ? 1 : 0;
+  for (let i = startIdx; i < lines.length; i++) {
+    const trimmed = lines[i]?.trim();
+    if (!trimmed || !trimmed.startsWith("{")) continue;
+    try {
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      if (obj.type === "USER_INPUT" || obj.source === "USER") {
+        return true;
+      }
+    } catch {
+      /* ignore malformed/partial line */
+    }
+  }
+  return false;
+}
 
 interface AgyParentCacheEntry {
   mtimeMs: number;
@@ -16,6 +49,8 @@ interface AgyParentCacheEntry {
 }
 
 const agyParentCache = new LruMap<string, AgyParentCacheEntry>(256);
+/** Once a transcript is observed with interactive USER_INPUT, remember it even if >512 KiB of tool calls follow. */
+const agyInteractiveTranscripts = new LruMap<string, true>(256);
 
 export const MODEL_CHANGE_RE = /changed setting `Model Selection` from [^\n]+? to ([^\n<]+?)\.(?:\s|$)/i;
 
@@ -65,6 +100,9 @@ export function resolveAgyParentConversationId(conversationId: string, home = os
     return null;
   }
   if (!st.isFile() || st.size <= 0) return null;
+  if (agyInteractiveTranscripts.get(transcriptPath)) {
+    return null;
+  }
   const cached = agyParentCache.get(transcriptPath);
   if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
     return cached.parentId;
@@ -121,8 +159,31 @@ export function resolveAgyParentConversationId(conversationId: string, home = os
     }
   }
 
+  if (parentId && hasInteractiveUserInputInTail(transcriptPath)) {
+    agyInteractiveTranscripts.set(transcriptPath, true);
+    parentId = null;
+  }
+
   agyParentCache.set(transcriptPath, { mtimeMs: st.mtimeMs, size: st.size, parentId });
   return parentId;
+}
+
+/**
+ * Returns the conversation lineage starting from `conversationId` up through verified parent conversations
+ * (e.g. `[child, parent, root]`), bounded against cycles.
+ */
+export function resolveAgyConversationLineage(conversationId: string, home = os.homedir()): string[] {
+  const chain: string[] = [conversationId];
+  let current = conversationId;
+  const visited = new Set<string>([current]);
+  for (let depth = 0; depth < 8; depth++) {
+    const parent = resolveAgyParentConversationId(current, home);
+    if (!parent || visited.has(parent)) break;
+    visited.add(parent);
+    chain.push(parent);
+    current = parent;
+  }
+  return chain;
 }
 
 /**
@@ -130,15 +191,8 @@ export function resolveAgyParentConversationId(conversationId: string, home = os
  * Returns `conversationId` unchanged for root conversations or when parent cannot be verified.
  */
 export function resolveAgyRootConversationId(conversationId: string, home = os.homedir()): string {
-  let current = conversationId;
-  const visited = new Set<string>([current]);
-  for (let depth = 0; depth < 8; depth++) {
-    const parent = resolveAgyParentConversationId(current, home);
-    if (!parent || visited.has(parent)) break;
-    visited.add(parent);
-    current = parent;
-  }
-  return current;
+  const lineage = resolveAgyConversationLineage(conversationId, home);
+  return lineage[lineage.length - 1] ?? conversationId;
 }
 
 /** Infer the user home directory from a canonical agy transcript path, falling back to `os.homedir()`. */

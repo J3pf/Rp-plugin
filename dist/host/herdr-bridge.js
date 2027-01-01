@@ -21,7 +21,7 @@ import { AgyTranscriptReader, resolveAgyTranscriptPath } from "./agy-transcript.
 import { applyAgyModeControl, buildAgyModelsPayload, buildAgySessionsPayload, compactAgyConversationsControl, renameAgySessionControl, } from "./bridge/agy-control-helpers.js";
 import { parseOsc94Progress } from "./bridge/agy-normalize.js";
 import { inferAgyModelProvider, readAgyStatuslineTelemetry } from "./bridge/agy-statusline.js";
-import { resolveAgyRootConversationId } from "./bridge/agy-paths.js";
+import { hasExplicitAgyConversationArg, resolveAgyConversationLineage, resolveAgyRootConversationId, } from "./bridge/agy-paths.js";
 import { ClaudeTranscriptReader } from "./claude-transcript.js";
 import { CodexTranscriptReader } from "./codex-transcript.js";
 import { readGitHeadAndDirty } from "./git.js";
@@ -48,7 +48,10 @@ export class BridgedAgentSession {
     info;
     d;
     instance = newId();
-    epoch = newId();
+    _epoch = newId();
+    get epoch() {
+        return this._epoch;
+    }
     sessionKey;
     adapter;
     adapterName;
@@ -215,8 +218,10 @@ export class BridgedAgentSession {
         const home = this.d.homeDir ?? os.homedir();
         if (info.agent === "agy" && info.sessionId) {
             try {
-                const rootId = resolveAgyRootConversationId(info.sessionId, home);
-                return resolveAgyTranscriptPath(rootId, home);
+                const targetId = hasExplicitAgyConversationArg(info.title, info.sessionId)
+                    ? info.sessionId
+                    : resolveAgyRootConversationId(info.sessionId, home);
+                return resolveAgyTranscriptPath(targetId, home);
             }
             catch {
                 return null;
@@ -266,6 +271,10 @@ export class BridgedAgentSession {
         const sid = this.info.sessionId;
         if (!sid)
             return true;
+        if (this.info.agent === "agy") {
+            const expected = this.resolveTranscriptPathForInfo(this.info);
+            return expected !== null && this.transcriptReader.transcriptPath !== expected;
+        }
         const base = path.basename(this.transcriptReader.transcriptPath);
         if (this.info.agent === "claude")
             return base !== `${sid}.jsonl`;
@@ -284,11 +293,19 @@ export class BridgedAgentSession {
         const reader = this.createTranscriptReaderForInfo(info);
         if (!reader)
             return false;
+        const switchingFiles = this.transcriptReader !== null;
         this.resetTranscriptWatcher();
         this.externalContextUsage = null;
         this.transcriptReader = reader;
         this.setupFileWatcher();
+        if (switchingFiles) {
+            this._epoch = newId();
+            this.seq = 0;
+        }
         if (this.conn.connected && this.initialSnapshotSent) {
+            if (switchingFiles) {
+                this.conn.sendDirect("agent.hello", this.makeHello());
+            }
             this.sendSnapshot(false, true);
         }
         return true;
@@ -2200,7 +2217,10 @@ export class HerdrAgentBridge {
                 });
                 const sorted = adapter.sortAgents ? adapter.sortAgents(filtered) : filtered;
                 for (const rawItem of sorted) {
-                    const item = rawItem.agent === "agy" && rawItem.sessionId
+                    const keepExplicit = rawItem.agent === "agy" &&
+                        rawItem.sessionId != null &&
+                        hasExplicitAgyConversationArg(rawItem.title, rawItem.sessionId);
+                    const item = rawItem.agent === "agy" && rawItem.sessionId && !keepExplicit
                         ? { ...rawItem, sessionId: resolveAgyRootConversationId(rawItem.sessionId, this.o.homeDir) }
                         : rawItem;
                     discoveredEntries.push({ adapter, item });
@@ -2339,6 +2359,24 @@ export class HerdrAgentBridge {
             }
         }
     }
+    findActiveSessionByConversationLineage(conversationId, agent = "agy") {
+        const candidates = agent === "claude"
+            ? [conversationId]
+            : resolveAgyConversationLineage(conversationId, this.o.homeDir);
+        for (const candidateId of candidates) {
+            const rawKey = sanitizeIdPart(candidateId);
+            const direct = this.sessionsByKey.get(rawKey);
+            if (direct)
+                return { session: direct, matchedKey: rawKey };
+            for (const adapter of this.adapters) {
+                const mapKey = this.sessionMapKey(adapter.name, rawKey);
+                const mapped = this.sessionsByKey.get(mapKey);
+                if (mapped)
+                    return { session: mapped, matchedKey: mapKey };
+            }
+        }
+        return null;
+    }
     handleGateLifecycleEvent(ev) {
         if (this.stopped)
             return;
@@ -2347,18 +2385,7 @@ export class HerdrAgentBridge {
             return;
         }
         if (ev.hookEvent === "Stop") {
-            const rootConvId = resolveAgyRootConversationId(ev.conversationId, this.o.homeDir);
-            const rawKey = sanitizeIdPart(rootConvId);
-            let session = this.sessionsByKey.get(rawKey);
-            if (!session) {
-                for (const adapter of this.adapters) {
-                    const candidate = this.sessionsByKey.get(this.sessionMapKey(adapter.name, rawKey));
-                    if (candidate) {
-                        session = candidate;
-                        break;
-                    }
-                }
-            }
+            let session = this.findActiveSessionByConversationLineage(ev.conversationId, "agy")?.session;
             if (!session && ev.paneId) {
                 for (const existing of this.sessionsByKey.values()) {
                     if (existing.paneId === ev.paneId) {
@@ -2377,21 +2404,11 @@ export class HerdrAgentBridge {
     }
     async handleGateApprovalRequest(req, signal) {
         const { paneId, command } = req;
+        const matched = this.findActiveSessionByConversationLineage(req.conversationId, req.agent === "claude" ? "claude" : "agy");
         const conversationId = req.agent === "claude" ? req.conversationId : resolveAgyRootConversationId(req.conversationId, this.o.homeDir);
         const rawKey = sanitizeIdPart(conversationId);
-        let session = this.sessionsByKey.get(rawKey);
-        let matchedKey = session ? rawKey : null;
-        if (!session) {
-            for (const adapter of this.adapters) {
-                const mapKey = this.sessionMapKey(adapter.name, rawKey);
-                const candidate = this.sessionsByKey.get(mapKey);
-                if (candidate) {
-                    session = candidate;
-                    matchedKey = mapKey;
-                    break;
-                }
-            }
-        }
+        let session = matched?.session;
+        let matchedKey = matched?.matchedKey ?? null;
         if (!session && paneId) {
             for (const [mapKey, existing] of this.sessionsByKey.entries()) {
                 if (existing.paneId === paneId) {

@@ -19,7 +19,12 @@ import { MAX_PENDING_TOOLS } from "../src/host/bridge/transcript-reader.ts";
 import { RexBackend } from "../src/host/backends/rex.ts";
 import { TmuxBackend } from "../src/host/backends/tmux.ts";
 import { installAgyHooks, isBypassPermissionsActive, runAgyHook } from "../src/host/bridge/agy-hooks.ts";
-import { resolveAgyParentConversationId, resolveAgyRootConversationId } from "../src/host/bridge/agy-paths.ts";
+import {
+  hasExplicitAgyConversationArg,
+  resolveAgyConversationLineage,
+  resolveAgyParentConversationId,
+  resolveAgyRootConversationId,
+} from "../src/host/bridge/agy-paths.ts";
 import { runClaudeHook } from "../src/host/bridge/claude-hooks.ts";
 import { addRoot, loadHostConfig, writeDefaultHostConfig } from "../src/host/config.ts";
 import { gitDiff } from "../src/host/git.ts";
@@ -1279,5 +1284,82 @@ describe("4R hardening — Direct Mode, Config, Security & Host Resilience", () 
     expect(resolveAgyRootConversationId(rootId, home)).toBe(rootId);
     expect(resolveAgyRootConversationId(childId, home)).toBe(rootId);
     expect(resolveAgyRootConversationId(grandChildId, home)).toBe(rootId);
+    expect(resolveAgyConversationLineage(grandChildId, home)).toEqual([grandChildId, childId, rootId]);
+  });
+
+  it("does not hijack a subagent conversation back to its parent once resumed interactively or targeted via --conversation", () => {
+    const home = mkTmp("rp-agy-promoted-");
+    const writeTranscript = (convId: string, lines: Record<string, unknown>[]) => {
+      const p = path.join(home, ".gemini", "antigravity-cli", "brain", convId, ".system_generated", "logs", "transcript.jsonl");
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+    };
+
+    const parentId = "f901e63e-daf9-43d7-86b3-2e5869309ca0";
+    const promotedId = "010bdb83-3291-4362-bbf7-80b6b90bc631";
+    const nestedChildId = "99999999-3291-4362-bbf7-80b6b90bc631";
+
+    writeTranscript(parentId, [
+      { step_index: 0, source: "USER", type: "USER_INPUT", content: "Original root" },
+    ]);
+    writeTranscript(promotedId, [
+      {
+        step_index: 0,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        content: `[Message] timestamp=2026-12-31T15:04:51Z sender=${parentId} content=Subagent task`,
+      },
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", content: "Subagent finished" },
+      { step_index: 424, source: "USER", type: "USER_INPUT", content: "en qué vamos" },
+    ]);
+    writeTranscript(nestedChildId, [
+      {
+        step_index: 0,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        content: `[Message] timestamp=2026-12-31T16:00:00Z sender=${promotedId} content=Nested task`,
+      },
+    ]);
+
+    expect(resolveAgyParentConversationId(promotedId, home)).toBeNull();
+    expect(resolveAgyRootConversationId(promotedId, home)).toBe(promotedId);
+    expect(resolveAgyConversationLineage(nestedChildId, home)).toEqual([nestedChildId, promotedId]);
+
+    // Once observed as interactive, appending >512 KiB of tool output must NOT revert it to parentId.
+    const promotedPath = path.join(
+      home,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      promotedId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+    const bigToolOutput = JSON.stringify({
+      step_index: 425,
+      source: "SYSTEM",
+      type: "TOOL_RESPONSE",
+      content: "x".repeat(600 * 1024),
+    });
+    fs.appendFileSync(promotedPath, `${bigToolOutput}\n`);
+    expect(resolveAgyParentConversationId(promotedId, home)).toBeNull();
+    expect(resolveAgyRootConversationId(promotedId, home)).toBe(promotedId);
+    expect(
+      hasExplicitAgyConversationArg(
+        `/mnt/datos-ssd/FREELANCE/CliniFlow: agy --conversation ${promotedId} - agy`,
+        promotedId,
+      ),
+    ).toBe(true);
+    expect(
+      hasExplicitAgyConversationArg(
+        `/mnt/datos-ssd/FREELANCE/CliniFlow: agy --conversation=${promotedId}`,
+        promotedId,
+      ),
+    ).toBe(true);
+    expect(hasExplicitAgyConversationArg("/mnt/datos-ssd/FREELANCE/CliniFlow: agy", promotedId)).toBe(false);
+    expect(
+      hasExplicitAgyConversationArg(`/mnt/datos-ssd/FREELANCE/CliniFlow: agy --conversation ${parentId}`, promotedId),
+    ).toBe(false);
   });
 });

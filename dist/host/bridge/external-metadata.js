@@ -119,15 +119,16 @@ export function findClaudeProjectJsonl(cwd, sessionId, home) {
             return null;
         }
         if (cached && now - cached.checkedAt < EXTERNAL_DIR_SCAN_TTL_MS) {
-            if (cached.filePath !== null) {
-                if (statFileMeta(cached.filePath))
-                    return cached.filePath;
-            }
-            else {
-                const dirSt = fs.statSync(projDir, { throwIfNoEntry: false });
-                const curDirMtime = dirSt?.isDirectory() ? dirSt.mtimeMs : null;
-                if (curDirMtime === cached.dirMtimeMs)
+            const dirSt = fs.statSync(projDir, { throwIfNoEntry: false });
+            const curDirMtime = dirSt?.isDirectory() ? dirSt.mtimeMs : null;
+            if (curDirMtime === cached.dirMtimeMs) {
+                if (cached.filePath !== null) {
+                    if (statFileMeta(cached.filePath))
+                        return cached.filePath;
+                }
+                else {
                     return null;
+                }
             }
         }
         const dirSt = fs.statSync(projDir, { throwIfNoEntry: false });
