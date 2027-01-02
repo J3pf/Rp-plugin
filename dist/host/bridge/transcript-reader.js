@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { IMAGE_MIMES, lookupInboxBlobMeta, parseMobileAttachmentPaths } from "../../extension/attachments.js";
+import { truncateJsonValue } from "../../extension/forwarder.js";
 import { MAX_SNAPSHOT_BYTES, SNAPSHOT_LIMIT } from "../../extension/snapshot.js";
 import { extractLocalImagePathsFromMarkdown } from "../../shared/media-upload.js";
 import { truncateBytes } from "../../shared/util.js";
@@ -31,11 +32,40 @@ export function buildBoundedTranscriptSnapshot(entries, maxEntries = SNAPSHOT_LI
     let truncated = false;
     const recentThreshold = Math.max(0, entries.length - 12);
     for (let i = entries.length - 1; i >= 0; i--) {
-        const entry = compactSnapshotEntry(entries[i], i >= recentThreshold);
-        const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 2;
-        if (picked.length >= maxEntries || (picked.length > 0 && bytesUsed + entryBytes > maxBytes)) {
+        if (picked.length >= maxEntries) {
             truncated = true;
             break;
+        }
+        let entry = compactSnapshotEntry(entries[i], i >= recentThreshold);
+        let entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 2;
+        if (bytesUsed + entryBytes > maxBytes) {
+            if (picked.length > 0) {
+                truncated = true;
+                break;
+            }
+            // Newest single entry exceeds maxBytes: compact/bound msg instead of exceeding maxBytes or dropping it.
+            entry = compactSnapshotEntry(entry, false);
+            entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 2;
+            if (entryBytes > maxBytes) {
+                const minimal = { ...entry, msg: {} };
+                const shellBytes = Buffer.byteLength(JSON.stringify(minimal), "utf8") + 2;
+                let msgBudget = Math.max(0, maxBytes - shellBytes);
+                let bounded = minimal;
+                for (let attempt = 0; attempt < 4 && msgBudget >= 16; attempt++) {
+                    const candidate = {
+                        ...entry,
+                        msg: truncateJsonValue(entry.msg, msgBudget).value,
+                    };
+                    const candidateBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8") + 2;
+                    if (candidateBytes <= maxBytes) {
+                        bounded = candidate;
+                        break;
+                    }
+                    msgBudget = Math.floor(msgBudget / 2);
+                }
+                entry = bounded;
+                entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 2;
+            }
         }
         picked.push(entry);
         bytesUsed += entryBytes;

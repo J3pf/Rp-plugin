@@ -555,8 +555,8 @@ describe("BridgedAgentSession bidirectional ask_question mirroring", () => {
       ),
     ).toBe(true);
     expect(herdrCalls).toEqual([
-      ["pane", "send-keys", "w1:p9", "down"],
-      ["pane", "send-keys", "w1:p9", "enter"],
+      ["pane", "send-keys", "w1:p9", "--", "down"],
+      ["pane", "send-keys", "w1:p9", "--", "enter"],
     ]);
 
     // Subsequent poll before GENERIC arrives must NOT re-open the same ask_question
@@ -642,8 +642,8 @@ describe("BridgedAgentSession bidirectional ask_question mirroring", () => {
     transport.receive(inbound("prompt.answer", { promptId: prompt1.promptId, answer: { cancelled: true } }));
     await flushAsync();
     expect(herdrCalls).toEqual([
-      ["pane", "send-keys", "w1:p9", "esc"],
-      ["pane", "send-keys", "w1:p9", "esc"],
+      ["pane", "send-keys", "w1:p9", "--", "esc"],
+      ["pane", "send-keys", "w1:p9", "--", "esc"],
     ]);
 
     // Finish step 2 locally
@@ -767,16 +767,16 @@ describe("BridgedAgentSession bidirectional ask_question mirroring", () => {
     await flushAsync();
 
     expect(herdrCalls).toEqual([
-      ["pane", "send-keys", "w1:p9", "enter"],
-      ["pane", "send-keys", "w1:p9", "down"],
-      ["pane", "send-keys", "w1:p9", "enter"],
-      ["pane", "send-keys", "w1:p9", "enter"],
-      ["pane", "send-keys", "w1:p9", "down"],
-      ["pane", "send-keys", "w1:p9", "enter"],
-      ["pane", "send-keys", "w1:p9", "down", "down"],
-      ["pane", "send-keys", "w1:p9", "enter"],
+      ["pane", "send-keys", "w1:p9", "--", "enter"],
+      ["pane", "send-keys", "w1:p9", "--", "down"],
+      ["pane", "send-keys", "w1:p9", "--", "enter"],
+      ["pane", "send-keys", "w1:p9", "--", "enter"],
+      ["pane", "send-keys", "w1:p9", "--", "down"],
+      ["pane", "send-keys", "w1:p9", "--", "enter"],
+      ["pane", "send-keys", "w1:p9", "--", "down", "down"],
+      ["pane", "send-keys", "w1:p9", "--", "enter"],
       ["pane", "send-text", "w1:p9", "Final note"],
-      ["pane", "send-keys", "w1:p9", "enter"],
+      ["pane", "send-keys", "w1:p9", "--", "enter"],
     ]);
   });
 
@@ -841,10 +841,10 @@ describe("BridgedAgentSession bidirectional ask_question mirroring", () => {
     const resolved = transport.sent.find((e) => e.t === "prompt.resolved")?.d as any;
     expect(resolved.answer.answers[0].text).toBe("[redacted]");
     expect(herdrCalls).toEqual([
-      ["pane", "send-keys", "w1:p9", "down", "down"],
-      ["pane", "send-keys", "w1:p9", "enter"],
+      ["pane", "send-keys", "w1:p9", "--", "down", "down"],
+      ["pane", "send-keys", "w1:p9", "--", "enter"],
       ["pane", "send-text", "w1:p9", "real-secret-input"],
-      ["pane", "send-keys", "w1:p9", "enter"],
+      ["pane", "send-keys", "w1:p9", "--", "enter"],
     ]);
   });
 
@@ -997,7 +997,7 @@ describe("BridgedAgentSession bidirectional ask_question mirroring", () => {
     await flushAsync();
 
     // Only the first step (down, down) ran; enter was aborted because GENERIC appeared on disk
-    expect(herdrCalls).toEqual([["pane", "send-keys", "w1:p9", "down", "down"]]);
+    expect(herdrCalls).toEqual([["pane", "send-keys", "w1:p9", "--", "down", "down"]]);
   });
 
   it("handles rejecting runner on non-final >4-question batch without re-opening batch 0", async () => {

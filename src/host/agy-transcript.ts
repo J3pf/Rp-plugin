@@ -224,6 +224,7 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
   private remainder: Buffer = Buffer.alloc(0);
   private fileIno: number | undefined;
   private fileDev: number | undefined;
+  private pendingReset = false;
   private lastStepIndex = -1;
   private pendingTools: PendingTool[] = [];
   private entries: SnapshotEntry[] = [];
@@ -453,6 +454,12 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
     return this.offset;
   }
 
+  consumeReset(): boolean {
+    const was = this.pendingReset;
+    this.pendingReset = false;
+    return was;
+  }
+
   /** Return the currently pending interactive `ask_question` tool call, if any. */
   getPendingAskQuestion(): PendingAgyAskQuestion | null {
     for (let i = this.pendingTools.length - 1; i >= 0; i--) {
@@ -550,6 +557,7 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
 
     if (chunk) {
       if (chunk.reset) {
+        this.pendingReset = true;
         this.lastStepIndex = -1;
         this.pendingTools = [];
         this.entries = [];

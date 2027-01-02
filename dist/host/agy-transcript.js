@@ -76,6 +76,7 @@ export class AgyTranscriptReader {
     remainder = Buffer.alloc(0);
     fileIno;
     fileDev;
+    pendingReset = false;
     lastStepIndex = -1;
     pendingTools = [];
     entries = [];
@@ -292,6 +293,11 @@ export class AgyTranscriptReader {
     get byteOffset() {
         return this.offset;
     }
+    consumeReset() {
+        const was = this.pendingReset;
+        this.pendingReset = false;
+        return was;
+    }
     /** Return the currently pending interactive `ask_question` tool call, if any. */
     getPendingAskQuestion() {
         for (let i = this.pendingTools.length - 1; i >= 0; i--) {
@@ -388,6 +394,7 @@ export class AgyTranscriptReader {
         });
         if (chunk) {
             if (chunk.reset) {
+                this.pendingReset = true;
                 this.lastStepIndex = -1;
                 this.pendingTools = [];
                 this.entries = [];

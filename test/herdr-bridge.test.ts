@@ -1358,11 +1358,11 @@ describe("herdr-bridge & PreToolUse gate", () => {
     expect(mapHerdrAgentStatus(null)).toBe("idle");
     expect(mapHerdrAgentStatus(undefined)).toBe("idle");
 
-    expect(herdrPriorityStatusRank({ status: "waiting_input" })).toBe(4);
-    expect(herdrPriorityStatusRank({ status: "working" })).toBe(3);
+    expect(herdrPriorityStatusRank({ status: "waiting_input" })).toBe(5);
+    expect(herdrPriorityStatusRank({ status: "working" })).toBe(4);
+    expect(herdrPriorityStatusRank({ status: "error" })).toBe(3);
     expect(herdrPriorityStatusRank({ status: "idle" })).toBe(2);
     expect(herdrPriorityStatusRank({ status: "done" })).toBe(2);
-    expect(herdrPriorityStatusRank({ status: "error" })).toBe(1);
   });
 
   it("sends agent.closed once after a discovered pane disappears, then stops its connection", async () => {
@@ -1952,7 +1952,7 @@ describe("herdr-bridge & PreToolUse gate", () => {
       // Verify immediate send-text + send-keys Enter and ack
       await vi.waitFor(() => {
         expect(calls).toContainEqual({ cmd: "herdr", args: ["pane", "send-text", "wS:p2", "/usage"] });
-        expect(calls).toContainEqual({ cmd: "herdr", args: ["pane", "send-keys", "wS:p2", "Enter"] });
+        expect(calls).toContainEqual({ cmd: "herdr", args: ["pane", "send-keys", "wS:p2", "--", "Enter"] });
         expect(t!.sent.some((e) => e.t === "user.message.ack" && (e.d as any).disposition === "command")).toBe(true);
       }, { timeout: 3_000, interval: 10 });
 

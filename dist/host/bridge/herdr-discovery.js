@@ -35,7 +35,7 @@ export function serializeDevPortsSpec(ports) {
         .map((p) => (p.label ? `${p.port}:${p.label}` : String(p.port)))
         .join(",");
 }
-const CONV_RE = /--conversation\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
+const CONV_RE = /--conversation(?:=|\s+)([A-Za-z0-9_-]{8,128})/i;
 export function mapHerdrAgentStatus(rawStatus) {
     switch (rawStatus) {
         case "working":
@@ -53,11 +53,13 @@ export function mapHerdrAgentStatus(rawStatus) {
 export function herdrPriorityStatusRank(item) {
     switch (item.status) {
         case "waiting_input":
-            return 4;
+            return 5;
         case "working":
+            return 4;
+        case "error":
             return 3;
-        case "idle":
         case "done":
+        case "idle":
             return 2;
         default:
             return 1;

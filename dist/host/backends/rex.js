@@ -7,7 +7,7 @@ export function parseRexVersion(out) {
 }
 export function rexSessionLabel(name, spawnId) {
     const suffix = spawnId.slice(-4).toLowerCase();
-    const base = name.trim() || "rp";
+    const base = name.replace(/^[-\s]+/, "").trim() || "rp";
     const maxBase = Math.max(1, 128 - suffix.length - 1);
     return `${base.slice(0, maxBase)}-${suffix}`;
 }
@@ -75,7 +75,7 @@ export class RexBackend {
     async kill(rec) {
         if (!rec.rex?.sessionId)
             return;
-        const r = await this.d.run("rex", [...this.serverArgs(), "kill", rec.rex.sessionId]);
+        const r = await this.d.run("rex", [...this.serverArgs(), "kill", "--", rec.rex.sessionId]);
         if (r.code !== 0) {
             const msg = `${r.stderr}\n${r.stdout}`.trim();
             if (/not found|no session|no such session|already exited|does not exist/i.test(msg))

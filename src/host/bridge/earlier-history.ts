@@ -84,9 +84,44 @@ function parseTimestampMs(rawTs: unknown, fallbackMs: number): number {
   return fallbackMs;
 }
 
+function openSafeTranscriptReadOnly(transcriptPath: string): { fd: number; size: number } | null {
+  let lst: fs.Stats;
+  try {
+    lst = fs.lstatSync(transcriptPath);
+  } catch {
+    return null;
+  }
+  if (lst.isSymbolicLink() || !lst.isFile() || lst.size <= 0) {
+    return null;
+  }
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number;
+  try {
+    fd = fs.openSync(transcriptPath, flags);
+  } catch {
+    return null;
+  }
+  try {
+    const fst = fs.fstatSync(fd);
+    if (!fst.isFile() || fst.dev !== lst.dev || fst.ino !== lst.ino || fst.size <= 0) {
+      fs.closeSync(fd);
+      return null;
+    }
+    return { fd, size: fst.size };
+  } catch {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      /* ignore */
+    }
+    return null;
+  }
+}
+
 /**
  * Read a complete-line chunk ending at `endOffset` (exclusive) by walking backward.
  * Returns the parsed lines in forward chronological order plus the next `endOffset` to continue scanning backward.
+ * Avoids re-reading overlapping slices on window doubling and reports net backward progress.
  */
 function readReverseLineChunk(
   fd: number,
@@ -96,30 +131,47 @@ function readReverseLineChunk(
     return { lines: [], nextEndOffset: 0, bytesRead: 0 };
   }
   let windowBytes = REVERSE_CHUNK_BYTES;
-  let totalRead = 0;
+  let readStart = endOffset;
+  const prefixBuffers: Buffer[] = [];
+  let bufferedLen = 0;
 
   while (true) {
-    const start = Math.max(0, endOffset - windowBytes);
-    const len = endOffset - start;
-    const buf = Buffer.allocUnsafe(len);
-    const n = fs.readSync(fd, buf, 0, len, start);
-    totalRead += n;
-    if (n <= 0) {
-      return { lines: [], nextEndOffset: 0, bytesRead: totalRead };
+    const targetStart = Math.max(0, endOffset - windowBytes);
+    const toRead = readStart - targetStart;
+    if (toRead > 0) {
+      const buf = Buffer.allocUnsafe(toRead);
+      const n = fs.readSync(fd, buf, 0, toRead, targetStart);
+      if (n <= 0 || n < toRead) {
+        // Concurrent truncation or unexpected EOF: stop cleanly without producing mismatched offsets.
+        return { lines: [], nextEndOffset: 0, bytesRead: Math.max(0, endOffset - targetStart) };
+      }
+      prefixBuffers.push(buf);
+      bufferedLen += n;
+      readStart = targetStart;
     }
-    const slice = n === len ? buf : buf.subarray(0, n);
 
+    const newest = prefixBuffers[prefixBuffers.length - 1]!;
+    const isOnlyChunk = prefixBuffers.length === 1;
+    const searchEnd =
+      isOnlyChunk && newest[newest.length - 1] === 0x0a ? newest.length - 1 : newest.length;
+    const firstNlInNewest = readStart > 0 ? newest.subarray(0, searchEnd).indexOf(0x0a) : 0;
+
+    if (readStart > 0 && firstNlInNewest < 0) {
+      if (windowBytes >= MAX_SINGLE_LINE_BYTES) {
+        // Giant single line without newline: skip safely to avoid stalling.
+        return { lines: [], nextEndOffset: readStart, bytesRead: Math.max(0, endOffset - readStart) };
+      }
+      windowBytes = Math.min(MAX_SINGLE_LINE_BYTES, windowBytes * 2);
+      continue;
+    }
+
+    const slice = prefixBuffers.length === 1 ? prefixBuffers[0]! : Buffer.concat(prefixBuffers.reverse(), bufferedLen);
     let firstCompletePos = 0;
-    if (start > 0) {
-      const searchEnd = slice[slice.length - 1] === 0x0a ? slice.length - 1 : slice.length;
-      const firstNl = slice.subarray(0, searchEnd).indexOf(0x0a);
+    if (readStart > 0) {
+      const fullSearchEnd = slice[slice.length - 1] === 0x0a ? slice.length - 1 : slice.length;
+      const firstNl = slice.subarray(0, fullSearchEnd).indexOf(0x0a);
       if (firstNl < 0) {
-        if (windowBytes >= MAX_SINGLE_LINE_BYTES) {
-          // Giant single line without newline: skip safely to avoid stalling.
-          return { lines: [], nextEndOffset: start, bytesRead: totalRead };
-        }
-        windowBytes = Math.min(MAX_SINGLE_LINE_BYTES, windowBytes * 2);
-        continue;
+        return { lines: [], nextEndOffset: readStart, bytesRead: Math.max(0, endOffset - readStart) };
       }
       firstCompletePos = firstNl + 1;
     }
@@ -132,14 +184,15 @@ function readReverseLineChunk(
       const line = slice.subarray(pos, lineEnd).toString("utf8").replace(/\r$/, "");
       lines.push({
         line,
-        byteStart: start + pos,
-        byteEnd: start + (nl >= 0 ? nl + 1 : lineEnd),
+        byteStart: readStart + pos,
+        byteEnd: readStart + (nl >= 0 ? nl + 1 : lineEnd),
       });
       pos = nl >= 0 ? nl + 1 : slice.length;
     }
 
-    const nextEndOffset = start === 0 ? 0 : start + firstCompletePos;
-    return { lines, nextEndOffset, bytesRead: totalRead };
+    const nextEndOffset = readStart === 0 ? 0 : readStart + firstCompletePos;
+    const netBytesAdvanced = Math.max(0, endOffset - nextEndOffset);
+    return { lines, nextEndOffset, bytesRead: netBytesAdvanced > 0 ? netBytesAdvanced : bufferedLen };
   }
 }
 
@@ -815,15 +868,23 @@ function selectEarlierPageFromParsed(
     const extra = serializedBytes + (picked.length > 0 ? 1 : 0);
     if (totalBytes + extra > maxBytes) {
       if (picked.length === 0) {
-        const msgBudget = Math.max(512, maxBytes - 512);
-        const bounded: SnapshotEntry = {
-          ...item.entry,
-          msg: truncateJsonValue(item.entry.msg, msgBudget).value,
-        };
-        if (totalBytes + Buffer.byteLength(JSON.stringify(bounded), "utf8") <= maxBytes) {
-          picked.push({ entry: bounded, byteStart: item.byteStart });
-          firstPickedIndex = i;
+        const minimal: SnapshotEntry = { ...item.entry, msg: {} };
+        const shellBytes = totalBytes + Buffer.byteLength(JSON.stringify(minimal), "utf8");
+        let msgBudget = Math.max(0, maxBytes - shellBytes);
+        let bounded: SnapshotEntry = minimal;
+        for (let attempt = 0; attempt < 4 && msgBudget >= 16; attempt++) {
+          const candidate: SnapshotEntry = {
+            ...item.entry,
+            msg: truncateJsonValue(item.entry.msg, msgBudget).value,
+          };
+          if (totalBytes + Buffer.byteLength(JSON.stringify(candidate), "utf8") <= maxBytes) {
+            bounded = candidate;
+            break;
+          }
+          msgBudget = Math.floor(msgBudget / 2);
         }
+        picked.push({ entry: bounded, byteStart: item.byteStart });
+        firstPickedIndex = i;
         if (i > 0 && available[i - 1]!.byteStart === item.byteStart) {
           cutMidLine = true;
         }
@@ -863,22 +924,11 @@ export function readEarlierTranscriptPage(opts: ReadEarlierTranscriptOptions): E
   const limit = clampEarlierHistoryLimit(opts.limit);
   const maxBytes = Math.min(EARLIER_HISTORY_MAX_BYTES, Math.max(2048, opts.maxBytes ?? EARLIER_HISTORY_MAX_BYTES));
 
-  let st: fs.Stats;
-  try {
-    st = fs.lstatSync(opts.transcriptPath);
-  } catch {
+  const opened = openSafeTranscriptReadOnly(opts.transcriptPath);
+  if (!opened) {
     return { entries: [], historyBefore: null, hasMore: false };
   }
-  if (st.isSymbolicLink() || !st.isFile() || st.size <= 0) {
-    return { entries: [], historyBefore: null, hasMore: false };
-  }
-
-  let fd: number;
-  try {
-    fd = fs.openSync(opts.transcriptPath, "r");
-  } catch {
-    return { entries: [], historyBefore: null, hasMore: false };
-  }
+  const { fd, size: fileSize } = opened;
 
   try {
     type AnchorCutoff =
@@ -886,7 +936,7 @@ export function readEarlierTranscriptPage(opts: ReadEarlierTranscriptOptions): E
       | { kind: "anchored"; byteStart: number; anchorEid: string }
       | { kind: "eid"; cursorEid: string; fallbackByteStart: number };
 
-    let endOffset = st.size;
+    let endOffset = fileSize;
     let trailingLines: PositionedLine[] = [];
     let anchorCutoff: AnchorCutoff = { kind: "none" };
     let scannedBytes = 0;
@@ -900,24 +950,24 @@ export function readEarlierTranscriptPage(opts: ReadEarlierTranscriptOptions): E
           return { entries: [], historyBefore: null, hasMore: false };
         }
         anchorCutoff = { kind: "anchored", byteStart: parsed, anchorEid };
-        if (parsed < st.size) {
-          const single = readSingleLineAt(fd, parsed, st.size);
+        if (parsed < fileSize) {
+          const single = readSingleLineAt(fd, parsed, fileSize);
           scannedBytes += single.bytesRead;
           if (single.line) {
             trailingLines = [single.line];
           }
         }
-        endOffset = Math.min(parsed, st.size);
+        endOffset = Math.min(parsed, fileSize);
       } else {
         if (!Number.isSafeInteger(parsed) || parsed <= 0) {
           return { entries: [], historyBefore: null, hasMore: false };
         }
-        endOffset = Math.min(parsed, st.size);
+        endOffset = Math.min(parsed, fileSize);
       }
     } else {
       // Locate the cursor entry ID by walking backward from EOF.
       let found = false;
-      let scanEnd = st.size;
+      let scanEnd = fileSize;
       while (scanEnd > 0 && scannedBytes < MAX_REVERSE_SCAN_BYTES) {
         const chunk = readReverseLineChunk(fd, scanEnd);
         scannedBytes += chunk.bytesRead;
@@ -941,6 +991,8 @@ export function readEarlierTranscriptPage(opts: ReadEarlierTranscriptOptions): E
         return { entries: [], historyBefore: null, hasMore: false };
       }
     }
+
+    const initialEndOffset = endOffset;
 
     const prefixChunks: PositionedLine[][] = [];
     const sliceBeforeAnchor = (parsed: PositionedEntry[]): PositionedEntry[] => {
@@ -1032,6 +1084,18 @@ export function readEarlierTranscriptPage(opts: ReadEarlierTranscriptOptions): E
     }
 
     const { picked, hasMore, cutMidLine } = latestEval.selection;
+    if (
+      picked.length === 0 &&
+      endOffset > 0 &&
+      scannedBytes >= MAX_REVERSE_SCAN_BYTES &&
+      (endOffset < initialEndOffset || anchorCutoff.kind !== "none")
+    ) {
+      return {
+        entries: [],
+        historyBefore: `off:${endOffset}`,
+        hasMore: true,
+      };
+    }
     const entries = picked.map((p) => p.entry);
     const oldest = picked[0];
     let historyBefore: string | null = null;
@@ -1075,25 +1139,14 @@ export function findTranscriptOffsetBeforeTail(opts: {
   const tailCount = Math.max(0, Math.floor(opts.tailCount));
   if (tailCount <= 0) return null;
 
-  let st: fs.Stats;
-  try {
-    st = fs.lstatSync(opts.transcriptPath);
-  } catch {
+  const opened = openSafeTranscriptReadOnly(opts.transcriptPath);
+  if (!opened) {
     return null;
   }
-  if (st.isSymbolicLink() || !st.isFile() || st.size <= 0) {
-    return null;
-  }
-
-  let fd: number;
-  try {
-    fd = fs.openSync(opts.transcriptPath, "r");
-  } catch {
-    return null;
-  }
+  const { fd, size: fileSize } = opened;
 
   try {
-    let endOffset = st.size;
+    let endOffset = fileSize;
     let scannedBytes = 0;
     let estimatedCount = 0;
     const prefixChunks: PositionedLine[][] = [];

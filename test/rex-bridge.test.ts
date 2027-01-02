@@ -232,10 +232,10 @@ describe("RexAdapter CLI operations & event subscription", () => {
 
     expect(await adapter.deliverPrompt("block:b1", "fix tests")).toEqual({ ok: true });
     expect(f.calls.some((c) => c.args.join(" ") === "send -s session:s1 -b block:b1 -- fix tests")).toBe(true);
-    expect(f.calls.some((c) => c.args.join(" ") === "send-key -s session:s1 -b block:b1 enter")).toBe(true);
+    expect(f.calls.some((c) => c.args.join(" ") === "send-key -s session:s1 -b block:b1 -- enter")).toBe(true);
 
     expect(await adapter.sendKeys("block:b1", ["Escape", "C-c"])).toBe(true);
-    expect(f.calls.some((c) => c.args.join(" ") === "send-key -s session:s1 -b block:b1 escape ctrl+c")).toBe(true);
+    expect(f.calls.some((c) => c.args.join(" ") === "send-key -s session:s1 -b block:b1 -- escape ctrl+c")).toBe(true);
 
     expect(await adapter.capturePane("block:b1", 2)).toBe("line2\nline3");
     expect(await adapter.closePane("block:b1")).toBe(true);

@@ -217,8 +217,18 @@ export class HerdrBackend {
         const ownsWorkspace = (rec.herdr.ownsWorkspace ?? (!!rec.herdr.workspaceId && !rec.herdr.tabId)) && !!rec.herdr.workspaceId;
         const args = ownsWorkspace ? ["workspace", "close", rec.herdr.workspaceId] : ["pane", "close", rec.herdr.paneId];
         const r = await this.herdr(args);
-        if (r.code !== 0)
+        if (r.code !== 0) {
+            const json = parseJson(r.stderr) ?? parseJson(r.stdout);
+            const errCode = (pick(json, ["error.code"]) ?? "").toLowerCase();
+            const msg = `${r.stderr}\n${r.stdout}`.trim();
+            if (errCode === "not_found" ||
+                errCode === "pane_not_found" ||
+                errCode === "workspace_not_found" ||
+                /\b(?:not_found|pane_not_found|workspace_not_found)\b|not found|no such (?:pane|workspace)/i.test(msg)) {
+                return;
+            }
             throw new HostError("internal", `herdr ${args[0]} close failed: ${(r.stderr || r.stdout).trim()}`);
+        }
     }
     async closePane(paneId) {
         try {
@@ -239,6 +249,12 @@ export class HerdrBackend {
     /** workspace list + tab list for the app's "where to create the agent" picker. */
     async layout() {
         const [wsRes, tabsRes] = await Promise.all([this.herdr(["workspace", "list"]), this.herdr(["tab", "list"])]);
+        if (wsRes.code !== 0) {
+            throw new HostError("internal", `herdr workspace list failed: ${(wsRes.stderr || wsRes.stdout).trim() || `exit ${wsRes.code}`}`);
+        }
+        if (tabsRes.code !== 0) {
+            throw new HostError("internal", `herdr tab list failed: ${(tabsRes.stderr || tabsRes.stdout).trim() || `exit ${tabsRes.code}`}`);
+        }
         const ws = parseJson(wsRes.stdout);
         const tabs = parseJson(tabsRes.stdout);
         const wsList = firstArray(ws, ["result.workspaces", "workspaces", "result"]);

@@ -3,6 +3,7 @@
 import { spawn as nodeSpawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { SAFE_CONV_ID_RE } from "../../shared/util.js";
 import { sanitizeRexServer } from "../config.js";
 import { normalizeProgress } from "./herdr-discovery.js";
@@ -486,7 +487,7 @@ export class RexAdapter {
         if (!keys.length)
             return true;
         const mapped = keys.map(mapRexKey);
-        const res = await this.runner("rex", [...this.serverArgs(), "send-key", ...this.scopeArgs(paneId), ...mapped], {
+        const res = await this.runner("rex", [...this.serverArgs(), "send-key", ...this.scopeArgs(paneId), "--", ...mapped], {
             timeoutMs,
         });
         return res.code === 0;
@@ -592,7 +593,10 @@ export class RexAdapter {
             if (closed)
                 return;
             clearReconnectTimer();
+            const decoder = new StringDecoder("utf8");
+            const maxEventLineBytes = 64 * 1024;
             let buf = "";
+            let discardingOversizeLine = false;
             let exited = false;
             let nextChild;
             try {
@@ -626,11 +630,35 @@ export class RexAdapter {
             const onData = (chunk) => {
                 if (closed)
                     return;
-                buf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-                let nl = buf.indexOf("\n");
-                while (nl !== -1 && !closed) {
-                    const line = buf.slice(0, nl).trim();
+                const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
+                if (!text)
+                    return;
+                let remaining = text;
+                if (discardingOversizeLine) {
+                    const nlIdx = remaining.indexOf("\n");
+                    if (nlIdx < 0)
+                        return;
+                    discardingOversizeLine = false;
+                    remaining = remaining.slice(nlIdx + 1);
+                    if (!remaining)
+                        return;
+                }
+                buf += remaining;
+                while (!closed) {
+                    const nl = buf.indexOf("\n");
+                    if (nl < 0) {
+                        if (Buffer.byteLength(buf, "utf8") > maxEventLineBytes) {
+                            buf = "";
+                            discardingOversizeLine = true;
+                        }
+                        break;
+                    }
+                    const rawLine = buf.slice(0, nl);
                     buf = buf.slice(nl + 1);
+                    if (Buffer.byteLength(rawLine, "utf8") > maxEventLineBytes) {
+                        continue;
+                    }
+                    const line = rawLine.trim();
                     if (line) {
                         attempt = 0;
                         const ev = parseJsonSafe(line);
@@ -639,10 +667,7 @@ export class RexAdapter {
                             onChange();
                         }
                     }
-                    nl = buf.indexOf("\n");
                 }
-                if (buf.length > 64 * 1024)
-                    buf = "";
             };
             currentOnData = onData;
             nextChild.stdout?.on("data", onData);

@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
@@ -596,14 +596,25 @@ describe("W-17, S-01, S-03: path-guard, media-upload dispose, config errors, Bra
     const dir = makeTmp("rp-gate-bindfirst-");
     const sockPath = path.join(dir, "gate.sock");
 
-    // Create a stale socket file by binding and abandoning without unlinking
-    const dummy = net.createServer();
-    await new Promise<void>((r) => dummy.listen(sockPath, r));
-    await new Promise<void>((r) => dummy.close(() => r()));
-    // Recreate a stale socket placeholder if close() unlinked it
-    if (!fs.existsSync(sockPath)) {
-      fs.writeFileSync(sockPath, "");
-    }
+    // Create a genuine stale Unix socket by listening in a short-lived child and SIGKILLing it so it cannot unlink on exit
+    const child = spawn(
+      process.execPath,
+      [
+        "-e",
+        'const net=require("net");const s=net.createServer();s.listen(process.argv[1],()=>{process.stdout.write("READY");});',
+        sockPath,
+      ],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+    await new Promise<void>((resolve, reject) => {
+      child.stdout!.once("data", () => {
+        child.kill("SIGKILL");
+        resolve();
+      });
+      child.once("error", reject);
+    });
+    await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    expect(fs.lstatSync(sockPath).isSocket()).toBe(true);
 
     const srv = new AgyGateServer({
       sockPath,

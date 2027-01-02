@@ -99,7 +99,7 @@ export class AgyGateServer {
         if (process.platform !== "win32" && shouldUnlink) {
             try {
                 const st = fs.lstatSync(this.opts.sockPath);
-                if (st.ino === expectedIno) {
+                if (st.isSocket() && st.ino === expectedIno) {
                     fs.unlinkSync(this.opts.sockPath);
                 }
             }
@@ -111,7 +111,7 @@ export class AgyGateServer {
     bind(staleCleaned) {
         if (this.stopped)
             return;
-        const server = net.createServer((socket) => {
+        const server = net.createServer({ allowHalfOpen: true }, (socket) => {
             this.clientSockets.add(socket);
             socket.setEncoding("utf8");
             const ac = new AbortController();
@@ -125,12 +125,17 @@ export class AgyGateServer {
                 ac.abort();
             });
             let buf = "";
+            let bufBytes = 0;
             let handled = false;
             const sendResponse = (resp) => {
                 if (socket.destroyed || socket.writableEnded)
                     return;
                 try {
-                    socket.end(JSON.stringify(resp) + "\n");
+                    socket.end(JSON.stringify(resp) + "\n", () => {
+                        if (!socket.destroyed && socket.readableEnded) {
+                            socket.destroy();
+                        }
+                    });
                 }
                 catch {
                     try {
@@ -141,27 +146,49 @@ export class AgyGateServer {
                     }
                 }
             };
-            socket.on("data", (chunk) => {
-                if (handled)
-                    return;
-                if (buf.length + chunk.length > GATE_MAX_LINE_BYTES) {
-                    handled = true;
-                    socket.destroy();
-                    return;
-                }
-                buf += chunk;
-                const nl = buf.indexOf("\n");
-                if (nl < 0)
-                    return;
+            const dispatchLine = (raw) => {
                 handled = true;
-                const line = buf.slice(0, nl).trim();
+                const line = raw.trim();
                 buf = "";
+                bufBytes = 0;
                 void this.handleRawLine(line, ac.signal)
                     .then((resp) => sendResponse(resp))
                     .catch((e) => {
                     this.opts.onLog?.(`gate request error: ${errMsg(e)}`);
                     sendResponse({ decision: "ask", reason: "RP: error interno en gate; confirmar en terminal" });
                 });
+            };
+            socket.on("data", (chunk) => {
+                if (handled)
+                    return;
+                const chunkBytes = Buffer.byteLength(chunk, "utf8");
+                if (bufBytes + chunkBytes > GATE_MAX_LINE_BYTES) {
+                    handled = true;
+                    buf = "";
+                    bufBytes = 0;
+                    socket.destroy();
+                    return;
+                }
+                buf += chunk;
+                bufBytes += chunkBytes;
+                const nl = buf.indexOf("\n");
+                if (nl < 0)
+                    return;
+                dispatchLine(buf.slice(0, nl));
+            });
+            socket.on("end", () => {
+                if (handled) {
+                    if (socket.writableEnded && !socket.destroyed)
+                        socket.destroy();
+                    return;
+                }
+                if (buf.trim()) {
+                    dispatchLine(buf);
+                }
+                else {
+                    handled = true;
+                    socket.destroy();
+                }
             });
         });
         server.maxConnections = GATE_MAX_CONNECTIONS;
@@ -184,13 +211,24 @@ export class AgyGateServer {
                             this.scheduleRetry(`gate socket already held by another live process: ${this.opts.sockPath}`);
                             return;
                         }
+                        let unlinkedStale = false;
                         try {
-                            fs.rmSync(this.opts.sockPath, { force: true });
+                            const st = fs.lstatSync(this.opts.sockPath);
+                            if (st.isSocket()) {
+                                fs.unlinkSync(this.opts.sockPath);
+                                unlinkedStale = true;
+                            }
+                            else {
+                                this.opts.onLog?.(`refusing to unlink non-socket path at gate socket: ${this.opts.sockPath}`);
+                                return;
+                            }
                         }
-                        catch {
-                            /* ignore */
+                        catch (unlinkErr) {
+                            if (unlinkErr?.code === "ENOENT") {
+                                unlinkedStale = true;
+                            }
                         }
-                        if (!staleCleaned) {
+                        if (!staleCleaned && unlinkedStale) {
                             this.bind(true);
                         }
                         else {

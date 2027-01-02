@@ -101,6 +101,7 @@ export class BridgedAgentSession {
     seenClientMsgIds = new LruSet(500);
     lastActiveTask = null;
     lastError = null;
+    osc94Progress = null;
     activeAskQuestion = null;
     deliveringAskQuestionKey = null;
     handledAskQuestionKeys = new LruSet(100);
@@ -282,6 +283,24 @@ export class BridgedAgentSession {
             return !base.includes(sid);
         return false;
     }
+    rotateEpochAndResync() {
+        this._epoch = newId();
+        this.seq = 0;
+        this.conn.dropQueuedEventsUpTo(Number.MAX_SAFE_INTEGER);
+        if (this.conn.connected && this.initialSnapshotSent) {
+            const helloOk = this.conn.sendDirect("agent.hello", this.makeHello());
+            const snapOk = this.sendSnapshot(true, true);
+            if (!helloOk || !snapOk) {
+                this.conn.needsSnapshot = true;
+            }
+            this.syncStatusesIfChanged(false);
+            this.syncModelIfChanged();
+            this.reconcileStatus();
+        }
+        else {
+            this.conn.needsSnapshot = true;
+        }
+    }
     syncTranscriptReader(info = this.info) {
         if (this.d.retireOnly)
             return false;
@@ -293,21 +312,11 @@ export class BridgedAgentSession {
         const reader = this.createTranscriptReaderForInfo(info);
         if (!reader)
             return false;
-        const switchingFiles = this.transcriptReader !== null;
         this.resetTranscriptWatcher();
         this.externalContextUsage = null;
         this.transcriptReader = reader;
         this.setupFileWatcher();
-        if (switchingFiles) {
-            this._epoch = newId();
-            this.seq = 0;
-        }
-        if (this.conn.connected && this.initialSnapshotSent) {
-            if (switchingFiles) {
-                this.conn.sendDirect("agent.hello", this.makeHello());
-            }
-            this.sendSnapshot(false, true);
-        }
+        this.rotateEpochAndResync();
         return true;
     }
     createAgyTranscriptReader(transcriptPath) {
@@ -416,12 +425,19 @@ export class BridgedAgentSession {
         }
         const status = this.effectiveStatus();
         if (status === "working" || status === "waiting_input") {
-            const progress = normalizeProgress(this.info.progress);
+            const progress = normalizeProgress(this.info.progress) ?? normalizeProgress(this.osc94Progress);
             if (progress !== null) {
                 items["rp:progress"] = String(progress);
             }
         }
         return items;
+    }
+    updateOsc94Progress(rawCapture) {
+        const nextOsc = parseOsc94Progress(rawCapture);
+        if (nextOsc !== this.osc94Progress) {
+            this.osc94Progress = nextOsc;
+            this.syncStatusesIfChanged();
+        }
     }
     syncStatusesIfChanged(direct = false, force = false) {
         if (!direct && !this.conn.connected)
@@ -646,6 +662,7 @@ export class BridgedAgentSession {
             }
         }
         else {
+            this.osc94Progress = null;
             this.transcriptReader?.pruneStaleBackgroundTasks?.();
             this.transcriptReader?.pruneStaleSubagents?.();
             if (Date.now() < this.compactingUntilMs && this.compactingSawWorking) {
@@ -762,11 +779,12 @@ export class BridgedAgentSession {
             !this.conn.needsSnapshot &&
             typeof w.lastSeq === "number" &&
             w.lastSeq >= this.seq;
+        let snapshotOk = true;
         if (canSkipSnapshot) {
             this.conn.dropQueuedEventsUpTo(w.lastSeq);
         }
         else {
-            this.sendSnapshot(true);
+            snapshotOk = this.sendSnapshot(true);
         }
         const status = this.effectiveStatus();
         const detail = status === "working"
@@ -779,7 +797,7 @@ export class BridgedAgentSession {
         this.conn.sendDirect("agent.status", { status, ...(detail ? { detail } : {}) });
         this.syncStatusesIfChanged(true, true);
         this.syncModelIfChanged();
-        this.conn.needsSnapshot = false;
+        this.conn.needsSnapshot = !snapshotOk;
         for (const p of pendingAnswers(w)) {
             const unsealed = this.sealing.unsealPendingAnswer(p.promptId, p.answer, p.deviceId);
             if (unsealed)
@@ -789,11 +807,14 @@ export class BridgedAgentSession {
     sendSnapshotBody(direct, body) {
         if (direct) {
             this.conn.dropQueuedEventsUpTo(this.seq);
-            this.conn.sendDirect("agent.snapshot", { ...body, seq: this.seq });
+            const sent = this.conn.sendDirect("agent.snapshot", { ...body, seq: this.seq });
+            if (!sent) {
+                this.conn.needsSnapshot = true;
+            }
+            return sent;
         }
-        else {
-            this.conn.send("agent.snapshot", body);
-        }
+        this.conn.send("agent.snapshot", body);
+        return true;
     }
     emitSnapshotFollowupEvents(skipHistoryReplay, events, entries) {
         if (!this.transcriptReader)
@@ -844,19 +865,48 @@ export class BridgedAgentSession {
             let prevOffset = 0;
             let snap;
             let lastActivityAt = null;
+            let readerReset = false;
             try {
                 hadRunning = this.hasRunningTranscriptWork();
                 prevOffset = this.transcriptReader.byteOffset;
                 snap = this.transcriptReader.readSnapshot();
+                readerReset =
+                    (this.transcriptReader.consumeReset?.() ?? false) ||
+                        (prevOffset > 0 && this.transcriptReader.byteOffset < prevOffset);
                 lastActivityAt = this.transcriptReader.getLastActivityAt();
             }
             catch (e) {
                 this.d.onLog?.(`sendSnapshot transcript read error: ${errMsg(e)}`);
-                this.sendSnapshotBody(direct, { epoch: this.epoch, seq: this.seq, entries: [], truncated: false });
-                return;
+                return this.sendSnapshotBody(direct, { epoch: this.epoch, seq: this.seq, entries: [], truncated: false });
+            }
+            if (readerReset) {
+                this._epoch = newId();
+                this.seq = 0;
+                this.conn.dropQueuedEventsUpTo(Number.MAX_SAFE_INTEGER);
+                const helloOk = this.conn.sendDirect("agent.hello", this.makeHello());
+                const snapOk = this.sendSnapshotBody(true, {
+                    epoch: this.epoch,
+                    seq: this.seq,
+                    entries: snap.entries,
+                    truncated: snap.truncated,
+                    ...(snap.historyBefore ? { historyBefore: snap.historyBefore } : {}),
+                    ...(lastActivityAt ? { lastActivityAt } : {}),
+                });
+                if (!helloOk || !snapOk)
+                    this.conn.needsSnapshot = true;
+                this.emitSnapshotFollowupEvents(true, snap.events, snap.entries);
+                this.reconcileAskQuestion();
+                if (!hadRunning && this.hasRunningTranscriptWork()) {
+                    this.scheduleNextPoll();
+                }
+                this.syncSessionNameIfChanged();
+                this.syncStatusesIfChanged(false);
+                this.syncModelIfChanged();
+                this.reconcileStatus();
+                return helloOk && snapOk;
             }
             const { entries, truncated, historyBefore, events } = snap;
-            this.sendSnapshotBody(direct, {
+            const sent = this.sendSnapshotBody(direct, {
                 epoch: this.epoch,
                 seq: this.seq,
                 entries,
@@ -875,10 +925,10 @@ export class BridgedAgentSession {
                 this.syncModelIfChanged();
                 this.reconcileStatus();
             }
-            return;
+            return sent;
         }
         const entryAt = this.lastTerminalSnapshotTs || null;
-        this.sendSnapshotBody(direct, {
+        return this.sendSnapshotBody(direct, {
             epoch: this.epoch,
             seq: this.seq,
             entries: !this.d.cfg.redactContent && this.lastTerminalSnapshot && entryAt
@@ -984,12 +1034,8 @@ export class BridgedAgentSession {
             this.externalContextUsage = meta.usage;
             this.syncStatusesIfChanged();
         }
-        if (this.info.progress == null) {
-            const oscProgress = parseOsc94Progress(rawTerminalText ?? terminalText);
-            if (oscProgress !== null) {
-                this.info.progress = oscProgress;
-                this.syncStatusesIfChanged();
-            }
+        if (rawTerminalText !== undefined) {
+            this.updateOsc94Progress(rawTerminalText);
         }
         this.applyExternalModel(meta.model, meta.uncertain);
     }
@@ -1009,6 +1055,12 @@ export class BridgedAgentSession {
         const prevIsDone = this.effectiveStatus() === "done";
         const prevOffset = this.transcriptReader.byteOffset;
         const events = this.transcriptReader.pollNewEvents();
+        const readerReset = (this.transcriptReader.consumeReset?.() ?? false) ||
+            (prevOffset > 0 && this.transcriptReader.byteOffset < prevOffset);
+        if (readerReset) {
+            this.rotateEpochAndResync();
+            return;
+        }
         const prunedBg = this.currentStatus === "idle" || this.currentStatus === "done"
             ? (this.transcriptReader.pruneStaleBackgroundTasks?.() ?? 0)
             : 0;
@@ -1103,6 +1155,7 @@ export class BridgedAgentSession {
             const captured = await this.adapter.capturePane(this.info.paneId, 60);
             if (captured === null)
                 return false;
+            this.updateOsc94Progress(captured);
             const text = stripAnsi(captured.trim()).trim();
             if (!text)
                 return false;
@@ -1444,7 +1497,11 @@ export class BridgedAgentSession {
                     this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] sendText failed (${this.adapter.name})`);
                     return sendAck("rejected", "herdr", "herdr_unavailable");
                 }
-                await this.adapter.sendKeys(this.info.paneId, ["Enter"], 5_000);
+                const entered = await this.adapter.sendKeys(this.info.paneId, ["Enter"], 5_000);
+                if (!entered) {
+                    this.d.onLog?.(`[${this.info.agent}:${this.info.paneId}] sendKeys(Enter) failed (${this.adapter.name})`);
+                    return sendAck("rejected", "herdr", "herdr_unavailable");
+                }
             }
             if (b.clientMsgId)
                 this.seenClientMsgIds.add(b.clientMsgId);
@@ -2207,7 +2264,7 @@ export class HerdrAgentBridge {
                 if (now >= until)
                     this.closedPanesUntil.delete(paneId);
             }
-            const discoveredEntries = [];
+            const rawDiscovered = [];
             for (const { adapter, res } of results) {
                 if (!res.ok)
                     continue;
@@ -2220,10 +2277,35 @@ export class HerdrAgentBridge {
                     const keepExplicit = rawItem.agent === "agy" &&
                         rawItem.sessionId != null &&
                         hasExplicitAgyConversationArg(rawItem.title, rawItem.sessionId);
-                    const item = rawItem.agent === "agy" && rawItem.sessionId && !keepExplicit
-                        ? { ...rawItem, sessionId: resolveAgyRootConversationId(rawItem.sessionId, this.o.homeDir) }
-                        : rawItem;
-                    discoveredEntries.push({ adapter, item });
+                    const resolvedSessionId = rawItem.agent === "agy" && rawItem.sessionId && !keepExplicit
+                        ? resolveAgyRootConversationId(rawItem.sessionId, this.o.homeDir)
+                        : rawItem.sessionId;
+                    const item = resolvedSessionId !== rawItem.sessionId ? { ...rawItem, sessionId: resolvedSessionId } : rawItem;
+                    rawDiscovered.push({ adapter, item, isRoot: resolvedSessionId === rawItem.sessionId });
+                }
+            }
+            const discoveredByKey = new Map();
+            const discoveredEntries = [];
+            for (const candidate of rawDiscovered) {
+                const rawSessionKey = sanitizeIdPart(candidate.item.sessionId || `pane-${candidate.item.paneId}`);
+                const key = this.sessionMapKey(candidate.adapter.name, rawSessionKey);
+                const prev = discoveredByKey.get(key);
+                if (!prev) {
+                    const idx = discoveredEntries.length;
+                    discoveredEntries.push({ adapter: candidate.adapter, item: candidate.item });
+                    discoveredByKey.set(key, { idx, ...candidate });
+                }
+                else {
+                    const prevRank = herdrPriorityStatusRank(prev.item);
+                    const nextRank = herdrPriorityStatusRank(candidate.item);
+                    const prefersCandidate = (candidate.isRoot && !prev.isRoot) ||
+                        (candidate.isRoot === prev.isRoot &&
+                            (nextRank > prevRank ||
+                                (nextRank === prevRank && (candidate.item.stateChangeSeq ?? 0) > (prev.item.stateChangeSeq ?? 0))));
+                    if (prefersCandidate) {
+                        discoveredEntries[prev.idx] = { adapter: candidate.adapter, item: candidate.item };
+                        discoveredByKey.set(key, { idx: prev.idx, ...candidate });
+                    }
                 }
             }
             const discoveredKeys = new Set(discoveredEntries.map(({ adapter, item }) => this.sessionMapKey(adapter.name, sanitizeIdPart(item.sessionId || `pane-${item.paneId}`))));
@@ -2402,16 +2484,40 @@ export class HerdrAgentBridge {
             }
         }
     }
+    resolveValidGateCwd(workspacePaths) {
+        if (Array.isArray(workspacePaths)) {
+            for (const candidate of workspacePaths) {
+                if (typeof candidate !== "string")
+                    continue;
+                const trimmed = candidate.trim();
+                if (!trimmed || trimmed.includes("\0"))
+                    continue;
+                try {
+                    if (fs.statSync(trimmed).isDirectory()) {
+                        return trimmed;
+                    }
+                }
+                catch {
+                    /* ignore invalid or non-existent directory */
+                }
+            }
+        }
+        return process.cwd();
+    }
     async handleGateApprovalRequest(req, signal) {
+        if (this.stopped) {
+            return { decision: "ask", reason: "RP: bridge detenido; confirmar en terminal" };
+        }
         const { paneId, command } = req;
-        const matched = this.findActiveSessionByConversationLineage(req.conversationId, req.agent === "claude" ? "claude" : "agy");
-        const conversationId = req.agent === "claude" ? req.conversationId : resolveAgyRootConversationId(req.conversationId, this.o.homeDir);
+        const expectedAgent = req.agent === "claude" ? "claude" : "agy";
+        const matched = this.findActiveSessionByConversationLineage(req.conversationId, expectedAgent);
+        const conversationId = expectedAgent === "claude" ? req.conversationId : resolveAgyRootConversationId(req.conversationId, this.o.homeDir);
         const rawKey = sanitizeIdPart(conversationId);
         let session = matched?.session;
         let matchedKey = matched?.matchedKey ?? null;
         if (!session && paneId) {
             for (const [mapKey, existing] of this.sessionsByKey.entries()) {
-                if (existing.paneId === paneId) {
+                if (existing.paneId === paneId && existing.discoveredInfo.agent === expectedAgent) {
                     session = existing;
                     matchedKey = mapKey;
                     break;
@@ -2454,9 +2560,7 @@ export class HerdrAgentBridge {
                 this.adapterByName.get("herdr") ??
                 this.adapters[0];
             const key = this.sessionMapKey(adapter.name, rawKey);
-            const cwd = Array.isArray(req.workspacePaths) && typeof req.workspacePaths[0] === "string"
-                ? req.workspacePaths[0]
-                : process.cwd();
+            const cwd = this.resolveValidGateCwd(req.workspacePaths);
             session = new BridgedAgentSession({
                 agent: req.agent === "claude" ? "claude" : "agy",
                 sessionId: conversationId,

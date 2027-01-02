@@ -238,7 +238,7 @@ describe("tmux backend", () => {
     const f = fakeRun({ "tmux new-session": () => ({}), "tmux kill-session": () => ({}) });
     const b = new TmuxBackend({ run: f.run, platform: "linux", herdrSession: null });
     const rec = await b.spawn({ cwd: "/p", name: "n", launcherCommand: "gentle-shell", spawnId: "01JABCDEFGHJKMNPQRSTVWXYZ0" });
-    expect(f.calls[0]!.args).toEqual(["new-session", "-d", "-s", rec.tmuxSession!, "-c", "/p", "-e", "RP_SPAWN_ID=01JABCDEFGHJKMNPQRSTVWXYZ0", "gentle-shell"]);
+    expect(f.calls[0]!.args).toEqual(["new-session", "-d", "-s", rec.tmuxSession!, "-c", "/p", "-e", "RP_SPAWN_ID=01JABCDEFGHJKMNPQRSTVWXYZ0", "--", "gentle-shell"]);
     expect(rec.tmuxSession).toMatch(/^rp-[a-z0-9]{8}$/);
     await b.kill(rec);
     expect(f.calls[1]!.args).toEqual(["kill-session", "-t", rec.tmuxSession]);
@@ -343,7 +343,8 @@ describe("HostManager", () => {
   it("supports sessionId to resume a session (pi --session <id>)", async () => {
     const { mgr, f, root } = mk("linux", linuxTmux);
     const rec = await mgr.spawn({ cwd: path.join(root, "proj"), sessionId: "01JABCDEFGHJKMNPQRSTVWXYZ0" });
-    expect(f.calls.find((c) => c.args[0] === "new-session")!.args.at(-1)).toBe("gentle-shell --session 01JABCDEFGHJKMNPQRSTVWXYZ0");
+    const newSessionArgs = f.calls.find((c) => c.args[0] === "new-session")!.args;
+    expect(newSessionArgs.slice(newSessionArgs.indexOf("--") + 1)).toEqual(["gentle-shell", "--session", "01JABCDEFGHJKMNPQRSTVWXYZ0"]);
     await expect(mgr.spawn({ cwd: path.join(root, "proj"), sessionId: "bad; rm -rf /" })).rejects.toThrow(/invalid sessionId/);
     await mgr.kill(rec.spawnId);
   });
@@ -721,6 +722,7 @@ describe("service installation", () => {
       expect(fs.existsSync(xmlPath)).toBe(false);
       expect(f.calls.map((call) => [call.cmd, call.args])).toEqual([
         ["schtasks", ["/Create", "/XML", xmlPath, "/TN", "rp-host", "/F"]],
+        ["schtasks", ["/End", "/TN", "rp-host"]],
         ["schtasks", ["/Run", "/TN", "rp-host"]],
       ]);
     } finally {
@@ -910,7 +912,7 @@ Estado: Listo
     expect(esReadyResult.running).toBe(false);
     expect(esReadyResult.details?.taskState).toBe("Ready");
 
-    // 5. PowerShell fails, unknown localized label ("Statut: Inconnu") -> treated as unknown, not "not running"
+    // 5. PowerShell fails, unknown localized label ("Statut: Inconnu") -> treated as unknown, conservatively not running
     const unknownFixture = `Folder: \\
 TaskName: \\rp-host
 Statut: Inconnu
@@ -921,7 +923,7 @@ Statut: Inconnu
       "schtasks /Query /TN rp-host /V /FO LIST": () => ({ stdout: unknownFixture }),
     });
     const unknownResult = await inspectService({ ...spec, platform: "win32", home }, fallbackUnknown.run);
-    expect(unknownResult.running).toBe(true);
+    expect(unknownResult.running).toBe(false);
     expect(unknownResult.details?.taskState).toBe("Unknown");
   });
   it("tolerates UTF-16 encoded XML with BOM and NUL bytes from schtasks /Query /XML", async () => {

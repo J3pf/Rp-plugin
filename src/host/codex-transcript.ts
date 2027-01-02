@@ -4,7 +4,7 @@ import { LIMITS } from "../extension/forwarder.ts";
 import { MAX_SNAPSHOT_BYTES, SNAPSHOT_LIMIT, type SnapshotEntry } from "../extension/snapshot.ts";
 import type { ImageRef } from "../shared/media-upload.ts";
 import type { SubagentUpdateEvent } from "../shared/protocol.ts";
-import { truncateBytes } from "../shared/util.ts";
+import { safeDurationMs, truncateBytes } from "../shared/util.ts";
 import {
   extractSessionTopic,
   parseAgyArgs,
@@ -301,6 +301,7 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
   private lastUsage: CodexUsageDetail | null = null;
   private lastUserEmit: LastMessageEmit | null = null;
   private lastAssistantEmit: LastMessageEmit | null = null;
+  private pendingReset = false;
 
   private readonly mediaOpts: TranscriptMediaOptions;
 
@@ -318,6 +319,12 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
 
   get byteOffset(): number {
     return this.offset;
+  }
+
+  consumeReset(): boolean {
+    const wasReset = this.pendingReset;
+    this.pendingReset = false;
+    return wasReset;
   }
 
   getSubagents(): SubagentUpdateEvent[] {
@@ -406,6 +413,7 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
 
     if (chunk.reset) {
       this.resetState();
+      this.pendingReset = true;
     }
     if (chunk.skippedLeadingBytes) {
       this.hadEarlierBytesOnDisk = true;
@@ -475,9 +483,9 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
       ms = Math.floor(rawTs);
     } else if (typeof rawTs === "string" && rawTs.trim()) {
       const parsed = Date.parse(rawTs);
-      if (Number.isFinite(parsed)) ms = parsed;
+      if (Number.isFinite(parsed)) ms = Math.floor(parsed);
     }
-    if (!Number.isFinite(ms)) {
+    if (!Number.isFinite(ms) || ms <= 0) {
       ms = Date.now();
     }
     if (ms <= this.lastTimestampMs) {
@@ -719,7 +727,7 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
       }
       const toolName =
         pending?.name ?? (typeof payload.name === "string" && payload.name.trim() ? payload.name.trim() : "tool");
-      const startedAt = pending?.at ?? at;
+      const durationMs = safeDurationMs(pending?.at, at);
 
       const rawOut = extractToolOutputText(payload.output);
       const isError = isCodexToolOutputError(payload, rawOut);
@@ -742,7 +750,7 @@ export class CodexTranscriptReader implements AgentTranscriptReader {
         toolCallId,
         toolName,
         isError,
-        durationMs: Math.max(0, at - startedAt),
+        ...(durationMs !== undefined ? { durationMs } : {}),
         ...(isRedacted ? {} : { result: resultObj, ...(truncated ? { truncated: true } : {}) }),
       });
     }

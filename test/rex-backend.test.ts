@@ -96,7 +96,7 @@ describe("rex backend", () => {
     await b.kill(rec);
     expect(f.calls[2]).toEqual({
       cmd: "rex",
-      args: ["kill", "session:01a21d57-93f1-7ae7-89a5-a9a54a224205"],
+      args: ["kill", "--", "session:01a21d57-93f1-7ae7-89a5-a9a54a224205"],
     });
   });
 
@@ -114,7 +114,7 @@ describe("rex backend", () => {
     });
     expect(f.calls[0]!.args.slice(0, 3)).toEqual(["-S", "devbox", "new"]);
     await b.kill(rec);
-    expect(f.calls[1]!.args).toEqual(["-S", "devbox", "kill", "session:01a21d57-93f1-7ae7-89a5-a9a54a224205"]);
+    expect(f.calls[1]!.args).toEqual(["-S", "devbox", "kill", "--", "session:01a21d57-93f1-7ae7-89a5-a9a54a224205"]);
   });
 
   it("wires rex into config, HostManager detection/resolution, and HostConnection protocol", async () => {

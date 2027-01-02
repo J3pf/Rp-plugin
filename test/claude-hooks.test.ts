@@ -32,7 +32,7 @@ function makeCfg(overrides: Partial<RpConfig> = {}): RpConfig {
 }
 
 describe("Claude Code PreToolUse hook", () => {
-  it("allows non-Bash tools and safe Bash commands without touching the gate socket", async () => {
+  it("defers non-Bash tools to ask and allows safe Bash commands without touching the gate socket", async () => {
     const cfg = makeCfg();
     const readRes = await runClaudeHook(
       cfg,
@@ -42,7 +42,7 @@ describe("Claude Code PreToolUse hook", () => {
     expect(readRes).toEqual({
       hookSpecificOutput: {
         hookEventName: "PreToolUse",
-        permissionDecision: "allow",
+        permissionDecision: "ask",
       },
     });
 

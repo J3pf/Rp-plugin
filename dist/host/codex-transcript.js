@@ -1,6 +1,6 @@
 import { LIMITS } from "../extension/forwarder.js";
 import { MAX_SNAPSHOT_BYTES, SNAPSHOT_LIMIT } from "../extension/snapshot.js";
-import { truncateBytes } from "../shared/util.js";
+import { safeDurationMs, truncateBytes } from "../shared/util.js";
 import { extractSessionTopic, parseAgyArgs, readTranscriptChunk, summarizeAgyToolTask, toNonNegInt, } from "./bridge/agy-normalize.js";
 import { CODEX_DEFAULT_WINDOW } from "./bridge/external-metadata.js";
 import { MAX_PENDING_TOOLS, attachUploadedMediaToEntries, buildBoundedTranscriptSnapshot, collectMarkdownImageBlocks, collectMobileAttachmentImageBlocks, computeLastActivityAt, } from "./bridge/transcript-reader.js";
@@ -251,6 +251,7 @@ export class CodexTranscriptReader {
     lastUsage = null;
     lastUserEmit = null;
     lastAssistantEmit = null;
+    pendingReset = false;
     mediaOpts;
     constructor(transcriptPath, redact = () => false, mediaOpts = {}) {
         this.transcriptPath = transcriptPath;
@@ -262,6 +263,11 @@ export class CodexTranscriptReader {
     }
     get byteOffset() {
         return this.offset;
+    }
+    consumeReset() {
+        const wasReset = this.pendingReset;
+        this.pendingReset = false;
+        return wasReset;
     }
     getSubagents() {
         return [];
@@ -338,6 +344,7 @@ export class CodexTranscriptReader {
             return liveEvents;
         if (chunk.reset) {
             this.resetState();
+            this.pendingReset = true;
         }
         if (chunk.skippedLeadingBytes) {
             this.hadEarlierBytesOnDisk = true;
@@ -408,9 +415,9 @@ export class CodexTranscriptReader {
         else if (typeof rawTs === "string" && rawTs.trim()) {
             const parsed = Date.parse(rawTs);
             if (Number.isFinite(parsed))
-                ms = parsed;
+                ms = Math.floor(parsed);
         }
-        if (!Number.isFinite(ms)) {
+        if (!Number.isFinite(ms) || ms <= 0) {
             ms = Date.now();
         }
         if (ms <= this.lastTimestampMs) {
@@ -621,7 +628,7 @@ export class CodexTranscriptReader {
                 this.pendingTools.delete(toolCallId);
             }
             const toolName = pending?.name ?? (typeof payload.name === "string" && payload.name.trim() ? payload.name.trim() : "tool");
-            const startedAt = pending?.at ?? at;
+            const durationMs = safeDurationMs(pending?.at, at);
             const rawOut = extractToolOutputText(payload.output);
             const isError = isCodexToolOutputError(payload, rawOut);
             const { text, truncated } = truncateBytes(rawOut, LIMITS.resultMaxBytes);
@@ -642,7 +649,7 @@ export class CodexTranscriptReader {
                 toolCallId,
                 toolName,
                 isError,
-                durationMs: Math.max(0, at - startedAt),
+                ...(durationMs !== undefined ? { durationMs } : {}),
                 ...(isRedacted ? {} : { result: resultObj, ...(truncated ? { truncated: true } : {}) }),
             });
         }

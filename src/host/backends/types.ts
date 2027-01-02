@@ -36,6 +36,8 @@ export interface SpawnRecord {
   herdr: { workspaceId: string | null; tabId?: string | null; paneId: string; ownsWorkspace?: boolean } | null;
   tmuxSession: string | null;
   rex?: RexSpawnLocation | null;
+  pid?: number | null;
+  externalCli?: boolean;
   createdAt: number;
   name?: string;
   worktreePath?: string | null;

@@ -68,7 +68,12 @@ export class HerdrAdapter implements MultiplexerAdapter {
     return sortHerdrAgentsForDisplay(agents, sortMode);
   }
 
+  private isValidPaneId(paneId: string): boolean {
+    return !!paneId && !paneId.startsWith("-");
+  }
+
   async deliverPrompt(paneId: string, text: string): Promise<MultiplexerPromptResult> {
+    if (!this.isValidPaneId(paneId)) return { ok: false, error: "unavailable", detail: "invalid paneId" };
     const textArgs = text.startsWith("-") ? ["--", text] : [text];
     const res = await this.runner("herdr", ["agent", "prompt", paneId, ...textArgs], {
       timeoutMs: 10_000,
@@ -84,6 +89,7 @@ export class HerdrAdapter implements MultiplexerAdapter {
   }
 
   async sendText(paneId: string, text: string, timeoutMs = 5_000): Promise<boolean> {
+    if (!this.isValidPaneId(paneId)) return false;
     const textArgs = text.startsWith("-") ? ["--", text] : [text];
     const res = await this.runner("herdr", ["pane", "send-text", paneId, ...textArgs], {
       timeoutMs,
@@ -93,8 +99,9 @@ export class HerdrAdapter implements MultiplexerAdapter {
   }
 
   async sendKeys(paneId: string, keys: readonly string[], timeoutMs = 5_000): Promise<boolean> {
+    if (!this.isValidPaneId(paneId)) return false;
     if (!keys.length) return true;
-    const res = await this.runner("herdr", ["pane", "send-keys", paneId, ...keys], {
+    const res = await this.runner("herdr", ["pane", "send-keys", paneId, "--", ...keys], {
       timeoutMs,
       env: this.env(),
     });
@@ -102,6 +109,7 @@ export class HerdrAdapter implements MultiplexerAdapter {
   }
 
   async capturePane(paneId: string, lines = 60): Promise<string | null> {
+    if (!this.isValidPaneId(paneId)) return null;
     const res = await this.runner("herdr", ["pane", "read", "--source", "recent", "--lines", String(lines), paneId], {
       timeoutMs: 3_000,
       env: this.env(),
@@ -112,6 +120,7 @@ export class HerdrAdapter implements MultiplexerAdapter {
   }
 
   async closePane(paneId: string): Promise<boolean> {
+    if (!this.isValidPaneId(paneId)) return false;
     const res = await this.runner("herdr", ["pane", "close", paneId], {
       timeoutMs: 5_000,
       env: this.env(),

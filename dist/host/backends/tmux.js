@@ -34,9 +34,10 @@ export class TmuxBackend {
     }
     async spawn(req) {
         const session = tmuxSessionName(req.spawnId);
-        // tmux runs the command string through the user's shell: the launcher comes from host.json (trusted), never from the phone
-        const cmd = splitCommand(req.launcherCommand).length ? req.launcherCommand : "pi";
-        const r = await this.d.run("tmux", ["new-session", "-d", "-s", session, "-c", req.cwd, "-e", `RP_SPAWN_ID=${req.spawnId}`, cmd]);
+        const parts = req.launcherArgs ?? splitCommand(req.launcherCommand);
+        const argv = parts.length ? parts : ["pi"];
+        const envFlags = ["-e", `RP_SPAWN_ID=${req.spawnId}`];
+        const r = await this.d.run("tmux", ["new-session", "-d", "-s", session, "-c", req.cwd, ...envFlags, "--", ...argv]);
         if (r.code !== 0)
             throw new HostError("internal", `tmux failed: ${r.stderr.trim()}`);
         return { spawnId: req.spawnId, backend: "tmux", herdr: null, tmuxSession: session, createdAt: Date.now(), name: req.name };

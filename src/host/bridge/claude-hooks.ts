@@ -73,7 +73,7 @@ export async function runClaudeHook(
 
   const rawToolName = rec.tool_name.trim();
   if (rawToolName !== "Bash") {
-    return toClaudeHookOutput({ decision: "allow" });
+    return toClaudeHookOutput({ decision: "ask" });
   }
 
   const toolInput =
@@ -135,8 +135,15 @@ export function installClaudeHooks(
 ): string {
   const settingsFile = path.join(home, ".claude", "settings.json");
   let current: Record<string, unknown> = {};
-  if (fs.existsSync(settingsFile)) {
-    const raw = fs.readFileSync(settingsFile, "utf8");
+  let raw: string | null = null;
+  try {
+    raw = fs.readFileSync(settingsFile, "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw e;
+    }
+  }
+  if (raw !== null && raw.trim() !== "") {
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new Error(`Invalid Claude settings.json structure: ${settingsFile}`);

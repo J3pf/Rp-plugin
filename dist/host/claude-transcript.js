@@ -11,6 +11,7 @@ const MAX_SUBAGENTS = 100;
 const MAX_SUBAGENT_RESULT_BYTES = 4096;
 const MAX_SEEN_IDS = 8192;
 const MAX_CURSOR_BYTES = 256;
+const MAX_GENERIC_TOOL_ARG_KEYS = 64;
 const IGNORED_ENTRY_TYPES = new Set([
     "queue-operation",
     "last-prompt",
@@ -170,7 +171,11 @@ export function normalizeClaudeToolUse(toolCallId, rawName, rawInput) {
         }
         default: {
             const safeArgs = {};
+            let count = 0;
             for (const [k, v] of Object.entries(input)) {
+                if (count >= MAX_GENERIC_TOOL_ARG_KEYS)
+                    break;
+                count++;
                 safeArgs[k] = typeof v === "string" ? truncateBytes(v, 2048).text : truncateJsonValue(v, 2048).value;
             }
             return {
@@ -206,6 +211,7 @@ export class ClaudeTranscriptReader {
     lastTopic = null;
     lastModel = null;
     lastContextUsage = null;
+    pendingReset = false;
     mediaOpts;
     constructor(transcriptPath, redact = () => false, mediaOpts = {}) {
         this.transcriptPath = transcriptPath;
@@ -217,6 +223,11 @@ export class ClaudeTranscriptReader {
     }
     get byteOffset() {
         return this.offset;
+    }
+    consumeReset() {
+        const wasReset = this.pendingReset;
+        this.pendingReset = false;
+        return wasReset;
     }
     getSessionTopic() {
         if (this.redact())
@@ -366,6 +377,7 @@ export class ClaudeTranscriptReader {
             return liveEvents;
         if (chunk.reset) {
             this.resetState();
+            this.pendingReset = true;
         }
         if (chunk.skippedLeadingBytes) {
             this.hadEarlierBytesOnDisk = true;
@@ -398,14 +410,14 @@ export class ClaudeTranscriptReader {
                 if (entryType === "user" && entry.isMeta === true)
                     continue;
                 const seq = this.lineSeq++;
+                const lineByteStart = chunk.lineByteStarts[li];
                 const rawUuid = typeof entry.uuid === "string" ? entry.uuid.trim() : "";
-                const dedupeKey = rawUuid || `line:${seq}`;
+                const dedupeKey = rawUuid || (typeof lineByteStart === "number" ? `off:${lineByteStart}` : `line:${seq}`);
                 if (this.seenIds.has(dedupeKey))
                     continue;
                 this.seenIds.add(dedupeKey);
                 const beforeEntriesLen = this.entries.length;
                 this.processEntry(entry, dedupeKey, liveEvents);
-                const lineByteStart = chunk.lineByteStarts[li];
                 if (typeof lineByteStart === "number") {
                     for (let ei = beforeEntriesLen; ei < this.entries.length; ei++) {
                         this.entryByteOffsets.set(this.entries[ei].eid, lineByteStart);
@@ -824,6 +836,7 @@ export class ClaudeTranscriptReader {
             if (!victim)
                 break;
             this.subagents.delete(victim);
+            this.subagentObservedAt.delete(victim);
         }
     }
 }
