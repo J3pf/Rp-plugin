@@ -1,5 +1,6 @@
 # RP — Escalabilidad, resiliencia e independencia
 
+> **Registro histórico de decisiones.** La distribución actual de `@j3pf/pi-rp` y `@j3pf/rp-relay` usa GitHub Releases / refs Git, no npm público.
 > Copia canónica en `rp-relay/docs/RESILIENCIA.md` (copiada en `rp-plugin` y `rp-app`).
 > Decisiones del usuario (2026-10-13): **PC de la empresa = Windows**, **PC personal = Linux**; la política de la
 > empresa permite pasar el contenido por el relay propio; **usa el modo Auto de gentle-pi**; la solución debe ser

@@ -1,0 +1,23 @@
+{
+	"description": "Deterministic P-256 ECDH + HKDF-SHA256 + AES-256-GCM E2E test vector (PROTOCOLO-V2)",
+	"device": {
+		"secretJwkB64Url": "eyJrZXlfb3BzIjpbImRlcml2ZUJpdHMiXSwiZXh0Ijp0cnVlLCJrdHkiOiJFQyIsIngiOiI3RVppYzhJMGlKSFlwbDFUNVQyZUh0bGVjODFrUG41VkJyQVp0LVdpdHpzIiwieSI6ImtEc2djRDN6bEdNM29PRzdzQ1l0ZWtWR2pWWkZtRkczNTA3ektwMTF4dDgiLCJjcnYiOiJQLTI1NiIsImQiOiJibXR4V3Q5UzBoVnpEQ3FLQVNtb2tmeWxPbE1reDh2VjFuTDRQb3ZQcHJJIn0",
+		"pubkey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE7EZic8I0iJHYpl1T5T2eHtlec81kPn5VBrAZt-WitzuQOyBwPfOUYzeg4buwJi16RUaNVkWYUbfnTvMqnXXG3w",
+		"keyId": "D2Ke3ZbbXLjJUfuWODG0Nn"
+	},
+	"machine": {
+		"secretJwkB64Url": "eyJrZXlfb3BzIjpbImRlcml2ZUJpdHMiXSwiZXh0Ijp0cnVlLCJrdHkiOiJFQyIsIngiOiJkZ1dKMVpxQ3NGNDJVbk5kWFU1aE9UMUEzUlBzZ3N2OHR1U1JhMWpuM2RNIiwieSI6ImdvZ0xGa0I1U1Q0RENZR2tVUFFQQS1OaERPc050UEhkYmtWUE5TaTJ0NlkiLCJjcnYiOiJQLTI1NiIsImQiOiI4U1M4R3U3VEVCXzFXMjRka0g2UEpscnA2Z3RlNXV0QjVLOWZtRzJpdkFRIn0",
+		"pubkey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEdgWJ1ZqCsF42UnNdXU5hOT1A3RPsgsv8tuSRa1jn3dOCiAsWQHlJPgMJgaRQ9A8D42EM6w208d1uRU81KLa3pg",
+		"keyId": "7vJ2uBhyGe42fMFhu0OFqu"
+	},
+	"t": "user.message",
+	"id": "01JA0000000000000000000V01",
+	"aadB64Url": "RDJLZTNaYmJYTGpKVWZ1V09ERzBObgB1c2VyLm1lc3NhZ2UAMDFKQTAwMDAwMDAwMDAwMDAwMDAwMDBWMDE",
+	"plaintext": "Hola RemotePi E2E vector ✓",
+	"sealed": {
+		"s": 1,
+		"k": "D2Ke3ZbbXLjJUfuWODG0Nn",
+		"n": "aHBwso0NZerK7Udb",
+		"c": "sk3smfkpWW8tTcYQhz8HFxaalt6EiAbDeK5XZ05iTwJDcg4c1XQ4TiKF66Q"
+	}
+}

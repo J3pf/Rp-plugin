@@ -136,3 +136,80 @@ export function isBlockedSecretPath(filePath: string, platform: NodeJS.Platform 
   }
   return false;
 }
+
+/**
+ * Atomically opens an existing regular non-symlink file with O_NOFOLLOW | O_NONBLOCK and verifies
+ * via fstatSync that `isFile()`, `dev`, and `ino` match the initial lstatSync (TOCTOU-safe).
+ * Caller is responsible for closing `fd`. Returns `null` on missing, symlink, FIFO, dir, or error.
+ */
+export function openRegularNoFollow(filePath: string): { fd: number; st: fs.Stats } | null {
+  if (!filePath || filePath.includes("\0")) return null;
+  let pre: fs.Stats;
+  try {
+    pre = fs.lstatSync(filePath);
+  } catch {
+    return null;
+  }
+  if (!pre.isFile() || pre.isSymbolicLink()) return null;
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  let fd: number;
+  try {
+    fd = fs.openSync(filePath, flags);
+  } catch {
+    return null;
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.dev !== pre.dev || st.ino !== pre.ino) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+      return null;
+    }
+    return { fd, st };
+  } catch {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      /* ignore */
+    }
+    return null;
+  }
+}
+
+/** Reads a regular non-symlink file up to `maxBytes` using `openRegularNoFollow`. Returns `null` if > `maxBytes` or invalid. */
+export function readRegularFileNoFollow(filePath: string, maxBytes: number): Buffer | null {
+  if (!Number.isFinite(maxBytes) || maxBytes < 0) return null;
+  const opened = openRegularNoFollow(filePath);
+  if (!opened) return null;
+  const { fd, st } = opened;
+  try {
+    const cap = Math.floor(maxBytes);
+    if (st.size > cap) return null;
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.max(1, Math.min(64 * 1024, cap + 1));
+    const scratch = Buffer.allocUnsafe(chunkSize);
+    while (true) {
+      const remaining = cap + 1 - total;
+      if (remaining <= 0) return null;
+      const toRead = Math.min(chunkSize, remaining);
+      const n = fs.readSync(fd, scratch, 0, toRead, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > cap) return null;
+      chunks.push(Buffer.from(scratch.subarray(0, n)));
+    }
+    return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
+  } catch {
+    return null;
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      /* ignore */
+    }
+  }
+}

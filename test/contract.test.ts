@@ -161,27 +161,26 @@ describe("wire contract (PROTOCOLO v1)", () => {
 
     if (hasRelayFixtures) {
       const allFiles = fs.readdirSync(relayDir).filter((f) => f.endsWith(".json")).sort();
-      const pluginChannels = ["up__", "hostUp__", "down__", "hostDown__"];
-      const validFiles = allFiles.filter(
-        (f) => pluginChannels.some((p) => f.startsWith(p)) && f.endsWith(".valid.json"),
-      );
-      const invalidFiles = allFiles.filter(
-        (f) => pluginChannels.some((p) => f.startsWith(p)) && f.endsWith(".invalid.json"),
-      );
+      const pluginChannels = ["up__", "hostUp__", "down__", "hostDown__", "envelope__"];
+      const matchesSweep = (f: string) =>
+        pluginChannels.some((p) => f.startsWith(p)) ||
+        (f.startsWith("appUp__host.") && !f.startsWith("appUp__host.preview.open__"));
+      const validFiles = allFiles.filter((f) => matchesSweep(f) && f.endsWith(".valid.json"));
+      const invalidFiles = allFiles.filter((f) => matchesSweep(f) && f.endsWith(".invalid.json"));
 
-      expect(validFiles.length).toBeGreaterThanOrEqual(60);
+      expect(validFiles.length).toBeGreaterThanOrEqual(80);
 
       const failures: string[] = [];
       for (const file of validFiles) {
         const canonical = JSON.parse(fs.readFileSync(path.join(relayDir, file), "utf8"));
-        if (!validators[canonical.t]) {
+        if (!file.startsWith("envelope__") && !validators[canonical.t]) {
           failures.push(`${file}: missing validator for "${canonical.t}"`);
           continue;
         }
         const errs = validateEnvelope(canonical);
         if (errs.length > 0) failures.push(`${file}: ${errs.join("; ")}`);
       }
-      expect(failures, "all valid Rp-relay up/hostUp/down/hostDown fixtures must pass").toEqual([]);
+      expect(failures, "all valid Rp-relay up/hostUp/down/hostDown/envelope/appUp__host.* fixtures must pass").toEqual([]);
 
       const missedInvalid: string[] = [];
       for (const file of invalidFiles) {
@@ -189,7 +188,7 @@ describe("wire contract (PROTOCOLO v1)", () => {
         const errs = validateEnvelope(canonical);
         if (errs.length === 0) missedInvalid.push(`${file} (${canonical.t})`);
       }
-      expect(missedInvalid, "invalid Rp-relay up/hostUp/down/hostDown fixtures must be rejected").toEqual([]);
+      expect(missedInvalid, "invalid Rp-relay up/hostUp/down/hostDown/envelope/appUp__host.* fixtures must be rejected").toEqual([]);
     }
   });
 

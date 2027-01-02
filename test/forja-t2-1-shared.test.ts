@@ -70,11 +70,15 @@ describe("T2.1 Foundation — S1: E2E crypto & directory parity", () => {
     expect(parseDevices(many)).toHaveLength(64);
   });
 
-  it("verifies cross-repo e2e-vector.json from Rp-relay", () => {
+  it("verifies cross-repo e2e-vector.json (frozen local copy + sibling parity)", () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
-    const vecPath = path.resolve(here, "../../Rp-relay/packages/protocol/fixtures/e2e-vector.json");
-    if (!fs.existsSync(vecPath)) return;
-    const vec = JSON.parse(fs.readFileSync(vecPath, "utf8")) as {
+    const localVecPath = path.resolve(here, "fixtures/e2e-vector.json");
+    const relayVecPath = path.resolve(here, "../../Rp-relay/packages/protocol/fixtures/e2e-vector.json");
+    const localRaw = fs.readFileSync(localVecPath, "utf8");
+    if (fs.existsSync(relayVecPath)) {
+      expect(JSON.parse(localRaw)).toEqual(JSON.parse(fs.readFileSync(relayVecPath, "utf8")));
+    }
+    const vec = JSON.parse(localRaw) as {
       device: { secretJwkB64Url: string; pubkey: string; keyId: string };
       machine: { secretJwkB64Url: string; pubkey: string; keyId: string };
       t: string;

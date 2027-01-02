@@ -289,3 +289,26 @@ export function safeDurationMs(startedAt, endedAt, sourceDuration) {
     }
     return undefined;
 }
+/** Parent environment secrets scrubbed before spawning host/serve/bridge child processes. */
+export const SCRUBBED_CHILD_ENV_KEYS = [
+    "RP_SERVE_TUNNEL_TOKEN",
+    "TUNNEL_TOKEN",
+    "ANTIGRAVITY_CSRF_TOKEN",
+    "ENGRAM_HTTP_TOKEN",
+];
+/** Clone a process env for spawned child processes, stripping unrelated parent secrets first. */
+export function sanitizeChildEnv(baseEnv = process.env, extra) {
+    const out = { ...baseEnv };
+    for (const key of SCRUBBED_CHILD_ENV_KEYS) {
+        delete out[key];
+    }
+    if (extra) {
+        for (const [k, v] of Object.entries(extra)) {
+            if (v === undefined)
+                delete out[k];
+            else
+                out[k] = v;
+        }
+    }
+    return out;
+}

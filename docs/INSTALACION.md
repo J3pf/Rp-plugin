@@ -198,18 +198,16 @@ Siempre comienza ejecutando `/rp doctor` dentro de Pi. Este comando comprueba:
 * **Solución:**
   1. Verifica que el relay responda vía HTTP:
      ```bash
-     curl -I http://IP_O_DOMINIO_RELAY:8787/v1/healthz
+     curl -I http://IP_O_DOMINIO_RELAY:8787/healthz
      ```
   2. Si estás tras un proxy corporativo que bloquea WebSockets, el plugin cambia automáticamente a **HTTP long-poll**. Puedes forzar la variable de entorno antes de lanzar Pi:
      ```bash
      export HTTP_PROXY="http://proxy.empresa.com:8080"
      export HTTPS_PROXY="http://proxy.empresa.com:8080"
      ```
-  3. En redes corporativas estrictas, añade tu CA raíz en `~/.config/rp/config.json`:
-     ```json
-     {
-       "caFile": "/ruta/a/certificado-empresa.crt"
-     }
+  3. En redes corporativas estrictas, configura tu CA raíz mediante la variable de entorno estándar de Node.js:
+     ```bash
+     export NODE_EXTRA_CA_CERTS="/ruta/a/certificado-empresa.crt"
      ```
 
 ---

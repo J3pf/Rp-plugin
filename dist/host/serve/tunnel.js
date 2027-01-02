@@ -1,24 +1,8 @@
 import os from "node:os";
-import { errMsg } from "../../shared/util.js";
+import { errMsg, sanitizeChildEnv } from "../../shared/util.js";
 import { run as execRunner } from "../runner.js";
 import { ChildSupervisor } from "./supervisor.js";
-const SCRUBBED_CHILD_ENV_KEYS = ["RP_SERVE_TUNNEL_TOKEN", "TUNNEL_TOKEN", "ANTIGRAVITY_CSRF_TOKEN", "ENGRAM_HTTP_TOKEN"];
-/** Clone a process env for spawned serve/tunnel children, stripping unrelated parent secrets first. */
-export function sanitizeChildEnv(baseEnv = process.env, extra) {
-    const out = { ...baseEnv };
-    for (const key of SCRUBBED_CHILD_ENV_KEYS) {
-        delete out[key];
-    }
-    if (extra) {
-        for (const [k, v] of Object.entries(extra)) {
-            if (v === undefined)
-                delete out[k];
-            else
-                out[k] = v;
-        }
-    }
-    return out;
-}
+export { sanitizeChildEnv };
 const DEFAULT_TIMEOUT_MS = 60_000;
 const VIRTUAL_IFACE_RE = /^(docker|br-|veth|virbr|cni|flannel|kube|podman|tailscale|utun|tun|tap|wg|lo(?:\d|$)|virtualbox|vboxnet|vmware|vmnet)/i;
 function isRfc1918Ipv4(ip) {

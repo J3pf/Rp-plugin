@@ -1,27 +1,9 @@
 import os from "node:os";
-import { errMsg } from "../../shared/util.ts";
+import { errMsg, sanitizeChildEnv } from "../../shared/util.ts";
 import { run as execRunner } from "../runner.ts";
 import { ChildSupervisor } from "./supervisor.ts";
 
-const SCRUBBED_CHILD_ENV_KEYS = ["RP_SERVE_TUNNEL_TOKEN", "TUNNEL_TOKEN", "ANTIGRAVITY_CSRF_TOKEN", "ENGRAM_HTTP_TOKEN"] as const;
-
-/** Clone a process env for spawned serve/tunnel children, stripping unrelated parent secrets first. */
-export function sanitizeChildEnv(
-  baseEnv: NodeJS.ProcessEnv = process.env,
-  extra?: NodeJS.ProcessEnv,
-): NodeJS.ProcessEnv {
-  const out: NodeJS.ProcessEnv = { ...baseEnv };
-  for (const key of SCRUBBED_CHILD_ENV_KEYS) {
-    delete out[key];
-  }
-  if (extra) {
-    for (const [k, v] of Object.entries(extra)) {
-      if (v === undefined) delete out[k];
-      else out[k] = v;
-    }
-  }
-  return out;
-}
+export { sanitizeChildEnv };
 
 export type TunnelProviderName = "cloudflared" | "cloudflare-named" | "tailscale" | "tailscale-serve" | "lan" | "none";
 

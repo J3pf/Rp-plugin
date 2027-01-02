@@ -4,7 +4,7 @@ Lo automatizado (`npm test`) cubre la lógica, la conexión, el contrato, Pi rea
 sólo se puede comprobar a mano, en tus dos PCs y con la app. Marca cada casilla por PC (Linux personal / Windows empresa).
 
 ## 0. Preparación
-- [ ] `pi install npm:@j3pf/pi-rp` **y** `gentle-shell install npm:@j3pf/pi-rp`.
+- [ ] `pi install git:github.com/J3pf/Rp-plugin@v0.12.1` **y** `gentle-shell install git:github.com/J3pf/Rp-plugin@v0.12.1`.
 - [ ] `/rp pair … --name … --context personal|work`; `/rp doctor` sin `✗` (los `!` se leen: herdr y gentle-shell son opcionales).
 - [ ] La PC aparece en la app con su color/contexto; `/rp status` → conectado, transporte `ws` (o `longpoll` tras proxy).
 

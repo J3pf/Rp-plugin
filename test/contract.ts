@@ -180,7 +180,7 @@ const isPromptSealedView = (v: unknown) =>
 
 export const promptOpenShape: Shape = {
   promptId: isId,
-  agentId: (v) => isStr(v) && String(v).includes(":"),
+  agentId: (v) => isId(v) && String(v).includes(":"),
   kind: promptKind,
   category,
   title: (v) => isStr(v) || isSealed(v),
@@ -247,8 +247,11 @@ const isAttachment = (a: unknown) =>
 
 const isPubKey = (v: unknown) => typeof v === "string" && /^[A-Za-z0-9_-]{75,200}$/.test(v);
 const isCap = (v: unknown) => typeof v === "string" && v.length >= 1 && v.length <= 32;
+const isCaps = (v: unknown) => Array.isArray(v) && v.length <= 16 && v.every(isCap);
+const boundedArray = (fn: (x: unknown) => boolean, max: number) => (v: unknown) =>
+  Array.isArray(v) && v.length <= max && v.every(fn);
 const isAgentDeviceEntry = (dev: unknown) =>
-  isObj(dev) && isId(dev.deviceId) && isPubKey(dev.pubkey) && opt((c) => Array.isArray(c) && c.length <= 16 && c.every(isCap))(dev.caps);
+  isObj(dev) && isId(dev.deviceId) && isPubKey(dev.pubkey) && opt(isCaps)(dev.caps);
 const isDeviceDirectory = (v: unknown) => Array.isArray(v) && v.length <= 64 && v.every(isAgentDeviceEntry);
 
 // ---- Agent Control schemas ----
@@ -505,7 +508,7 @@ const isAgyControlState = (v: unknown) =>
   isObj(v) &&
   isBool(v.available) &&
   optNullable(agyEffortLevel)(v.effort) &&
-  opt(arrayOf(agyEffortLevel))(v.availableEfforts) &&
+  opt(boundedArray(agyEffortLevel, 8))(v.availableEfforts) &&
   opt(isBool)(v.showThinking) &&
   optNullable(agyExecutionMode)(v.mode) &&
   optNullable(isAnyStr)(v.conversationId) &&
@@ -632,7 +635,7 @@ const isHostGentleBotDaily = (v: unknown) =>
   opt(isAnyStr)(v.workKey) &&
   opt(isAnyStr)(v.text) &&
   opt(isAnyStr)(v.time) &&
-  opt(arrayOf((d) => isInt(d) && (d as number) >= 0 && (d as number) <= 6))(v.days) &&
+  opt(boundedArray((d) => isInt(d) && (d as number) >= 0 && (d as number) <= 6, 7))(v.days) &&
   opt(isAnyStr)(v.clockTime);
 
 const isHostAgyConversation = (v: unknown) =>
@@ -711,11 +714,11 @@ export const validators: Record<string, (d: any) => string[]> = {
         model: nullable((v) => isObj(v) && isAnyStr(v.provider) && isAnyStr(v.id)),
         thinking: nullable(isAnyStr),
         status,
-        lastError: nullable(isAnyStr),
+        lastError: nullable((v) => typeof v === "string" && v.length <= 140),
         openPrompts: arrayOf((p) => check(p, promptOpenShape, "openPrompts[]", promptOpenOptional).length === 0),
         todos: nullable((v) => isObj(v) && Array.isArray(v.tasks)),
         subagents: (v) => Array.isArray(v) && v.length <= 20 && v.every(isAgentSubagentSummary),
-        caps: arrayOf(isStr),
+        caps: isCaps,
       },
       "hello",
       [
@@ -875,14 +878,14 @@ export const validators: Record<string, (d: any) => string[]> = {
         lastSeq: nullable(isNonNegInt),
         pendingAnswers: arrayOf(isAnswerBody),
         relayId: isAnyStr,
-        caps: arrayOf(isStr),
+        caps: isCaps,
         devices: isDeviceDirectory,
       },
       "agent.welcome",
       ["relayId", "caps", "devices"],
     ),
   "agent.devices.update": (d) =>
-    check(d, { devices: arrayOf(isAgentDeviceEntry) }, "agent.devices.update"),
+    check(d, { devices: isDeviceDirectory }, "agent.devices.update"),
   "agent.resync": (d) => (isObj(d) ? [] : ["agent.resync: not an object"]),
   "agent.abort": (d) => (isObj(d) ? [] : ["agent.abort: not an object"]),
   "user.message": (d) =>
@@ -930,7 +933,7 @@ export const validators: Record<string, (d: any) => string[]> = {
         effort: agyEffortLevel,
         agyMode: agyExecutionMode,
         name: isStr,
-        conversationIds: arrayOf(isStr),
+        conversationIds: boundedArray(isStr, 50),
       },
       "agent.control",
       [
@@ -1007,7 +1010,7 @@ export const validators: Record<string, (d: any) => string[]> = {
       {
         path: isAnyStr,
         dirs: arrayOf(isAnyStr),
-        workspaces: arrayOf(isHostWorkspace),
+        workspaces: boundedArray(isHostWorkspace, 64),
       },
       "host.dirs",
       ["workspaces"],
@@ -1194,7 +1197,7 @@ export const validators: Record<string, (d: any) => string[]> = {
         available: isBool,
         ok: isBool,
         action: hostGentleSessionsAction,
-        sessions: arrayOf(isHostGentleSessionItem),
+        sessions: boundedArray(isHostGentleSessionItem, 200),
         sessionId: isAnyStr,
         details: nullable(isHostGentleSessionDetails),
         closeAsleepSeconds: nullable((v) => isNonNegInt(v) && (v as number) <= 604_800),
@@ -1273,7 +1276,7 @@ export const validators: Record<string, (d: any) => string[]> = {
         mode: agyExecutionMode,
         sandbox: isBool,
         agent: isStr,
-        addDirs: arrayOf(isStr),
+        addDirs: boundedArray(isStr, 16),
         resumeConversationId: isStr,
       },
       "host.spawn",
@@ -1344,7 +1347,7 @@ export const validators: Record<string, (d: any) => string[]> = {
         paneId: isStr,
         backend: termBackendName,
         text: isAnyStr,
-        keys: arrayOf(isStr),
+        keys: boundedArray(isStr, 16),
       },
       "host.term.input",
       ["backend", "text", "keys"],
@@ -1408,7 +1411,7 @@ export const validators: Record<string, (d: any) => string[]> = {
         text: isAnyStr,
         workKey: isAnyStr,
         time: isAnyStr,
-        days: arrayOf((day) => isInt(day) && (day as number) >= 0 && (day as number) <= 6),
+        days: boundedArray((day) => isInt(day) && (day as number) >= 0 && (day as number) <= 6, 7),
         enabled: isBool,
       },
       "host.gentle_bots",
@@ -1429,9 +1432,9 @@ export function validateEnvelope(e: any): string[] {
     e,
     {
       v: (v) => v === 1,
-      t: isStr,
-      id: isStr,
-      re: isStr,
+      t: (v) => isStr(v) && (v as string).length <= 64,
+      id: (v) => isStr(v) && (v as string).length <= 128,
+      re: (v) => isStr(v) && (v as string).length <= 128,
       ts: isNum,
       d: isObj,
     },

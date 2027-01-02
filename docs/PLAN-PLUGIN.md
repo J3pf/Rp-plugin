@@ -1,5 +1,7 @@
 # Plan — Plugin para Pi (`rp-plugin`)
 
+> **Registro histórico de diseño.** La distribución actual de `@j3pf/pi-rp` usa refs Git (`git:github.com/J3pf/Rp-plugin@vX.Y.Z`) y GitHub Releases, no npm público. Consulta [README.md](../README.md) y [INSTALACION.md](INSTALACION.md) para los comandos vigentes.
+
 Contexto: [ARQUITECTURA.md](ARQUITECTURA.md) · Resiliencia e independencia: [RESILIENCIA.md](RESILIENCIA.md) · Compatibilidad con herdr / gentle-ai / gentle-shell y separación por PC:
 [COMPATIBILIDAD.md](COMPATIBILIDAD.md) · Contrato de red: `rp-relay/docs/PROTOCOLO.md`.
 Versiones de referencia: Pi **1.2.0**, gentle-pi **4.1.0**, herdr **0.9.3**. Las rutas `src/...` son de
