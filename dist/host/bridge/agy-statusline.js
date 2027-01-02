@@ -218,7 +218,7 @@ export function readAgyStatuslineTelemetry(conversationId, home = os.homedir(), 
         if (st.isSymbolicLink() || !st.isFile() || st.size > AGY_STATUSLINE_MAX_STDIN_BYTES)
             return null;
         const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
-        if (!raw || raw.conversationId !== conversationId)
+        if (!raw || typeof raw.conversationId !== "string" || raw.conversationId.toLowerCase() !== conversationId.toLowerCase())
             return null;
         if (typeof raw.updatedAt !== "number" || nowMs - raw.updatedAt > maxAgeMs)
             return null;

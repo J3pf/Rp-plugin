@@ -11,7 +11,7 @@ function sanitizeHeaderFilename(name) {
     return name.replace(/[\r\n"\\]/g, "_").slice(0, 200) || "file";
 }
 function openVerifiedExportFd(resolved, maxBytes) {
-    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
     let fd;
     try {
         fd = fs.openSync(resolved.realPath, flags);
@@ -70,7 +70,13 @@ async function streamMultipartUpload(url, token, agent, fd, filename, mime, maxB
     return new Promise((resolve, reject) => {
         let settled = false;
         let fileStream = null;
+        let req = null;
+        let timer;
         let fdOwnedByStream = false;
+        const hash = crypto.createHash("sha256");
+        let streamedBytes = 0;
+        let streamEnded = false;
+        let computedSha256 = null;
         const closeRawFd = () => {
             if (!fdOwnedByStream) {
                 fdOwnedByStream = true;
@@ -86,9 +92,25 @@ async function streamMultipartUpload(url, token, agent, fd, filename, mime, maxB
             if (settled)
                 return;
             settled = true;
-            clearTimeout(timer);
+            if (timer)
+                clearTimeout(timer);
+            if (fileStream && !fileStream.destroyed) {
+                try {
+                    fileStream.destroy();
+                }
+                catch {
+                    /* ignore */
+                }
+            }
+            if (req && !req.destroyed) {
+                try {
+                    req.destroy();
+                }
+                catch {
+                    /* ignore */
+                }
+            }
             if (err) {
-                fileStream?.destroy();
                 closeRawFd();
                 reject(err);
             }
@@ -96,103 +118,112 @@ async function streamMultipartUpload(url, token, agent, fd, filename, mime, maxB
                 resolve(value);
             }
         };
-        const req = lib.request(u, {
-            method: "POST",
-            agent,
-            headers: {
-                Authorization: `Bearer ${token}`,
-                "Content-Type": `multipart/form-data; boundary=${boundary}`,
-            },
-        }, (res) => {
-            const chunks = [];
-            let respBytes = 0;
-            res.on("data", (chunk) => {
-                respBytes += chunk.length;
-                if (respBytes <= 65_536)
-                    chunks.push(chunk);
+        try {
+            req = lib.request(u, {
+                method: "POST",
+                agent,
+                headers: {
+                    Authorization: `Bearer ${token}`,
+                    "Content-Type": `multipart/form-data; boundary=${boundary}`,
+                },
+            }, (res) => {
+                const chunks = [];
+                let respBytes = 0;
+                res.on("data", (chunk) => {
+                    respBytes += chunk.length;
+                    if (respBytes <= 65_536)
+                        chunks.push(chunk);
+                });
+                res.on("end", () => {
+                    const text = Buffer.concat(chunks).toString("utf8");
+                    let json;
+                    try {
+                        json = text ? JSON.parse(text) : undefined;
+                    }
+                    catch {
+                        json = undefined;
+                    }
+                    const status = res.statusCode ?? 0;
+                    if (status !== 201 && status !== 200) {
+                        const msg = typeof json?.error?.message === "string"
+                            ? json.error.message
+                            : typeof json?.message === "string"
+                                ? json.message
+                                : `upload failed (${status})`;
+                        done(new HostError(status === 413 || status === 400 ? "bad_request" : "internal", msg));
+                        return;
+                    }
+                    if (typeof json?.blobId !== "string" ||
+                        typeof json?.sha256 !== "string" ||
+                        typeof json?.size !== "number") {
+                        done(new HostError("internal", "invalid blob upload response from relay"));
+                        return;
+                    }
+                    const expectedSha256 = computedSha256 ?? hash.copy().digest("hex");
+                    if (!streamEnded || json.size !== streamedBytes || json.sha256.toLowerCase() !== expectedSha256) {
+                        done(new HostError("internal", "uploaded blob integrity check failed (sha256/size mismatch)"));
+                        return;
+                    }
+                    done(null, {
+                        blobId: json.blobId,
+                        sha256: json.sha256,
+                        size: json.size,
+                        mime: typeof json.mime === "string" ? json.mime : mime,
+                    });
+                });
+                res.on("close", () => {
+                    if (!res.complete) {
+                        done(new HostError("internal", "file upload response closed prematurely"));
+                    }
+                });
+                res.on("error", (err) => done(new HostError("internal", err.message)));
             });
-            res.on("end", () => {
-                const text = Buffer.concat(chunks).toString("utf8");
-                let json;
-                try {
-                    json = text ? JSON.parse(text) : undefined;
-                }
-                catch {
-                    json = undefined;
-                }
-                const status = res.statusCode ?? 0;
-                if (status !== 201 && status !== 200) {
-                    const msg = typeof json?.error?.message === "string"
-                        ? json.error.message
-                        : typeof json?.message === "string"
-                            ? json.message
-                            : `upload failed (${status})`;
-                    done(new HostError(status === 413 || status === 400 ? "bad_request" : "internal", msg));
+            timer = setTimeout(() => {
+                done(new HostError("internal", "file upload timed out"));
+            }, timeoutMs);
+            timer.unref?.();
+            req.on("error", (err) => done(new HostError("internal", err.message)));
+            req.write(preamble);
+            fdOwnedByStream = true;
+            fileStream = fs.createReadStream("", { fd, autoClose: true });
+            fileStream.on("data", (chunk) => {
+                const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+                streamedBytes += buf.length;
+                if (streamedBytes > maxBytes) {
+                    const limitErr = new HostError("bad_request", `file exceeds maximum export size of ${maxBytes} bytes`);
+                    done(limitErr);
                     return;
                 }
-                if (typeof json?.blobId !== "string" ||
-                    typeof json?.sha256 !== "string" ||
-                    typeof json?.size !== "number") {
-                    done(new HostError("internal", "invalid blob upload response from relay"));
-                    return;
-                }
-                done(null, {
-                    blobId: json.blobId,
-                    sha256: json.sha256,
-                    size: json.size,
-                    mime: typeof json.mime === "string" ? json.mime : mime,
-                });
-            });
-            res.on("close", () => {
-                if (!res.complete) {
-                    done(new HostError("internal", "file upload response closed prematurely"));
+                hash.update(buf);
+                if (req && !req.write(buf)) {
+                    fileStream?.pause();
+                    req.once("drain", () => {
+                        if (!settled)
+                            fileStream?.resume();
+                    });
                 }
             });
-            res.on("error", (err) => done(new HostError("internal", err.message)));
-        });
-        const timer = setTimeout(() => {
-            req.destroy(new Error("blob upload timeout"));
-            done(new HostError("internal", "file upload timed out"));
-        }, timeoutMs);
-        timer.unref?.();
-        req.on("error", (err) => done(new HostError("internal", err.message)));
-        req.write(preamble);
-        fdOwnedByStream = true;
-        fileStream = fs.createReadStream("", { fd, autoClose: true });
-        let streamedBytes = 0;
-        fileStream.on("data", (chunk) => {
-            const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-            streamedBytes += buf.length;
-            if (streamedBytes > maxBytes) {
-                const limitErr = new HostError("bad_request", `file exceeds maximum export size of ${maxBytes} bytes`);
-                fileStream?.destroy();
-                req.destroy(limitErr);
-                done(limitErr);
-                return;
-            }
-            if (!req.write(buf)) {
-                fileStream?.pause();
-                req.once("drain", () => {
-                    if (!settled)
-                        fileStream?.resume();
-                });
-            }
-        });
-        fileStream.on("error", (err) => {
-            req.destroy(err);
-            done(new HostError("internal", err.message));
-        });
-        fileStream.on("end", () => {
-            if (!settled)
-                req.end(epilogue);
-        });
+            fileStream.on("error", (err) => {
+                done(new HostError("internal", err.message));
+            });
+            fileStream.on("end", () => {
+                streamEnded = true;
+                computedSha256 = hash.digest("hex");
+                if (!settled)
+                    req?.end(epilogue);
+            });
+        }
+        catch (err) {
+            done(err instanceof HostError ? err : new HostError("internal", err instanceof Error ? err.message : String(err)));
+        }
     });
 }
 export async function exportHostFile(opts) {
     if (opts.redactContent) {
         throw new HostError("bad_request", "file export is disabled in redactContent mode");
     }
-    const maxBytes = opts.maxBytes ?? MAX_EXPORT_FILE_BYTES;
+    const rawMaxBytes = typeof opts.maxBytes === "number" && Number.isFinite(opts.maxBytes) ? opts.maxBytes : MAX_EXPORT_FILE_BYTES;
+    const maxBytes = Math.max(1, Math.min(MAX_EXPORT_FILE_BYTES, Math.floor(rawMaxBytes)));
     // Validate workspace cwd first so AGY artifact fallback only serves authorized workspaces.
     resolveWithinRoots(opts.cfg, opts.cwd);
     let resolved;
@@ -200,7 +231,11 @@ export async function exportHostFile(opts) {
         resolved = resolveFileWithinRoots(opts.cfg, opts.cwd, opts.path, maxBytes);
     }
     catch (err) {
-        if (err instanceof HostError && err.code === "bad_request" && typeof opts.path === "string" && path.isAbsolute(opts.path)) {
+        if (err instanceof HostError &&
+            err.code === "bad_request" &&
+            err.message === "file path is outside the agent workspace" &&
+            typeof opts.path === "string" &&
+            path.isAbsolute(opts.path)) {
             assertAgyArtifactWorkspaceInRoots(opts.cfg, opts.path, opts.homeDir);
             resolved = resolveExportableAgyArtifact(opts.path, maxBytes, opts.homeDir);
         }

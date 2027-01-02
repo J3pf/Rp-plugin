@@ -14,6 +14,11 @@ function isMissingBinaryError(res) {
     }
     return res.code === -1 && /\b(?:ENOENT|EACCES)\b/.test(res.stderr);
 }
+function isMissingScriptError(res) {
+    if (res.timedOut || res.code === 0)
+        return false;
+    return /MODULE_NOT_FOUND|Cannot find module|ERR_MODULE_NOT_FOUND|\bENOENT\b/i.test(res.stderr);
+}
 function parseNum(val, fallback) {
     if (typeof val === "number" && Number.isFinite(val))
         return val;
@@ -283,6 +288,9 @@ export class QuotaCollector {
     lastQuotas = null;
     resolvedCmd = null;
     missingUntil = 0;
+    _lastSuccessAt = 0;
+    _lastCollectFresh = false;
+    inFlight = null;
     constructor(opts = {}) {
         this.runner = opts.runner ?? realRun;
         this.command = opts.command ?? "piquota --json --incidents";
@@ -295,7 +303,28 @@ export class QuotaCollector {
     getLastQuotas() {
         return this.lastQuotas;
     }
+    get lastSuccessAt() {
+        return this._lastSuccessAt;
+    }
+    getLastSuccessAt() {
+        return this._lastSuccessAt;
+    }
+    wasLastCollectFresh() {
+        return this._lastCollectFresh;
+    }
     async collect() {
+        if (this.inFlight)
+            return this.inFlight;
+        const promise = this.collectInternal().finally(() => {
+            if (this.inFlight === promise) {
+                this.inFlight = null;
+            }
+        });
+        this.inFlight = promise;
+        return promise;
+    }
+    async collectInternal() {
+        this._lastCollectFresh = false;
         const parts = splitCommand(this.command);
         if (!parts.length) {
             this.onLog?.("empty quota command");
@@ -308,32 +337,46 @@ export class QuotaCollector {
         const [bin, ...args] = parts;
         try {
             let res = null;
+            let lastFailedRes = null;
             if (this.resolvedCmd) {
                 res = await this.runner(this.resolvedCmd.bin, this.resolvedCmd.args, { timeoutMs: this.timeoutMs });
-                if (isMissingBinaryError(res)) {
+                if (isMissingBinaryError(res) || isMissingScriptError(res)) {
                     this.resolvedCmd = null;
                     res = null;
                 }
             }
             if (!res) {
                 if (bin === "piquota") {
-                    // Prefer Rp-plugin's bundled @j3pf/piquota (deterministic version, works in services without PATH).
-                    const script = this.fallbackScripts().find((f) => fs.existsSync(f));
-                    if (script) {
+                    // Prefer Rp-plugin's bundled @j3pf/piquota, trying all existing fallback scripts in order.
+                    for (const script of this.fallbackScripts()) {
+                        if (!fs.existsSync(script))
+                            continue;
                         const scriptArgs = [script, ...args];
                         const scriptRes = await this.runner(process.execPath, scriptArgs, { timeoutMs: this.timeoutMs });
-                        if (!isMissingBinaryError(scriptRes)) {
+                        if (scriptRes.code === 0) {
                             res = scriptRes;
                             this.resolvedCmd = { bin: process.execPath, args: scriptArgs };
                             this.missingUntil = 0;
+                            break;
                         }
+                        lastFailedRes = scriptRes;
                     }
                 }
                 if (!res) {
-                    res = await this.runner(bin, args, { timeoutMs: this.timeoutMs });
-                    if (!isMissingBinaryError(res)) {
+                    const pathRes = await this.runner(bin, args, { timeoutMs: this.timeoutMs });
+                    if (pathRes.code === 0) {
+                        res = pathRes;
                         this.resolvedCmd = { bin: bin, args };
                         this.missingUntil = 0;
+                    }
+                    else if (lastFailedRes &&
+                        !isMissingBinaryError(lastFailedRes) &&
+                        !isMissingScriptError(lastFailedRes) &&
+                        isMissingBinaryError(pathRes)) {
+                        res = lastFailedRes;
+                    }
+                    else {
+                        res = pathRes;
                     }
                 }
             }
@@ -353,8 +396,21 @@ export class QuotaCollector {
                 this.onLog?.(`quota command returned invalid JSON: ${errMsg(e)}`);
                 return this.lastQuotas;
             }
+            if (!parsed ||
+                typeof parsed !== "object" ||
+                Array.isArray(parsed) ||
+                !Array.isArray(parsed.providers)) {
+                this.onLog?.("quota command returned invalid schema (missing providers array)");
+                return this.lastQuotas;
+            }
             const quotas = mapPiquotaJsonToMachineQuotas(parsed);
+            if (parsed.providers.length > 0 && quotas.length === 0) {
+                this.onLog?.("quota command returned invalid schema (no valid providers)");
+                return this.lastQuotas;
+            }
             this.lastQuotas = quotas;
+            this._lastSuccessAt = this.now();
+            this._lastCollectFresh = true;
             return quotas;
         }
         catch (e) {

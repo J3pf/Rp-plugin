@@ -7,9 +7,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isBlockedSecretPath, realpathNative } from "../shared/path-guard.js";
 import { run as execRunner } from "./runner.js";
 import { resolveWithinRoots } from "./validate.js";
 const DEFAULT_TIMEOUT_MS = 2_000;
+const DEFAULT_MAX_STALE_MS = 60_000;
 const MAX_BUFFER_BYTES = 256 * 1024;
 const MAX_WORKSPACES_FILE_BYTES = 512 * 1024;
 const MAX_WORKSPACES = 64;
@@ -50,10 +52,10 @@ function parseGsdCliOutput(stdout) {
         parsed = JSON.parse(stdout);
     }
     catch {
-        return [];
+        return null;
     }
     if (!Array.isArray(parsed))
-        return [];
+        return null;
     const out = [];
     for (const item of parsed) {
         if (!item || typeof item !== "object")
@@ -70,18 +72,45 @@ function parseGsdCliOutput(stdout) {
     return out;
 }
 function readSavedWorkspacesFile(filePath) {
-    let st;
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+    let fd;
     try {
-        st = fs.statSync(filePath);
+        fd = fs.openSync(filePath, flags);
     }
     catch {
         return [];
     }
-    if (!st.isFile() || st.size <= 0 || st.size > MAX_WORKSPACES_FILE_BYTES)
+    let rawText;
+    try {
+        const st = fs.fstatSync(fd);
+        if (!st.isFile() || st.size <= 0 || st.size > MAX_WORKSPACES_FILE_BYTES)
+            return [];
+        const buf = Buffer.allocUnsafe(st.size + 1);
+        let offset = 0;
+        while (offset < buf.length) {
+            const n = fs.readSync(fd, buf, offset, buf.length - offset, offset);
+            if (n <= 0)
+                break;
+            offset += n;
+            if (offset > MAX_WORKSPACES_FILE_BYTES)
+                return [];
+        }
+        rawText = buf.subarray(0, offset).toString("utf8");
+    }
+    catch {
         return [];
+    }
+    finally {
+        try {
+            fs.closeSync(fd);
+        }
+        catch {
+            /* ignore */
+        }
+    }
     let parsed;
     try {
-        parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+        parsed = JSON.parse(rawText);
     }
     catch {
         return [];
@@ -121,6 +150,8 @@ function filterAndProject(cfg, candidates, platform) {
         }
         if (!resolved || resolved.length > MAX_PATH_LEN)
             continue;
+        if (isBlockedSecretPath(resolved, platform))
+            continue;
         const key = platform === "win32" ? resolved.toLowerCase() : resolved;
         const existing = byPath.get(key);
         if (existing) {
@@ -155,16 +186,22 @@ export async function discoverGentleWorkspaces(cfg, opts = {}) {
     const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const execGsd = opts.execGsd ?? (() => defaultExecGsd(timeoutMs));
     let candidates = [];
+    let gsdSucceeded = false;
     try {
         const stdout = await execGsd();
-        if (stdout) {
-            candidates = parseGsdCliOutput(stdout);
+        if (stdout !== null) {
+            const parsed = parseGsdCliOutput(stdout);
+            if (parsed !== null) {
+                candidates = parsed;
+                gsdSucceeded = true;
+            }
         }
     }
     catch {
         candidates = [];
+        gsdSucceeded = false;
     }
-    if (candidates.length === 0) {
+    if (!gsdSucceeded) {
         const dataDir = resolveGentleDesktopDataDir(env, platform, homeDir);
         if (dataDir) {
             const p = platform === "win32" ? path.win32 : path.posix;
@@ -173,40 +210,84 @@ export async function discoverGentleWorkspaces(cfg, opts = {}) {
     }
     return filterAndProject(cfg, candidates, platform);
 }
-export function createWorkspaceDiscoverer(ttlMs = 5_000) {
+function canonicalRootsKey(cfg, platform) {
+    const p = platform === "win32" ? path.win32 : path.posix;
+    const resolvePath = platform === process.platform ? path.resolve : p.resolve;
+    const canonical = (cfg.roots ?? []).map((r) => {
+        const abs = resolvePath(r);
+        let resolved = abs;
+        try {
+            resolved = realpathNative(abs);
+        }
+        catch {
+            /* keep lexical abs */
+        }
+        return platform === "win32" ? resolved.toLowerCase() : resolved;
+    });
+    canonical.sort();
+    return JSON.stringify(canonical);
+}
+function cloneWorkspaces(items) {
+    return items.map((item) => ({ ...item }));
+}
+export function createWorkspaceDiscoverer(ttlMs = 5_000, discovererOpts = {}) {
+    const maxStaleMs = Math.max(ttlMs, discovererOpts.maxStaleMs ?? DEFAULT_MAX_STALE_MS);
+    const now = discovererOpts.now ?? Date.now;
     let cached = null;
     let inFlight = null;
-    const refresh = (cfg, opts = {}) => {
-        if (inFlight)
-            return inFlight;
-        inFlight = discoverGentleWorkspaces(cfg, opts)
+    const refresh = (cfg, opts, key) => {
+        if (inFlight && inFlight.key === key)
+            return inFlight.promise;
+        const promise = discoverGentleWorkspaces(cfg, opts)
             .then((items) => {
-            cached = { at: Date.now(), items };
-            return items;
+            const copied = cloneWorkspaces(items);
+            if (!inFlight || inFlight.promise === promise) {
+                cached = { key, at: now(), items: copied };
+            }
+            return copied;
         })
-            .catch(() => cached?.items ?? [])
+            .catch(() => {
+            if (cached && cached.key === key && now() - cached.at < maxStaleMs) {
+                return cloneWorkspaces(cached.items);
+            }
+            return [];
+        })
             .finally(() => {
-            inFlight = null;
+            if (inFlight?.promise === promise) {
+                inFlight = null;
+            }
         });
-        return inFlight;
+        inFlight = { key, promise };
+        return promise;
     };
     const fn = (async (cfg, opts = {}) => {
         if (opts.redactContent)
             return [];
-        const now = Date.now();
-        if (cached) {
-            if (now - cached.at >= ttlMs) {
-                // Stale-while-revalidate: return cached immediately and refresh in background.
-                void refresh(cfg, opts);
+        const platform = opts.platform ?? process.platform;
+        const key = canonicalRootsKey(cfg, platform);
+        const ts = now();
+        if (cached && cached.key === key) {
+            const age = ts - cached.at;
+            if (age < maxStaleMs) {
+                if (age >= ttlMs) {
+                    // Stale-while-revalidate: return cached copy immediately and refresh in background.
+                    void refresh(cfg, opts, key);
+                }
+                return cloneWorkspaces(cached.items);
             }
-            return cached.items;
+            cached = null;
         }
-        return refresh(cfg, opts);
+        else if (cached && cached.key !== key) {
+            cached = null;
+        }
+        return cloneWorkspaces(await refresh(cfg, opts, key));
     });
     fn.warm = (cfg, opts = {}) => {
         if (opts.redactContent)
             return;
-        void refresh(cfg, opts);
+        const platform = opts.platform ?? process.platform;
+        const key = canonicalRootsKey(cfg, platform);
+        void refresh(cfg, opts, key);
     };
     return fn;
 }

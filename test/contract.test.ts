@@ -472,7 +472,7 @@ describe("wire contract (PROTOCOLO v1)", () => {
           blobId: "01JCONTRACTBLOB0001",
           mime: "text/plain",
           size: 12,
-          sha256: "a".repeat(64),
+          sha256: "a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447",
           expiresAt: Date.now() + 60_000,
         },
       }));

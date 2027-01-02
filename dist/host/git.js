@@ -9,6 +9,7 @@ const MAX_DIFF_FILES = 100;
 const DIFF_BATCH_SIZE = 50;
 const MAX_FILE_PATCH_BYTES = 64 * 1024;
 const MAX_TOTAL_PATCH_BYTES = 512 * 1024;
+const MAX_UNTRACKED_DIFF_BYTES = 1024 * 1024;
 const MAX_DIFF_JSON_BYTES = Math.min(MAX_TOTAL_PATCH_BYTES + 64 * 1024, MAX_FRAME_BYTES - 64 * 1024);
 const DIFF_DEADLINE_MS = 10_000;
 export function execGit(cwd, args, timeout = 5000, ceilingDirs) {
@@ -48,8 +49,15 @@ export function execGit(cwd, args, timeout = 5000, ceilingDirs) {
                 resolve({ stdout: stdout || "", stderr: `git command killed by ${killedBy}${stderr ? `: ${stderr}` : ""}`, code: -1 });
                 return;
             }
-            const code = err && "code" in err && typeof err.code === "number" ? err.code : err ? 1 : 0;
-            resolve({ stdout: stdout || "", stderr: stderr || "", code });
+            const errCode = err && "code" in err ? err.code : undefined;
+            const code = typeof errCode === "number" ? errCode : err ? 1 : 0;
+            let outStderr = stderr || "";
+            if (err && !outStderr.trim()) {
+                const codeStr = typeof errCode === "string" && errCode ? errCode : "";
+                const msg = err.message || "";
+                outStderr = codeStr && !msg.includes(codeStr) ? `${codeStr}: ${msg}`.trim() : msg || codeStr;
+            }
+            resolve({ stdout: stdout || "", stderr: outStderr, code });
         });
         const sigkillGraceMs = Math.min(1_000, Math.max(200, timeout));
         termTimer = setTimeout(() => {
@@ -185,8 +193,8 @@ export function parsePorcelainBranchHeader(headerLine) {
     return rest.split(/\s+\[/, 1)[0].trim() || null;
 }
 /** Lightweight branch and tracked/untracked dirty status poll using a single `git status` spawn. */
-export async function readGitHeadAndDirty(cwd, untracked = false) {
-    const st = await execGit(cwd, ["status", "--porcelain=v1", "-b", untracked ? "-u" : "-uno"], 2000);
+export async function readGitHeadAndDirty(cwd, untracked = false, ceilingDirs) {
+    const st = await execGit(cwd, ["status", "--porcelain=v1", "-b", untracked ? "-u" : "-uno"], 2000, ceilingDirs);
     if (st.code !== 0)
         return null;
     const lines = st.stdout.split("\n");
@@ -245,6 +253,9 @@ function validateRepoRelativePath(cwd, relPath) {
             if (!isInside(cwd, realCur)) {
                 throw new HostError("bad_request", "path escapes repository via symlink");
             }
+            if (isBlockedSecretPath(realCur)) {
+                throw new HostError("bad_request", "accessing secret or credential paths is forbidden");
+            }
             break;
         }
         const parent = path.dirname(cur);
@@ -267,6 +278,9 @@ function validateRepoRelativePath(cwd, relPath) {
             if (!isInside(cwd, realTarget)) {
                 throw new HostError("bad_request", "path escapes repository via symlink");
             }
+            if (isBlockedSecretPath(realTarget)) {
+                throw new HostError("bad_request", "accessing secret or credential paths is forbidden");
+            }
         }
     }
     catch (e) {
@@ -286,14 +300,63 @@ function parsePorcelainZ(stdout) {
             continue;
         const code = field.slice(0, 2);
         const rel = field.slice(3);
+        let origPath;
         if (code.includes("R") || code.includes("C")) {
             // Porcelain -z emits target path first, then NUL + original path
-            i++;
+            origPath = fields[++i] || undefined;
         }
         if (rel)
-            entries.push({ code, path: rel });
+            entries.push({ code, path: rel, ...(origPath ? { origPath } : {}) });
     }
     return entries;
+}
+export function matchPorcelainEntry(entries, relPath, cwdPrefix, platform = process.platform) {
+    const target = platform === "win32" ? relPath.toLowerCase() : relPath;
+    return entries.find((e) => {
+        const candidate = toCwdRelativePath(e.path, cwdPrefix);
+        if (candidate === null)
+            return false;
+        return platform === "win32" ? candidate.toLowerCase() === target : candidate === target;
+    });
+}
+function isDiffAbortError(res) {
+    return res.code === -1 || /ERR_CHILD_PROCESS_STDIO_MAXBUFFER/i.test(res.stderr);
+}
+function sampleFileHasNulByte(filePath) {
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+    let fd;
+    try {
+        fd = fs.openSync(filePath, flags);
+    }
+    catch {
+        return false;
+    }
+    try {
+        const st = fs.fstatSync(fd);
+        if (!st.isFile())
+            return false;
+        const len = Math.min(st.size, 4096);
+        if (len <= 0)
+            return false;
+        const buf = Buffer.allocUnsafe(len);
+        const n = fs.readSync(fd, buf, 0, len, 0);
+        for (let i = 0; i < n; i++) {
+            if (buf[i] === 0)
+                return true;
+        }
+        return false;
+    }
+    catch {
+        return false;
+    }
+    finally {
+        try {
+            fs.closeSync(fd);
+        }
+        catch {
+            /* ignore */
+        }
+    }
 }
 function formatByteLimit(bytes) {
     if (bytes >= 1024)
@@ -456,6 +519,7 @@ export async function gitDiff(cfg, requestedCwd, requestedPath, opts = {}) {
         validatedEntries.push({
             code: entry.code,
             relPath: validated.relPath,
+            absPath: validated.absPath,
             isSymlink: validated.isSymlink,
             isDirectory: validated.isDirectory,
             status,
@@ -513,21 +577,43 @@ export async function gitDiff(cfg, requestedCwd, requestedPath, opts = {}) {
     for (const entry of validatedEntries) {
         if (files.length >= MAX_DIFF_FILES)
             break;
-        const { code, relPath, isSymlink, isDirectory, status } = entry;
+        const { code, relPath, absPath, isSymlink, isDirectory, status } = entry;
         const currentRemaining = remainingMs();
         let overBudget = totalPatchJsonBytes >= MAX_TOTAL_PATCH_BYTES ||
             usedJsonBytes >= MAX_DIFF_JSON_BYTES ||
             currentRemaining <= 0;
         let rawPatch = "";
+        let preDetectedBinary = false;
         if (!redact && !overBudget && !isSymlink && !isDirectory) {
             if (status === "added" && code === "??") {
-                const rem = remainingMs();
-                if (rem <= 0) {
+                let untrackedStat = null;
+                try {
+                    untrackedStat = fs.lstatSync(absPath);
+                }
+                catch {
+                    untrackedStat = null;
+                }
+                if (!untrackedStat || untrackedStat.isSymbolicLink() || !untrackedStat.isFile()) {
+                    overBudget = false;
+                }
+                else if (untrackedStat.size > MAX_UNTRACKED_DIFF_BYTES) {
+                    preDetectedBinary = sampleFileHasNulByte(absPath);
                     overBudget = true;
                 }
                 else {
-                    const diffRes = await execGit(cwd, ["diff", "--no-color", "--no-ext-diff", "-U2", "--no-index", "--", "/dev/null", relPath], Math.max(100, Math.min(5000, rem)), ceilingDirs);
-                    rawPatch = diffRes.stdout;
+                    const rem = remainingMs();
+                    if (rem <= 0) {
+                        overBudget = true;
+                    }
+                    else {
+                        const diffRes = await execGit(cwd, ["diff", "--no-color", "--no-ext-diff", "-U2", "--no-index", "--", "/dev/null", relPath], Math.max(100, Math.min(5000, rem)), ceilingDirs);
+                        if (isDiffAbortError(diffRes)) {
+                            overBudget = true;
+                        }
+                        else {
+                            rawPatch = diffRes.stdout;
+                        }
+                    }
                 }
             }
             else {
@@ -541,24 +627,39 @@ export async function gitDiff(cfg, requestedCwd, requestedPath, opts = {}) {
                     else {
                         if (!headIsUnborn) {
                             const diffRes = await execGit(cwd, ["diff", "--no-color", "--no-ext-diff", "-U2", "HEAD", "--", relPath], Math.max(100, Math.min(5000, remHead)), ceilingDirs);
-                            rawPatch = diffRes.stdout;
+                            if (isDiffAbortError(diffRes)) {
+                                overBudget = true;
+                            }
+                            else {
+                                rawPatch = diffRes.stdout;
+                            }
                         }
-                        if (!rawPatch) {
+                        if (!rawPatch && !overBudget) {
                             const remIndex = remainingMs();
                             if (remIndex <= 0) {
                                 overBudget = true;
                             }
                             else {
                                 const diffIndex = await execGit(cwd, ["diff", "--no-color", "--no-ext-diff", "-U2", "--", relPath], Math.max(100, Math.min(5000, remIndex)), ceilingDirs);
-                                rawPatch = diffIndex.stdout;
-                                if (!rawPatch) {
+                                if (isDiffAbortError(diffIndex)) {
+                                    overBudget = true;
+                                }
+                                else {
+                                    rawPatch = diffIndex.stdout;
+                                }
+                                if (!rawPatch && !overBudget) {
                                     const remStaged = remainingMs();
                                     if (remStaged <= 0) {
                                         overBudget = true;
                                     }
                                     else {
                                         const diffStaged = await execGit(cwd, ["diff", "--no-color", "--no-ext-diff", "-U2", "--cached", "--", relPath], Math.max(100, Math.min(5000, remStaged)), ceilingDirs);
-                                        rawPatch = diffStaged.stdout;
+                                        if (isDiffAbortError(diffStaged)) {
+                                            overBudget = true;
+                                        }
+                                        else {
+                                            rawPatch = diffStaged.stdout;
+                                        }
                                     }
                                 }
                             }
@@ -567,7 +668,7 @@ export async function gitDiff(cfg, requestedCwd, requestedPath, opts = {}) {
                 }
             }
         }
-        const binary = !redact && (rawPatch.includes("Binary files ") || rawPatch.includes("GIT binary patch"));
+        const binary = !redact && (preDetectedBinary || rawPatch.includes("Binary files ") || rawPatch.includes("GIT binary patch"));
         let adds = 0;
         let dels = 0;
         if (!redact) {
@@ -650,8 +751,20 @@ export async function gitDiscard(cfg, requestedCwd, rawRelPath, opts = {}) {
     if (statusRes.code !== 0) {
         throw new HostError("internal", statusRes.stderr.trim() || "git status failed");
     }
-    const matched = parsePorcelainZ(statusRes.stdout).find((e) => toCwdRelativePath(e.path, repo.cwdPrefix) === relPath);
-    const code = matched?.code ?? "";
+    let matched = matchPorcelainEntry(parsePorcelainZ(statusRes.stdout), relPath, repo.cwdPrefix);
+    let code = matched?.code ?? "";
+    // A pathspec-scoped `git status -- <target>` cannot pair a staged rename with its deleted source,
+    // so it reports `A ` instead of `R `. Re-check tracked index status to detect staged renames.
+    if (code.includes("A") || code.includes("R")) {
+        const renameCheck = await execGit(cwd, ["status", "--porcelain", "-z", "-uno"], 5000, ceilingDirs);
+        if (renameCheck.code === 0) {
+            const fullMatched = matchPorcelainEntry(parsePorcelainZ(renameCheck.stdout), relPath, repo.cwdPrefix);
+            if (fullMatched) {
+                matched = fullMatched;
+                code = fullMatched.code;
+            }
+        }
+    }
     const isUntracked = code === "??";
     if (isUntracked) {
         let lst;
@@ -665,6 +778,31 @@ export async function gitDiscard(cfg, requestedCwd, rawRelPath, opts = {}) {
             throw new HostError("bad_request", "path must be a file, not a directory or symlink");
         }
         fs.unlinkSync(absPath);
+    }
+    else if (code.includes("R")) {
+        const origCwdRel = matched?.origPath ? toCwdRelativePath(matched.origPath, repo.cwdPrefix) : null;
+        if (!origCwdRel) {
+            throw new HostError("bad_request", "cannot discard staged rename outside workspace");
+        }
+        const validatedOrig = validateRepoRelativePath(cwd, origCwdRel);
+        if (validatedOrig.isDirectory || validatedOrig.isSymlink) {
+            throw new HostError("bad_request", "cannot discard staged rename to non-file path");
+        }
+        if (isBlockedSecretPath(validatedOrig.absPath) || isBlockedSecretPath(validatedOrig.relPath)) {
+            throw new HostError("bad_request", "discarding secret or credential files is forbidden");
+        }
+        // Restore target from HEAD if it previously existed, otherwise remove the renamed target from index & tree.
+        const targetCheckout = await execGit(cwd, ["checkout", "HEAD", "--", relPath], 5000, ceilingDirs);
+        if (targetCheckout.code !== 0) {
+            const rmRes = await execGit(cwd, ["rm", "-f", "--", relPath], 5000, ceilingDirs);
+            if (rmRes.code !== 0) {
+                throw new HostError("internal", rmRes.stderr.trim() || "failed to discard renamed file");
+            }
+        }
+        const origCheckout = await execGit(cwd, ["checkout", "HEAD", "--", validatedOrig.relPath], 5000, ceilingDirs);
+        if (origCheckout.code !== 0) {
+            throw new HostError("internal", origCheckout.stderr.trim() || "failed to restore original renamed file");
+        }
     }
     else {
         const checkoutRes = await execGit(cwd, ["checkout", "HEAD", "--", relPath], 5000, ceilingDirs);
@@ -763,13 +901,15 @@ export async function removeGitWorktree(cfg, repoCwd, worktreePath, branch) {
     catch {
         /* keep resolved lexical path */
     }
-    if (!canonicalRoots.some((r) => isInside(r, realWorktreePath)))
+    if (path.basename(path.dirname(realWorktreePath)) !== ".rp-worktrees")
+        return;
+    if (!canonicalRoots.some((r) => isInside(r, realWorktreePath, { strict: true })))
         return;
     const repo = await resolveGitRepoRoot(repoCwd, canonicalRoots, ceilingDirs, 5000);
     if (!repo.ok)
         return;
-    await execGit(repo.repoRoot, ["worktree", "remove", "--force", realWorktreePath], 10_000, ceilingDirs);
-    await execGit(repo.repoRoot, ["branch", "-D", safeBranch], 5_000, ceilingDirs);
+    await execGit(repo.repoRoot, ["worktree", "remove", "--force", "--", realWorktreePath], 10_000, ceilingDirs);
+    await execGit(repo.repoRoot, ["branch", "-D", "--", safeBranch], 5_000, ceilingDirs);
 }
 const PROTECTED_BRANCHES = new Set(["main", "master", "HEAD"]);
 /**
@@ -777,6 +917,9 @@ const PROTECTED_BRANCHES = new Set(["main", "master", "HEAD"]);
  * directory within configured `cfg.roots`. Refuses dirty worktrees unless `force === true`.
  */
 export async function cleanupHostWorktree(cfg, requestedPath, opts = {}) {
+    if (opts.redactContent) {
+        throw new HostError("bad_request", "worktree removal is disabled in redactContent mode");
+    }
     const realPath = resolveWithinRoots(cfg, requestedPath);
     if (path.basename(path.dirname(realPath)) !== ".rp-worktrees") {
         throw new HostError("bad_request", "only worktrees inside .rp-worktrees/ can be removed");
@@ -801,7 +944,7 @@ export async function cleanupHostWorktree(cfg, requestedPath, opts = {}) {
     let mainRepoRoot;
     try {
         const resolvedCommon = realpathNative(path.resolve(realPath, commonRes.stdout.trim()));
-        mainRepoRoot = path.dirname(resolvedCommon);
+        mainRepoRoot = path.basename(resolvedCommon) === ".git" ? path.dirname(resolvedCommon) : resolvedCommon;
     }
     catch {
         throw new HostError("bad_request", "parent git repository is outside allowed roots");
@@ -810,12 +953,12 @@ export async function cleanupHostWorktree(cfg, requestedPath, opts = {}) {
         throw new HostError("bad_request", "parent git repository is outside allowed roots");
     }
     if (!opts.force) {
-        const st = await execGit(realPath, ["status", "--porcelain"], 5_000, ceilingDirs);
+        const st = await execGit(realPath, ["status", "--porcelain", "-u"], 5_000, ceilingDirs);
         if (st.code !== 0) {
             return { ok: false, path: realPath, error: st.stderr.trim() || "failed to check worktree status" };
         }
         if (st.stdout.trim().length > 0) {
-            return { ok: false, path: realPath, dirty: true, error: "el worktree tiene cambios sin commitear" };
+            return { ok: false, path: realPath, dirty: true, error: "worktree has uncommitted changes" };
         }
     }
     const branchRes = await execGit(realPath, ["rev-parse", "--abbrev-ref", "HEAD"], 5_000, ceilingDirs);

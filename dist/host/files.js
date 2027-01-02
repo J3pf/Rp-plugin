@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { readAgyStatuslineTelemetry } from "./bridge/agy-statusline.js";
 import { canonicalRootsFor, ceilingDirsFor, execGit, resolveGitRepoRoot } from "./git.js";
-import { AGY_ARTIFACT_UUID_RE, HostError, isBlockedSecretPath, isInside, MAX_EXPORT_FILE_BYTES, resolveFileWithinRoots, resolveReadableAgyArtifact, resolveWithinRoots, } from "./validate.js";
+import { AGY_ARTIFACT_UUID_RE, HostError, isBlockedSecretPath, isInside, resolveFileWithinRoots, resolveReadableAgyArtifact, resolveWithinRoots, } from "./validate.js";
 const MAX_SCAN_FILES = 4000;
 const MAX_RETURN_LIMIT = 200;
 const DEFAULT_LIMIT = 60;
@@ -86,7 +86,8 @@ export async function listHostFiles(cfg, requestedCwd, opts = {}) {
     if (isBlockedSecretPath(cwd)) {
         throw new HostError("bad_request", "directory is blocked by secret denylist");
     }
-    const limit = Math.max(1, Math.min(MAX_RETURN_LIMIT, Math.floor(opts.limit ?? DEFAULT_LIMIT)));
+    const rawLimit = typeof opts.limit === "number" && Number.isFinite(opts.limit) ? opts.limit : DEFAULT_LIMIT;
+    const limit = Math.max(1, Math.min(MAX_RETURN_LIMIT, Math.floor(rawLimit)));
     const rawQuery = (opts.query ?? "").trim().toLowerCase().slice(0, 200);
     const tokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
     let candidates = [];
@@ -185,10 +186,12 @@ export function assertAgyArtifactWorkspaceInRoots(cfg, requestedPath, homeDir = 
     if (segments.length < 3)
         return;
     const brainSeg = segments[segments.length - 3]?.toLowerCase();
-    const convId = segments[segments.length - 2] ?? "";
-    if (brainSeg !== "brain" || !AGY_ARTIFACT_UUID_RE.test(convId))
+    const rawConvId = segments[segments.length - 2] ?? "";
+    if (brainSeg !== "brain" || !AGY_ARTIFACT_UUID_RE.test(rawConvId))
         return;
-    const telemetry = readAgyStatuslineTelemetry(convId, homeDir, Number.MAX_SAFE_INTEGER);
+    const convId = rawConvId.toLowerCase();
+    const telemetry = readAgyStatuslineTelemetry(convId, homeDir, Number.MAX_SAFE_INTEGER) ??
+        (rawConvId !== convId ? readAgyStatuslineTelemetry(rawConvId, homeDir, Number.MAX_SAFE_INTEGER) : null);
     if (!telemetry?.cwd)
         return;
     try {
@@ -202,17 +205,22 @@ export function readHostFile(cfg, requestedCwd, requestedPath, opts = {}) {
     if (opts.redactContent) {
         throw new HostError("bad_request", "file reading is disabled in redactContent mode");
     }
-    const maxBytes = Math.max(1, Math.min(MAX_READ_BYTES, Math.floor(opts.maxBytes ?? DEFAULT_READ_BYTES)));
+    const rawMaxBytes = typeof opts.maxBytes === "number" && Number.isFinite(opts.maxBytes) ? opts.maxBytes : DEFAULT_READ_BYTES;
+    const maxBytes = Math.max(1, Math.min(MAX_READ_BYTES, Math.floor(rawMaxBytes)));
     const realCwd = resolveWithinRoots(cfg, requestedCwd);
     let resolved;
     let isAgyArtifact = false;
     try {
-        resolved = resolveFileWithinRoots(cfg, requestedCwd, requestedPath, MAX_EXPORT_FILE_BYTES);
+        resolved = resolveFileWithinRoots(cfg, requestedCwd, requestedPath, Number.MAX_SAFE_INTEGER);
     }
     catch (err) {
-        if (err instanceof HostError && err.code === "bad_request" && typeof requestedPath === "string" && path.isAbsolute(requestedPath)) {
+        if (err instanceof HostError &&
+            err.code === "bad_request" &&
+            err.message === "file path is outside the agent workspace" &&
+            typeof requestedPath === "string" &&
+            path.isAbsolute(requestedPath)) {
             assertAgyArtifactWorkspaceInRoots(cfg, requestedPath, opts.homeDir);
-            resolved = resolveReadableAgyArtifact(requestedPath, MAX_EXPORT_FILE_BYTES, opts.homeDir);
+            resolved = resolveReadableAgyArtifact(requestedPath, Number.MAX_SAFE_INTEGER, opts.homeDir);
             isAgyArtifact = true;
         }
         else {
@@ -220,7 +228,7 @@ export function readHostFile(cfg, requestedCwd, requestedPath, opts = {}) {
         }
     }
     const relPath = isAgyArtifact ? resolved.name : path.relative(realCwd, resolved.realPath).split(path.sep).join("/");
-    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
     let fd;
     try {
         fd = fs.openSync(resolved.realPath, flags);

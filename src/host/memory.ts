@@ -87,6 +87,18 @@ export function resolveEngramBaseUrl(env: NodeJS.ProcessEnv = process.env): stri
 }
 
 async function readBoundedText(res: Response, maxBytes: number): Promise<string> {
+  const rawContentLength = res.headers?.get?.("content-length");
+  if (rawContentLength) {
+    const contentLength = Number(rawContentLength.trim());
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        /* ignore */
+      }
+      throw new EngramResponseTooLargeError(maxBytes);
+    }
+  }
   if (!res.body) return "";
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -109,7 +121,60 @@ async function readBoundedText(res: Response, maxBytes: number): Promise<string>
       /* ignore */
     }
   }
-  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString("utf8");
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function classifyFetchError(err: unknown, baseUrl: string): { unreachable: boolean; error: string } {
+  if ((err as Error)?.name === "AbortError") {
+    return { unreachable: true, error: "Engram request timed out" };
+  }
+  const codes: string[] = [];
+  const messages: string[] = [];
+  const visited = new Set<unknown>();
+  const inspect = (cur: unknown, depth: number): void => {
+    if (!cur || typeof cur !== "object" || visited.has(cur) || depth > 5) return;
+    visited.add(cur);
+    const rec = cur as { code?: unknown; message?: unknown; cause?: unknown; errors?: unknown };
+    if (typeof rec.code === "string" && rec.code) codes.push(rec.code);
+    if (typeof rec.message === "string" && rec.message) messages.push(rec.message);
+    if (rec.cause) inspect(rec.cause, depth + 1);
+    if (Array.isArray(rec.errors)) {
+      for (const sub of rec.errors) inspect(sub, depth + 1);
+    }
+  };
+  inspect(err, 0);
+
+  const combined = [...codes, ...messages].join(" ");
+  if (/redirect/i.test(combined)) {
+    return {
+      unreachable: false,
+      error: truncateBytes(`Engram rejected redirect from ${baseUrl}`, MAX_ERROR_BYTES).text,
+    };
+  }
+  if (
+    /\b(?:ERR_TLS|DEPTH_ZERO|SELF_SIGNED|UNABLE_TO_VERIFY|CERT_|SSL_|TLS_)/i.test(combined) ||
+    /certificate|self[- ]signed|\btls\b|\bssl\b|handshake/i.test(combined)
+  ) {
+    const detail = messages[messages.length - 1] || codes[0] || "certificate verification failed";
+    return {
+      unreachable: false,
+      error: truncateBytes(`Engram TLS error for ${baseUrl}: ${detail}`, MAX_ERROR_BYTES).text,
+    };
+  }
+  if (/ECONNREFUSED/i.test(combined)) {
+    return {
+      unreachable: true,
+      error: truncateBytes(`Engram is not running at ${baseUrl} (start it with \`engram serve\`)`, MAX_ERROR_BYTES).text,
+    };
+  }
+  const detail = codes[0] || messages[messages.length - 1] || "";
+  return {
+    unreachable: true,
+    error: truncateBytes(
+      `Engram is not running or unreachable at ${baseUrl} (start it with \`engram serve\`)${detail ? `: ${detail}` : ""}`,
+      MAX_ERROR_BYTES,
+    ).text,
+  };
 }
 
 function parseObservations(raw: unknown): HostMemoryObservation[] {
@@ -225,8 +290,8 @@ export async function queryHostMemory(
       if (err instanceof EngramResponseTooLargeError) {
         return { ok: false, unreachable: false, error: err.message };
       }
-      const msg = (err as Error)?.name === "AbortError" ? "Engram request timed out" : "Engram is not running";
-      return { ok: false, unreachable: true, error: msg };
+      const classified = classifyFetchError(err, baseUrl);
+      return { ok: false, unreachable: classified.unreachable, error: classified.error };
     } finally {
       clearTimeout(timer);
     }
@@ -246,8 +311,15 @@ export async function queryHostMemory(
         }
         return { project: null, observations: [], hasMore: false, error: projRes.error };
       }
-      if (projRes.json && typeof projRes.json === "object") {
-        const p = (projRes.json as Record<string, unknown>).project;
+      if (projRes.json && typeof projRes.json === "object" && !Array.isArray(projRes.json)) {
+        const obj = projRes.json as Record<string, unknown>;
+        const isAmbiguous =
+          (Array.isArray(obj.available_projects) && obj.available_projects.length > 0) ||
+          obj.project_source === "ambiguous";
+        if (isAmbiguous) {
+          return { project: null, observations: [], hasMore: false };
+        }
+        const p = obj.project;
         if (typeof p === "string" && p.trim()) {
           project = p.trim().slice(0, MAX_PROJECT_LEN);
         }

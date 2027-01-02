@@ -214,13 +214,14 @@ describe("exportHostFile & HostConnection host.file_export", () => {
           res.end(JSON.stringify({ error: { code: "quota_exceeded", message: "blob quota exceeded" } }));
           return;
         }
-        const sha = crypto.createHash("sha256").update(receivedBody).digest("hex");
+        const expectedContent = "line1\nline2-appended\n";
+        const sha = crypto.createHash("sha256").update(expectedContent).digest("hex");
         res.writeHead(201, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
             blobId: "01JGROW000000000000000001",
             sha256: sha,
-            size: Buffer.byteLength("line1\nline2-appended\n"),
+            size: Buffer.byteLength(expectedContent),
             mime: "text/plain",
           }),
         );
@@ -357,7 +358,14 @@ describe("exportHostFile & HostConnection host.file_export", () => {
         req.on("data", (c) => chunks.push(c));
         req.on("end", () => {
           res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify({ blobId: "blob-agy-img", mime: "image/jpeg", size: imgBytes.length, sha256: "abc" }));
+          res.end(
+            JSON.stringify({
+              blobId: "blob-agy-img",
+              mime: "image/jpeg",
+              size: imgBytes.length,
+              sha256: crypto.createHash("sha256").update(imgBytes).digest("hex"),
+            }),
+          );
         });
         return;
       }

@@ -263,7 +263,7 @@ export function readAgyStatuslineTelemetry(
     const st = fs.lstatSync(filePath);
     if (st.isSymbolicLink() || !st.isFile() || st.size > AGY_STATUSLINE_MAX_STDIN_BYTES) return null;
     const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as AgyStatuslineTelemetry;
-    if (!raw || raw.conversationId !== conversationId) return null;
+    if (!raw || typeof raw.conversationId !== "string" || raw.conversationId.toLowerCase() !== conversationId.toLowerCase()) return null;
     if (typeof raw.updatedAt !== "number" || nowMs - raw.updatedAt > maxAgeMs) return null;
     return raw;
   } catch {
