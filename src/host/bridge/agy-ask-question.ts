@@ -9,6 +9,8 @@ import { parseAgyArgs } from "./agy-normalize.ts";
 /** Maximum questions per `prompt.open` (`kind: "questionnaire"`) enforced by Rp-relay's wire schema. */
 export const MAX_AGY_QUESTIONNAIRE_BATCH = 4;
 
+/** Maximum character length for free-text write-in answers delivered to agy's AskQuestionModel. */
+export const MAX_AGY_WRITE_IN_LENGTH = 4096;
 /** Default pacing delay (ms) between TUI input steps so Bubble Tea processes each transition cleanly. */
 export const DEFAULT_KEYSTROKE_STEP_DELAY_MS = 45;
 
@@ -85,7 +87,8 @@ export function parseAgyAskQuestionArgs(rawArgs: unknown): AgyAskQuestionSpec | 
       const label = normalizeOptionLabel(opt);
       if (label !== null) options.push(label);
     }
-    const multiSelect = Boolean(obj.is_multi_select ?? obj.isMultiSelect ?? obj.multiSelect);
+    const rawMulti = obj.is_multi_select ?? obj.isMultiSelect ?? obj.multiSelect;
+    const multiSelect = rawMulti === true;
     questions.push({ question: questionText, options, multiSelect });
   }
 
@@ -135,8 +138,10 @@ export function buildAskQuestionPromptSpec(
 export function sanitizeWriteInText(raw: string): string {
   return raw
     .replace(/[\r\n]+/g, " ")
-    .replace(/[\x00-\x1f\x7f]/g, "")
-    .trim();
+    .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, "")
+    .trim()
+    .slice(0, MAX_AGY_WRITE_IN_LENGTH)
+    .trimEnd();
 }
 
 /** Build the keystroke sequence to cancel/skip `remainingQuestions` prompts in agy's AskQuestionModel. */

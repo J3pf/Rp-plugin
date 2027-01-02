@@ -3,10 +3,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { isBlockedSecretPath, isInside, realpathNative } from "../shared/path-guard.js";
+import { isBlockedSecretPath, isInside, readRegularFileNoFollow, realpathNative } from "../shared/path-guard.js";
 import { atomicWriteFileSync } from "../shared/util.js";
 import { agySettingsPath, inferAgyModelProvider } from "./bridge/agy-statusline.js";
 import { createAgyServerClientFromEnv } from "./bridge/agy-server-client.js";
+import { assertAgyArtifactWorkspaceInRoots } from "./files.js";
 import { run as execRunner } from "./runner.js";
 import { AGY_ARTIFACT_EXPORT_RE, AGY_ARTIFACT_MD_RE, AGY_ARTIFACT_UUID_RE, validateAgyConversationId, } from "./validate.js";
 async function defaultExecAgy(file, args, timeoutMs) {
@@ -74,36 +75,47 @@ export function parseAgyConversationsOutput(stdout) {
     return out;
 }
 const CATALOG_CACHE_TTL_MS = 60_000;
-let cachedCatalog = null;
-let cachedModels = null;
+const MAX_ARTIFACT_DIR_ENTRIES = 2000;
+const cachedCatalog = new Map();
+const cachedModels = new Map();
+function cloneCatalogResult(r) {
+    return {
+        ...r,
+        models: r.models.map((m) => ({ ...m })),
+        agents: [...r.agents],
+        conversations: r.conversations.map((c) => ({ ...c })),
+    };
+}
 export function clearAgyCatalogCache() {
-    cachedCatalog = null;
-    cachedModels = null;
+    cachedCatalog.clear();
+    cachedModels.clear();
 }
 export async function listAgyModels(deps = {}) {
     const now = deps.nowMs ?? Date.now();
-    if (!deps.exec && cachedModels && now - cachedModels.at < CATALOG_CACHE_TTL_MS) {
-        return cachedModels.items.map((m) => ({ ...m }));
+    const bin = deps.agyBin ?? "agy";
+    const hit = !deps.exec ? cachedModels.get(bin) : undefined;
+    if (hit && now - hit.at < CATALOG_CACHE_TTL_MS) {
+        return hit.items.map((m) => ({ ...m }));
     }
     const exec = deps.exec ?? defaultExecAgy;
-    const bin = deps.agyBin ?? "agy";
     const res = await exec(bin, ["models"], 10_000);
     if (!res.ok)
         return [];
     const items = parseAgyModelsOutput(res.stdout);
     if (!deps.exec && items.length > 0) {
-        cachedModels = { at: now, items };
+        cachedModels.set(bin, { at: now, items: items.map((m) => ({ ...m })) });
     }
     return items;
 }
 export async function listAgyConversations(deps = {}, limit = 30) {
+    const safeLimit = Number.isFinite(limit) ? Math.min(100, Math.max(1, Math.floor(limit))) : 30;
     if (!deps.exec) {
         const serverClient = createAgyServerClientFromEnv();
         if (serverClient) {
             try {
-                const res = await serverClient.listConversations({ pageSize: Math.min(100, Math.max(1, limit)), includeArchived: false });
+                const res = await serverClient.listConversations({ pageSize: safeLimit, includeArchived: false });
                 if (res.conversations.length > 0) {
-                    return res.conversations.slice(0, limit).map((c) => {
+                    return res.conversations.slice(0, safeLimit).map((c) => {
                         const title = (c.annotations?.title || c.state?.summary || c.id.slice(0, 8)).trim();
                         const runState = c.state?.runState ?? "";
                         const status = runState === "RUN_STATE_RUNNING"
@@ -127,10 +139,10 @@ export async function listAgyConversations(deps = {}, limit = 30) {
     }
     const exec = deps.exec ?? defaultExecAgy;
     const bin = deps.agyBin ?? "agy";
-    const res = await exec(bin, ["conversations", "list", "--sort", "age", "--limit", String(limit)], 10_000);
+    const res = await exec(bin, ["conversations", "list", "--sort", "age", "--limit", String(safeLimit)], 10_000);
     if (!res.ok)
         return [];
-    const rows = parseAgyConversationsOutput(res.stdout);
+    const rows = parseAgyConversationsOutput(res.stdout).slice(0, safeLimit);
     if (deps.redactContent) {
         return rows.map((r) => ({ ...r, title: "[redacted]" }));
     }
@@ -139,15 +151,13 @@ export async function listAgyConversations(deps = {}, limit = 30) {
 export async function handleHostAgyCatalog(d = {}, deps = {}) {
     const now = deps.nowMs ?? Date.now();
     const redact = Boolean(deps.redactContent);
-    if (!d.refresh &&
-        !deps.exec &&
-        cachedCatalog &&
-        cachedCatalog.redactContent === redact &&
-        now - cachedCatalog.at < CATALOG_CACHE_TTL_MS) {
-        return cachedCatalog.result;
+    const bin = deps.agyBin ?? "agy";
+    const cacheKey = `${bin}\0${redact ? "1" : "0"}`;
+    const hit = !d.refresh && !deps.exec ? cachedCatalog.get(cacheKey) : undefined;
+    if (hit && now - hit.at < CATALOG_CACHE_TTL_MS) {
+        return cloneCatalogResult(hit.result);
     }
     const exec = deps.exec ?? defaultExecAgy;
-    const bin = deps.agyBin ?? "agy";
     const [verRes, modelsRes, agentsRes, convsRes, acpRes, srvRes] = await Promise.all([
         exec(bin, ["--version"], 5_000),
         exec(bin, ["models"], 10_000),
@@ -169,14 +179,16 @@ export async function handleHostAgyCatalog(d = {}, deps = {}) {
     }
     const models = modelsRes.ok ? parseAgyModelsOutput(modelsRes.stdout) : [];
     if (!deps.exec && models.length > 0) {
-        cachedModels = { at: now, items: models };
+        cachedModels.set(bin, { at: now, items: models.map((m) => ({ ...m })) });
     }
     const agents = agentsRes.ok ? parseAgyAgentsOutput(agentsRes.stdout) : [];
     const rawConvs = convsRes.ok ? parseAgyConversationsOutput(convsRes.stdout) : [];
     const conversations = deps.redactContent
         ? rawConvs.map((c) => ({ ...c, title: "[redacted]" }))
         : rawConvs;
-    const serverRunning = srvRes.ok && /\bactive\b|\brunning\b/i.test(srvRes.stdout) && !/\binactive\b/i.test(srvRes.stdout);
+    const serverRunning = srvRes.ok &&
+        /\b(?:active|running)\b/i.test(srvRes.stdout) &&
+        !/\b(?:not\s+running|not\s+active|inactive|stopped|offline|down)\b/i.test(srvRes.stdout);
     const result = {
         available: true,
         models,
@@ -186,7 +198,7 @@ export async function handleHostAgyCatalog(d = {}, deps = {}) {
         serverRunning,
     };
     if (!deps.exec) {
-        cachedCatalog = { at: now, redactContent: redact, result };
+        cachedCatalog.set(cacheKey, { at: now, result: cloneCatalogResult(result) });
     }
     return result;
 }
@@ -203,6 +215,10 @@ export function handleHostAgyArtifacts(d, opts = {}) {
     const homeDir = opts.homeDir ?? os.homedir();
     const platform = opts.platform ?? process.platform;
     const p = platform === "win32" ? path.win32 : path.posix;
+    if (opts.cfg) {
+        const probePath = path.join(path.resolve(homeDir), ".gemini", "antigravity-cli", "brain", convId, "artifact.md");
+        assertAgyArtifactWorkspaceInRoots(opts.cfg, probePath, homeDir);
+    }
     let realHome;
     try {
         realHome = realpathNative(p.resolve(homeDir));
@@ -226,46 +242,64 @@ export function handleHostAgyArtifacts(d, opts = {}) {
         }
     }
     const realBrainRoot = p.join(realHome, ".gemini", "antigravity-cli", "brain");
-    let entries;
+    let dirHandle;
     try {
-        entries = fs.readdirSync(cursor, { withFileTypes: true });
+        dirHandle = fs.opendirSync(cursor);
     }
     catch {
         return { available: true, conversationId: convId, artifacts: [] };
     }
     const artifacts = [];
-    for (const ent of entries) {
-        const name = ent.name;
-        if (!name || name.startsWith(".") || !AGY_ARTIFACT_EXPORT_RE.test(name))
-            continue;
-        if (ent.isSymbolicLink() || !ent.isFile())
-            continue;
-        const candidate = p.join(cursor, name);
-        if (isBlockedSecretPath(candidate, platform))
-            continue;
-        let st;
-        let realPath;
-        try {
-            st = fs.lstatSync(candidate);
-            if (st.isSymbolicLink() || !st.isFile())
+    const convIdLower = convId.toLowerCase();
+    try {
+        for (let scanned = 0; scanned < MAX_ARTIFACT_DIR_ENTRIES; scanned++) {
+            const ent = dirHandle.readSync();
+            if (!ent)
+                break;
+            const name = ent.name;
+            if (!name || name.startsWith(".") || !AGY_ARTIFACT_EXPORT_RE.test(name))
                 continue;
-            realPath = realpathNative(candidate);
+            if (ent.isSymbolicLink() || !ent.isFile())
+                continue;
+            const candidate = p.join(cursor, name);
+            if (isBlockedSecretPath(candidate, platform))
+                continue;
+            let st;
+            let realPath;
+            try {
+                st = fs.lstatSync(candidate);
+                if (st.isSymbolicLink() || !st.isFile())
+                    continue;
+                realPath = realpathNative(candidate);
+            }
+            catch {
+                continue;
+            }
+            if (!isInside(realBrainRoot, realPath, platform) || isBlockedSecretPath(realPath, platform))
+                continue;
+            const relParts = p.relative(realBrainRoot, realPath).split(/[\\/]+/).filter(Boolean);
+            if (relParts.length !== 2 ||
+                !AGY_ARTIFACT_UUID_RE.test(relParts[0]) ||
+                relParts[0].toLowerCase() !== convIdLower ||
+                relParts[1].toLowerCase() !== name.toLowerCase()) {
+                continue;
+            }
+            artifacts.push({
+                name: name.slice(0, 256),
+                path: realPath,
+                size: st.size,
+                mtimeMs: Math.floor(st.mtimeMs),
+                kind: AGY_ARTIFACT_MD_RE.test(name) ? "markdown" : "image",
+            });
+        }
+    }
+    finally {
+        try {
+            dirHandle.closeSync();
         }
         catch {
-            continue;
+            /* ignore */
         }
-        if (!isInside(realBrainRoot, realPath, platform) || isBlockedSecretPath(realPath, platform))
-            continue;
-        const relParts = p.relative(realBrainRoot, realPath).split(/[\\/]+/).filter(Boolean);
-        if (relParts.length !== 2 || !AGY_ARTIFACT_UUID_RE.test(relParts[0]))
-            continue;
-        artifacts.push({
-            name: name.slice(0, 256),
-            path: realPath,
-            size: st.size,
-            mtimeMs: Math.floor(st.mtimeMs),
-            kind: AGY_ARTIFACT_MD_RE.test(name) ? "markdown" : "image",
-        });
     }
     artifacts.sort((a, b) => b.mtimeMs - a.mtimeMs);
     return {
@@ -286,10 +320,14 @@ export async function compactAgyConversations(conversationIds, deps = {}) {
     const res = await exec(bin, ["conversations", "compact", "--yes", ...validIds], 30_000);
     return res.ok ? { ok: true } : { ok: false, error: (res.stderr || res.stdout || "compact failed").trim().slice(0, 300) };
 }
+const MAX_AGY_SETTINGS_BYTES = 256 * 1024;
 export function readAgySettingsSummary(home = os.homedir()) {
     const sp = agySettingsPath(home);
     try {
-        const parsed = JSON.parse(fs.readFileSync(sp, "utf8"));
+        const raw = readRegularFileNoFollow(sp, MAX_AGY_SETTINGS_BYTES);
+        if (!raw)
+            return {};
+        const parsed = JSON.parse(raw.toString("utf8"));
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
             return {};
         const out = {};
@@ -316,9 +354,23 @@ export function updateAgySettingsKey(key, value, home = os.homedir()) {
     if (!fs.existsSync(dir))
         return false;
     let settings = {};
-    if (fs.existsSync(sp)) {
+    let exists = false;
+    try {
+        const st = fs.lstatSync(sp);
+        if (st.isSymbolicLink() || !st.isFile())
+            return false;
+        exists = true;
+    }
+    catch (err) {
+        if (err?.code !== "ENOENT")
+            return false;
+    }
+    if (exists) {
         try {
-            const parsed = JSON.parse(fs.readFileSync(sp, "utf8"));
+            const raw = readRegularFileNoFollow(sp, MAX_AGY_SETTINGS_BYTES);
+            if (!raw)
+                return false;
+            const parsed = JSON.parse(raw.toString("utf8"));
             if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
                 return false;
             settings = parsed;

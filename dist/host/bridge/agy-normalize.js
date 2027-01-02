@@ -3,12 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LIMITS } from "../../extension/forwarder.js";
-import { realpathNative } from "../../shared/path-guard.js";
+import { openRegularNoFollow, realpathNative } from "../../shared/path-guard.js";
 import { SAFE_CONV_ID_RE, truncateBytes } from "../../shared/util.js";
 import { AGY_TAIL_WINDOW_BYTES, readTailBuffer } from "./agy-paths.js";
 export const MAX_BG_TASK_LOG_BYTES = 8192;
 const MAX_POLL_DELTA_BYTES = 2 * 1024 * 1024;
-const MAX_REMAINDER_BYTES = 1024 * 1024;
+export const MAX_REMAINDER_BYTES = 1024 * 1024;
+const MAX_TOOL_FANOUT = 20;
 /** Default fallback context window for Antigravity CLI (agy) when model is unknown. */
 export const AGY_CONTEXT_WINDOW = 256_000;
 export const AGY_GEMINI_CONTEXT_WINDOW = 1_048_576;
@@ -388,8 +389,12 @@ export function normalizeAgyToolCalls(stepIndex, callIndex, rawCall) {
             const brief = typeof parsed.brief === "string" ? unwrapAgyQuotedString(parsed.brief) : "";
             const rawModel = typeof parsed.model === "string" ? unwrapAgyQuotedString(parsed.model) : "";
             const requestedModel = rawModel && rawModel.toLowerCase() !== "inherit" ? rawModel : undefined;
-            const tasks = Array.isArray(parsed.tasks) ? parsed.tasks : [];
-            const count = tasks.length > 0 ? tasks.length : (typeof parsed.n === "number" && parsed.n > 1 ? Math.min(20, Math.floor(parsed.n)) : 1);
+            const tasks = Array.isArray(parsed.tasks) ? parsed.tasks.slice(0, MAX_TOOL_FANOUT) : [];
+            const count = tasks.length > 0
+                ? tasks.length
+                : typeof parsed.n === "number" && Number.isFinite(parsed.n) && parsed.n > 1
+                    ? Math.min(MAX_TOOL_FANOUT, Math.floor(parsed.n))
+                    : 1;
             if (count > 1) {
                 return Array.from({ length: count }, (_, idx) => {
                     const workerName = `${baseName}-${idx + 1}`;
@@ -415,7 +420,7 @@ export function normalizeAgyToolCalls(stepIndex, callIndex, rawCall) {
         return [normalizeAgyToolCall(stepIndex, callIndex, rawCall)];
     }
     const parsed = parseAgyArgs(rawCall.args ?? rawCall.arguments);
-    const subs = Array.isArray(parsed.Subagents) ? parsed.Subagents : [];
+    const subs = Array.isArray(parsed.Subagents) ? parsed.Subagents.slice(0, MAX_TOOL_FANOUT) : [];
     if (subs.length > 1) {
         return subs.map((entry, si) => normalizeInvokeSubagentEntry(`${baseId}:sub:${si}`, entry && typeof entry === "object" ? entry : {}, parsed, subs));
     }
@@ -491,109 +496,115 @@ export function readFullStepsMap(transcriptPath) {
 }
 /** Read newly appended complete JSONL lines from a transcript file since `state.offset`. */
 export function readTranscriptChunk(filePath, state) {
-    let stat;
+    const opened = openRegularNoFollow(filePath);
+    if (!opened)
+        return null;
+    const { fd, st: stat } = opened;
     try {
-        stat = fs.lstatSync(filePath);
-    }
-    catch {
-        return null;
-    }
-    if (stat.isSymbolicLink() || !stat.isFile())
-        return null;
-    let reset = false;
-    let curOffset = state.offset;
-    let curRemainder = state.remainder;
-    if ((state.ino !== undefined && stat.ino !== state.ino) ||
-        (state.dev !== undefined && stat.dev !== state.dev) ||
-        stat.size < curOffset) {
-        reset = true;
-        curOffset = 0;
-        curRemainder = Buffer.alloc(0);
-    }
-    let midLineSeek = false;
-    if (curOffset === 0 && stat.size > AGY_TAIL_WINDOW_BYTES) {
-        curOffset = stat.size - AGY_TAIL_WINDOW_BYTES;
-        curRemainder = Buffer.alloc(0);
-        midLineSeek = true;
-    }
-    else if (stat.size - curOffset > MAX_POLL_DELTA_BYTES) {
-        curOffset = stat.size - MAX_POLL_DELTA_BYTES;
-        curRemainder = Buffer.alloc(0);
-        midLineSeek = true;
-    }
-    const deltaBytes = stat.size - curOffset;
-    if (deltaBytes <= 0) {
+        let reset = false;
+        let curOffset = state.offset;
+        let curRemainder = state.remainder;
+        let discarding = Boolean(state.discardUntilNewline);
+        if ((state.ino !== undefined && stat.ino !== state.ino) ||
+            (state.dev !== undefined && stat.dev !== state.dev) ||
+            stat.size < curOffset) {
+            reset = true;
+            curOffset = 0;
+            curRemainder = Buffer.alloc(0);
+            discarding = false;
+        }
+        let midLineSeek = false;
+        if (curOffset === 0 && stat.size > AGY_TAIL_WINDOW_BYTES) {
+            curOffset = stat.size - AGY_TAIL_WINDOW_BYTES;
+            curRemainder = Buffer.alloc(0);
+            midLineSeek = true;
+            discarding = true;
+        }
+        else if (stat.size - curOffset > MAX_POLL_DELTA_BYTES) {
+            curOffset = stat.size - MAX_POLL_DELTA_BYTES;
+            curRemainder = Buffer.alloc(0);
+            midLineSeek = true;
+            discarding = true;
+        }
+        const deltaBytes = stat.size - curOffset;
+        if (deltaBytes <= 0) {
+            return {
+                reset,
+                nextOffset: curOffset,
+                nextRemainder: curRemainder,
+                ino: stat.ino,
+                dev: stat.dev,
+                lines: [],
+                lineByteStarts: [],
+                skippedLeadingBytes: midLineSeek,
+                discardUntilNewline: discarding,
+            };
+        }
+        const readStartOffset = curOffset;
+        const buf = Buffer.allocUnsafe(deltaBytes);
+        const bytesRead = fs.readSync(fd, buf, 0, deltaBytes, curOffset);
+        curOffset += bytesRead;
+        const rawBuf = bytesRead === deltaBytes ? buf : buf.subarray(0, bytesRead);
+        const useRem = !discarding && curRemainder.length > 0;
+        const combined = useRem ? Buffer.concat([curRemainder, rawBuf]) : rawBuf;
+        const baseByteOffset = Math.max(0, readStartOffset - (useRem ? curRemainder.length : 0));
+        const lines = [];
+        const lineByteStarts = [];
+        let pos = 0;
+        while (pos < combined.length) {
+            const nl = combined.indexOf(0x0a, pos);
+            if (nl < 0)
+                break;
+            if (discarding) {
+                discarding = false;
+            }
+            else {
+                const lineEnd = nl > pos && combined[nl - 1] === 0x0d ? nl - 1 : nl;
+                lines.push(combined.subarray(pos, lineEnd).toString("utf8"));
+                lineByteStarts.push(baseByteOffset + pos);
+            }
+            pos = nl + 1;
+        }
+        let nextRemainder;
+        if (pos < combined.length) {
+            const remLen = combined.length - pos;
+            if (discarding) {
+                nextRemainder = Buffer.alloc(0);
+            }
+            else if (remLen > MAX_REMAINDER_BYTES) {
+                nextRemainder = Buffer.alloc(0);
+                discarding = true;
+            }
+            else {
+                nextRemainder = Buffer.from(combined.subarray(pos));
+            }
+        }
+        else {
+            nextRemainder = Buffer.alloc(0);
+        }
         return {
             reset,
             nextOffset: curOffset,
-            nextRemainder: curRemainder,
+            nextRemainder,
             ino: stat.ino,
             dev: stat.dev,
-            lines: [],
-            lineByteStarts: [],
+            lines,
+            lineByteStarts,
             skippedLeadingBytes: midLineSeek,
+            discardUntilNewline: discarding,
         };
-    }
-    const readStartOffset = curOffset;
-    let rawBuf;
-    try {
-        const fd = fs.openSync(filePath, "r");
-        try {
-            const buf = Buffer.allocUnsafe(deltaBytes);
-            const bytesRead = fs.readSync(fd, buf, 0, deltaBytes, curOffset);
-            curOffset += bytesRead;
-            rawBuf = bytesRead === deltaBytes ? buf : buf.subarray(0, bytesRead);
-        }
-        finally {
-            fs.closeSync(fd);
-        }
     }
     catch {
         return null;
     }
-    const combined = curRemainder.length > 0 ? Buffer.concat([curRemainder, rawBuf]) : rawBuf;
-    const baseByteOffset = Math.max(0, readStartOffset - curRemainder.length);
-    const lines = [];
-    const lineByteStarts = [];
-    let pos = 0;
-    let droppedFirstPartial = false;
-    while (pos < combined.length) {
-        const nl = combined.indexOf(0x0a, pos);
-        if (nl < 0)
-            break;
-        if (midLineSeek && !droppedFirstPartial) {
-            droppedFirstPartial = true;
+    finally {
+        try {
+            fs.closeSync(fd);
         }
-        else {
-            const lineEnd = nl > pos && combined[nl - 1] === 0x0d ? nl - 1 : nl;
-            lines.push(combined.subarray(pos, lineEnd).toString("utf8"));
-            lineByteStarts.push(baseByteOffset + pos);
-        }
-        pos = nl + 1;
-    }
-    let nextRemainder;
-    if (pos < combined.length) {
-        const remLen = combined.length - pos;
-        if ((midLineSeek && !droppedFirstPartial) || remLen > MAX_REMAINDER_BYTES) {
-            nextRemainder = Buffer.alloc(0);
-        }
-        else {
-            nextRemainder = Buffer.from(combined.subarray(pos));
+        catch {
+            /* ignore */
         }
     }
-    else {
-        nextRemainder = Buffer.alloc(0);
-    }
-    return {
-        reset,
-        nextOffset: curOffset,
-        nextRemainder,
-        ino: stat.ino,
-        dev: stat.dev,
-        lines,
-        lineByteStarts,
-        skippedLeadingBytes: midLineSeek,
-    };
 }
 function extractSpawnedRef(obj, out) {
     if (!obj || typeof obj !== "object")
@@ -690,31 +701,52 @@ function parseSingleSystemWakeupChunk(chunk) {
     }
     return { sender, content };
 }
+const SYSTEM_WAKEUP_HEADER_RE = /(?:^|\r?\n|<SYSTEM_MESSAGE>[ \t]*)\[Message\]\s+timestamp=\S+\s+sender=/g;
+function stripTrailingSystemEnvelope(chunk, hasNextWakeup) {
+    let s = chunk.trimEnd();
+    if (hasNextWakeup && s.endsWith("<SYSTEM_MESSAGE>")) {
+        const lastOpen = s.length - "<SYSTEM_MESSAGE>".length;
+        const closeBeforeNext = s.lastIndexOf("</SYSTEM_MESSAGE>", lastOpen);
+        if (closeBeforeNext >= 0) {
+            s = s.slice(0, closeBeforeNext).trimEnd();
+        }
+    }
+    if (s.endsWith("</SYSTEM_MESSAGE>")) {
+        s = s.slice(0, -"</SYSTEM_MESSAGE>".length).trimEnd();
+    }
+    return s;
+}
 export function parseSystemWakeups(raw) {
     if (!raw)
         return [];
-    let body = raw;
-    const closeIdx = body.lastIndexOf("</SYSTEM_MESSAGE>");
-    if (closeIdx >= 0)
-        body = body.slice(0, closeIdx);
-    const openIdx = body.lastIndexOf("<SYSTEM_MESSAGE>");
-    if (openIdx >= 0)
-        body = body.slice(openIdx + "<SYSTEM_MESSAGE>".length);
-    const msgRe = /(?:^|\r?\n)\[Message\]\s+/g;
-    const starts = [];
+    const matches = [];
+    SYSTEM_WAKEUP_HEADER_RE.lastIndex = 0;
     let m;
-    while ((m = msgRe.exec(body)) !== null) {
-        starts.push(m.index + m[0].length);
+    while ((m = SYSTEM_WAKEUP_HEADER_RE.exec(raw)) !== null) {
+        const msgStart = raw.indexOf("[Message]", m.index);
+        if (msgStart >= 0) {
+            matches.push({ matchStart: m.index, msgStart });
+        }
     }
-    if (starts.length === 0) {
+    if (matches.length === 0) {
+        let body = raw;
+        const senderIdx = body.search(/\bsender=[^\s\]\n<>]+/);
+        if (senderIdx >= 0) {
+            const openIdx = body.lastIndexOf("<SYSTEM_MESSAGE>", senderIdx);
+            if (openIdx >= 0)
+                body = body.slice(openIdx + "<SYSTEM_MESSAGE>".length);
+        }
+        body = stripTrailingSystemEnvelope(body, false);
         const single = parseSingleSystemWakeupChunk(body);
         return single ? [single] : [];
     }
     const out = [];
-    for (let i = 0; i < starts.length; i++) {
-        const start = starts[i];
-        const end = i + 1 < starts.length ? body.lastIndexOf("[Message]", starts[i + 1]) : body.length;
-        const parsed = parseSingleSystemWakeupChunk(body.slice(start, end >= start ? end : body.length));
+    for (let i = 0; i < matches.length; i++) {
+        const start = matches[i].msgStart;
+        const hasNext = i + 1 < matches.length;
+        const end = hasNext ? matches[i + 1].matchStart : raw.length;
+        const slice = stripTrailingSystemEnvelope(raw.slice(start, end), hasNext);
+        const parsed = parseSingleSystemWakeupChunk(slice);
         if (parsed)
             out.push(parsed);
     }

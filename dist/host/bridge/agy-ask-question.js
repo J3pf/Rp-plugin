@@ -2,6 +2,8 @@ import { parseOptionIndex } from "../../extension/prompts/broker.js";
 import { parseAgyArgs } from "./agy-normalize.js";
 /** Maximum questions per `prompt.open` (`kind: "questionnaire"`) enforced by Rp-relay's wire schema. */
 export const MAX_AGY_QUESTIONNAIRE_BATCH = 4;
+/** Maximum character length for free-text write-in answers delivered to agy's AskQuestionModel. */
+export const MAX_AGY_WRITE_IN_LENGTH = 4096;
 /** Default pacing delay (ms) between TUI input steps so Bubble Tea processes each transition cleanly. */
 export const DEFAULT_KEYSTROKE_STEP_DELAY_MS = 45;
 /** Match agy's internal ask_question tool name (bare or namespace-prefixed). */
@@ -57,7 +59,8 @@ export function parseAgyAskQuestionArgs(rawArgs) {
             if (label !== null)
                 options.push(label);
         }
-        const multiSelect = Boolean(obj.is_multi_select ?? obj.isMultiSelect ?? obj.multiSelect);
+        const rawMulti = obj.is_multi_select ?? obj.isMultiSelect ?? obj.multiSelect;
+        const multiSelect = rawMulti === true;
         questions.push({ question: questionText, options, multiSelect });
     }
     return questions.length > 0 ? { questions } : null;
@@ -99,8 +102,10 @@ export function buildAskQuestionPromptSpec(spec, offset = 0) {
 export function sanitizeWriteInText(raw) {
     return raw
         .replace(/[\r\n]+/g, " ")
-        .replace(/[\x00-\x1f\x7f]/g, "")
-        .trim();
+        .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, "")
+        .trim()
+        .slice(0, MAX_AGY_WRITE_IN_LENGTH)
+        .trimEnd();
 }
 /** Build the keystroke sequence to cancel/skip `remainingQuestions` prompts in agy's AskQuestionModel. */
 export function buildAskQuestionCancelPlan(remainingQuestions) {

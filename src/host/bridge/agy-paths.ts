@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { openRegularNoFollow } from "../../shared/path-guard.ts";
 import { LruMap, SAFE_CONV_ID_RE } from "../../shared/util.ts";
 import { isInside } from "../validate.ts";
 
@@ -92,35 +93,34 @@ export function resolveAgyParentConversationId(conversationId: string, home = os
   } catch {
     return null;
   }
-  let st: fs.Stats;
-  try {
-    st = fs.statSync(transcriptPath);
-  } catch {
+  const opened = openRegularNoFollow(transcriptPath);
+  if (!opened) {
     agyParentCache.delete(transcriptPath);
     return null;
   }
-  if (!st.isFile() || st.size <= 0) return null;
-  if (agyInteractiveTranscripts.get(transcriptPath)) {
-    return null;
-  }
-  const cached = agyParentCache.get(transcriptPath);
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-    return cached.parentId;
-  }
-
+  const { fd, st } = opened;
   let headText = "";
   try {
-    const readLen = Math.min(st.size, AGY_HEAD_INSPECT_BYTES);
-    const fd = fs.openSync(transcriptPath, "r");
-    try {
-      const buf = Buffer.allocUnsafe(readLen);
-      const bytesRead = fs.readSync(fd, buf, 0, readLen, 0);
-      headText = bytesRead > 0 ? buf.subarray(0, bytesRead).toString("utf8") : "";
-    } finally {
-      fs.closeSync(fd);
+    if (st.size <= 0) return null;
+    if (agyInteractiveTranscripts.get(transcriptPath)) {
+      return null;
     }
+    const cached = agyParentCache.get(transcriptPath);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.parentId;
+    }
+    const readLen = Math.min(st.size, AGY_HEAD_INSPECT_BYTES);
+    const buf = Buffer.allocUnsafe(readLen);
+    const bytesRead = fs.readSync(fd, buf, 0, readLen, 0);
+    headText = bytesRead > 0 ? buf.subarray(0, bytesRead).toString("utf8") : "";
   } catch {
     return null;
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      /* ignore */
+    }
   }
 
   let parentId: string | null = null;
@@ -145,10 +145,16 @@ export function resolveAgyParentConversationId(conversationId: string, home = os
     if (type === "SYSTEM_MESSAGE" && typeof obj.content === "string") {
       const m = AGY_PARENT_SENDER_RE.exec(obj.content);
       const candidate = m?.[1] ?? "";
-      if (candidate && candidate !== conversationId && SAFE_CONV_ID_RE.test(candidate)) {
+      if (candidate && candidate.toLowerCase() !== conversationId.toLowerCase() && SAFE_CONV_ID_RE.test(candidate)) {
         try {
           const parentPath = resolveAgyTranscriptPath(candidate, home);
-          if (fs.existsSync(parentPath)) {
+          const parentOpened = openRegularNoFollow(parentPath);
+          if (parentOpened) {
+            try {
+              fs.closeSync(parentOpened.fd);
+            } catch {
+              /* ignore */
+            }
             parentId = candidate;
             break;
           }
@@ -175,11 +181,11 @@ export function resolveAgyParentConversationId(conversationId: string, home = os
 export function resolveAgyConversationLineage(conversationId: string, home = os.homedir()): string[] {
   const chain: string[] = [conversationId];
   let current = conversationId;
-  const visited = new Set<string>([current]);
+  const visited = new Set<string>([current.toLowerCase()]);
   for (let depth = 0; depth < 8; depth++) {
     const parent = resolveAgyParentConversationId(current, home);
-    if (!parent || visited.has(parent)) break;
-    visited.add(parent);
+    if (!parent || visited.has(parent.toLowerCase())) break;
+    visited.add(parent.toLowerCase());
     chain.push(parent);
     current = parent;
   }
@@ -210,34 +216,33 @@ export function inferAgyHomeFromTranscriptPath(transcriptPath: string): string {
   return os.homedir();
 }
 
-/** Safely read up to the last `maxBytes` of a regular file, returning null on missing/non-file/read errors. */
+/** Safely read up to the last `maxBytes` of a regular non-symlink file, returning null on missing/non-file/read errors. */
 export function readTailBuffer(filePath: string, maxBytes: number): TailBufferResult | null {
-  if (maxBytes <= 0) return null;
-  let st: fs.Stats;
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return null;
+  const opened = openRegularNoFollow(filePath);
+  if (!opened) return null;
+  const { fd, st } = opened;
   try {
-    st = fs.statSync(filePath);
+    if (st.size <= 0) return null;
+    const cap = Math.floor(maxBytes);
+    const start = Math.max(0, st.size - cap);
+    const len = st.size - start;
+    const raw = Buffer.allocUnsafe(len);
+    const bytesRead = fs.readSync(fd, raw, 0, len, start);
+    if (bytesRead <= 0) return null;
+    return {
+      buf: bytesRead === len ? raw : raw.subarray(0, bytesRead),
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      start,
+    };
   } catch {
     return null;
-  }
-  if (!st.isFile() || st.size <= 0) return null;
-  const start = Math.max(0, st.size - maxBytes);
-  const len = st.size - start;
-  try {
-    const fd = fs.openSync(filePath, "r");
+  } finally {
     try {
-      const raw = Buffer.allocUnsafe(len);
-      const bytesRead = fs.readSync(fd, raw, 0, len, start);
-      if (bytesRead <= 0) return null;
-      return {
-        buf: bytesRead === len ? raw : raw.subarray(0, bytesRead),
-        size: st.size,
-        mtimeMs: st.mtimeMs,
-        start,
-      };
-    } finally {
       fs.closeSync(fd);
+    } catch {
+      /* ignore */
     }
-  } catch {
-    return null;
   }
 }

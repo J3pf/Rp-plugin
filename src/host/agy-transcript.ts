@@ -7,6 +7,7 @@ import type { SnapshotEntry } from "../extension/snapshot.ts";
 import { SNAPSHOT_LIMIT } from "../extension/snapshot.ts";
 import { LIMITS } from "../extension/forwarder.ts";
 import { extractLocalImagePathsFromMarkdown, type ImageRef } from "../shared/media-upload.ts";
+import { openRegularNoFollow } from "../shared/path-guard.ts";
 import type { SubagentTokens, SubagentUpdateEvent, TodoTask } from "../shared/protocol.ts";
 import { SAFE_CONV_ID_RE, truncateBytes } from "../shared/util.ts";
 import {
@@ -142,6 +143,7 @@ interface ChildCursor {
   transcriptPath: string;
   offset: number;
   remainder: Buffer;
+  discardUntilNewline?: boolean;
   fileIno?: number;
   fileDev?: number;
   lastStepIndex: number;
@@ -222,6 +224,7 @@ function mediaUriToPath(uri: unknown): string | null {
 export class AgyTranscriptReader implements AgentTranscriptReader {
   private offset = 0;
   private remainder: Buffer = Buffer.alloc(0);
+  private discardUntilNewline = false;
   private fileIno: number | undefined;
   private fileDev: number | undefined;
   private pendingReset = false;
@@ -386,6 +389,12 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
         this.setSubagent(taskId, stopped);
         if (cursor) {
           this.childCursors.delete(cursor.convId);
+          this.convToTaskId.delete(cursor.convId);
+        }
+        for (const [mappedConvId, mappedTaskId] of Array.from(this.convToTaskId.entries())) {
+          if (mappedTaskId === taskId) {
+            this.convToTaskId.delete(mappedConvId);
+          }
         }
         outEvents?.push(this.cloneSubagent(stopped, isRedacted) as unknown as Record<string, unknown>);
         pruned += 1;
@@ -396,7 +405,14 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
       const sub = this.subagents.get(cursor.taskId);
       if (!sub || sub.status !== "running") {
         this.childCursors.delete(convId);
+        this.convToTaskId.delete(convId);
         pruned += 1;
+      }
+    }
+    for (const [convId, mappedTaskId] of Array.from(this.convToTaskId.entries())) {
+      const sub = this.subagents.get(mappedTaskId);
+      if (!sub || sub.status !== "running") {
+        this.convToTaskId.delete(convId);
       }
     }
     return pruned;
@@ -443,10 +459,14 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
     return this.lastModel;
   }
 
+  private effectiveModel(): string | null {
+    return this.lastModel ?? this.resolveModel();
+  }
+
   /** Return the most recent context window token usage observed in the transcript, if any. */
   getContextUsage(): ContextUsageInfo | null {
     if (!this.lastContextUsage) return null;
-    return computeContextUsage(this.lastContextUsage.tokens, this.resolveModel() ?? this.lastModel);
+    return computeContextUsage(this.lastContextUsage.tokens, this.effectiveModel());
   }
 
   /** Current byte offset into the main transcript file. */
@@ -551,6 +571,7 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
     const chunk = readTranscriptChunk(this.transcriptPath, {
       offset: this.offset,
       remainder: this.remainder,
+      discardUntilNewline: this.discardUntilNewline,
       ino: this.fileIno,
       dev: this.fileDev,
     });
@@ -558,6 +579,7 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
     if (chunk) {
       if (chunk.reset) {
         this.pendingReset = true;
+        this.discardUntilNewline = false;
         this.lastStepIndex = -1;
         this.pendingTools = [];
         this.entries = [];
@@ -580,6 +602,7 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
       }
       this.offset = chunk.nextOffset;
       this.remainder = chunk.nextRemainder;
+      this.discardUntilNewline = chunk.discardUntilNewline;
       this.fileIno = chunk.ino;
       this.fileDev = chunk.dev;
 
@@ -609,10 +632,21 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
             Boolean(truncFields?.includes("tool_calls")) &&
             Array.isArray(step.tool_calls) &&
             step.tool_calls.some(
-              (tc) => tc?.name === "invoke_subagent" || isAgyAskQuestionToolName(tc?.name) || tc?.name === "update_steps",
+              (tc) =>
+                tc?.name === "invoke_subagent" ||
+                tc?.name === "swarm" ||
+                tc?.name === "run_workflow" ||
+                isAgyAskQuestionToolName(tc?.name) ||
+                tc?.name === "update_steps",
             );
+          const nextPending = this.pendingTools[0];
+          const needsFullGeneric =
+            step.type === "GENERIC" &&
+            Boolean(truncFields?.includes("content")) &&
+            Boolean(nextPending) &&
+            (Boolean(nextPending!.subagentIds?.length) || !step.status || step.status === "RUNNING");
 
-          if (hasTrunc && (isTailPlannerOrSys || needsFullToolCalls)) {
+          if (hasTrunc && (isTailPlannerOrSys || needsFullToolCalls || needsFullGeneric)) {
             if (fullStepsMap === undefined) {
               fullStepsMap = this.getFullStepsMap();
             }
@@ -648,12 +682,12 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
     const fullPath = path.join(path.dirname(this.transcriptPath), "transcript_full.jsonl");
     let st: fs.Stats;
     try {
-      st = fs.statSync(fullPath);
+      st = fs.lstatSync(fullPath);
     } catch {
       this.fullStepsCache = null;
       return null;
     }
-    if (!st.isFile()) {
+    if (!st.isFile() || st.isSymbolicLink()) {
       this.fullStepsCache = null;
       return null;
     }
@@ -666,6 +700,10 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
       return this.fullStepsCache.map;
     }
     const map = readFullStepsMap(this.transcriptPath);
+    if (!map) {
+      this.fullStepsCache = null;
+      return null;
+    }
     this.fullStepsCache = { fullPath, mtimeMs: st.mtimeMs, size: st.size, map };
     return map;
   }
@@ -873,6 +911,7 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
           chunk = readTranscriptChunk(cursor.transcriptPath, {
             offset: cursor.offset,
             remainder: cursor.remainder,
+            discardUntilNewline: cursor.discardUntilNewline,
             ino: cursor.fileIno,
             dev: cursor.fileDev,
           });
@@ -885,6 +924,7 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
     }
     if (chunk) {
       if (chunk.reset) {
+        cursor.discardUntilNewline = false;
         cursor.lastStepIndex = -1;
         cursor.tools = [];
         cursor.toolCalls = 0;
@@ -894,6 +934,7 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
       }
       cursor.offset = chunk.nextOffset;
       cursor.remainder = chunk.nextRemainder;
+      cursor.discardUntilNewline = chunk.discardUntilNewline;
       cursor.fileIno = chunk.ino;
       cursor.fileDev = chunk.dev;
 
@@ -1028,7 +1069,7 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
     this.pendingTools = [];
     const outTok = toNonNegInt(step.output_tokens);
     if (outTok > 0) {
-      this.lastContextUsage = computeContextUsage(outTok, this.lastModel);
+      this.lastContextUsage = computeContextUsage(outTok, this.effectiveModel());
     }
     const summary = formatAgyCheckpointSummary(step);
     this.entries.push({ eid, kind: "compaction", at, msg: isRedacted ? {} : { summary } });
@@ -1066,9 +1107,6 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
     isRedacted: boolean,
     outEvents: Record<string, unknown>[],
   ): void {
-    // Flush any unmatched pending tools before a new user turn
-    this.pendingTools = [];
-    this.activeSchedule = null;
     if (typeof step.content === "string") {
       const modelChange = MODEL_CHANGE_RE.exec(step.content);
       if (modelChange?.[1]?.trim()) {
@@ -1077,6 +1115,9 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
     }
     const extracted = extractAgyUserText(step.content);
     if (extracted.kind === "skip") return;
+    // Flush any unmatched pending tools before a real user turn or compaction
+    this.pendingTools = [];
+    this.activeSchedule = null;
     if (extracted.kind === "compaction") {
       this.entries.push({ eid, kind: "compaction", at, msg: isRedacted ? {} : { summary: extracted.text } });
       outEvents.push({ type: "session_compact", ...(isRedacted ? {} : { summary: extracted.text }) });
@@ -1295,7 +1336,7 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
     const totalTok = inTok + cacheReadTok + cacheWriteTok + outTok;
     let stepUsage: Record<string, number> | undefined;
     if (totalTok > 0) {
-      const usageInfo = computeContextUsage(totalTok, this.lastModel ?? this.resolveModel());
+      const usageInfo = computeContextUsage(totalTok, this.effectiveModel());
       this.lastContextUsage = usageInfo;
       stepUsage = {
         input: inTok,
@@ -1461,9 +1502,15 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
     const isError = step.status === "ERROR";
     const rawOut = typeof step.content === "string" ? step.content : "";
 
+    if (pending.name === "schedule" && isError) {
+      this.activeSchedule = null;
+    }
+
+    let killedBgTask = false;
     if (pending.killTaskSender && !isError) {
       const killed = this.bgTasks.get(pending.killTaskSender);
       if (killed) {
+        killedBgTask = true;
         this.bgTasks.delete(pending.killTaskSender);
         this.finalizeToolResult(
           `${eid}:killed`,
@@ -1477,6 +1524,15 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
           outEvents,
         );
       }
+    }
+
+    if (
+      pending.name === "manage_task" &&
+      !isError &&
+      !killedBgTask &&
+      String(pending.args.Action ?? pending.args.action ?? "").trim().toLowerCase() === "kill"
+    ) {
+      this.activeSchedule = null;
     }
 
     if (pending.killSubagents && !isError) {
@@ -1574,15 +1630,16 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
         if (!sub) continue;
         const ref = hasValidAck ? refs[si] ?? null : null;
         if (ref) {
+          this.convToTaskId.set(ref.conversationId, subId);
           const childPath = this.resolveChildTranscriptPath(ref.conversationId, ref.logAbsoluteUri);
           if (childPath) {
-            this.convToTaskId.set(ref.conversationId, subId);
             this.childCursors.set(ref.conversationId, {
               taskId: subId,
               convId: ref.conversationId,
               transcriptPath: childPath,
               offset: 0,
               remainder: Buffer.alloc(0),
+              discardUntilNewline: false,
               lastStepIndex: -1,
               tools: [],
               toolCalls: 0,
@@ -1650,6 +1707,7 @@ export class AgyTranscriptReader implements AgentTranscriptReader {
       if (!victim) victim = this.subagents.keys().next().value;
       if (!victim) break;
       this.subagents.delete(victim);
+      this.subagentObservedAt.delete(victim);
       for (const [convId, mappedTaskId] of this.convToTaskId) {
         if (mappedTaskId === victim) {
           this.convToTaskId.delete(convId);

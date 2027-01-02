@@ -60,28 +60,30 @@ export async function renameAgySessionControl(opts) {
     const name = sanitizeAgySessionName(opts.rawName);
     if (!name)
         return { ok: false, error: "invalid session name" };
-    const serverClient = opts.sessionId ? createAgyServerClientFromEnv() : null;
+    const serverClient = opts.serverClient !== undefined
+        ? opts.serverClient
+        : opts.sessionId
+            ? createAgyServerClientFromEnv()
+            : null;
     if (serverClient && opts.sessionId) {
-        if (opts.fallbackDeliver) {
-            try {
-                await serverClient.updateConversation(opts.sessionId, { title: name });
-                return { ok: true, name };
-            }
-            catch {
-                /* fall back to TUI /rename */
-            }
-        }
-        else {
+        try {
             await serverClient.updateConversation(opts.sessionId, { title: name });
             return { ok: true, name };
+        }
+        catch (err) {
+            if (!opts.fallbackDeliver) {
+                return { ok: false, error: err instanceof Error ? err.message : String(err) };
+            }
+            /* fall back to TUI /rename */
         }
     }
     if (opts.fallbackDeliver) {
         const sent = await opts.fallbackDeliver(name);
         if (!sent)
             return { ok: false, error: "failed to deliver /rename command" };
+        return { ok: true, name };
     }
-    return { ok: true, name };
+    return { ok: false, error: "no rename transport available" };
 }
 /** Validates and triggers AGY conversation compaction. */
 export async function compactAgyConversationsControl(conversationIds) {
