@@ -929,7 +929,28 @@ describe("Forja T3.2 — S5: AgyAcpSession & AgyAcpBackend hardening", () => {
 
     const prevAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
     const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-    process.env.ANTIGRAVITY_LS_ADDRESS = "127.0.0.1:41234";
+    const prevPath = process.env.PATH;
+
+    // Spin up a failing AGY server to test non-throwing rename_session error redaction
+    const failServer = http.createServer((_req, res) => {
+      res.writeHead(500, { "content-type": "text/plain" });
+      res.end("rename leaked /etc/secret-rename-token");
+    });
+    await new Promise<void>((resolve) => failServer.listen(0, "127.0.0.1", resolve));
+    const addr = failServer.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+
+    // Fake `agy` binary emitting sensitive stderr to test non-throwing compact_conversations error redaction
+    const fakeBinDir = path.join(tmp, "bin");
+    fs.mkdirSync(fakeBinDir, { recursive: true });
+    if (process.platform !== "win32") {
+      const fakeAgy = path.join(fakeBinDir, "agy");
+      fs.writeFileSync(fakeAgy, '#!/bin/sh\necho "compact leaked /etc/secret-compact-token" >&2\nexit 1\n');
+      fs.chmodSync(fakeAgy, 0o755);
+      process.env.PATH = `${fakeBinDir}${path.delimiter}${prevPath ?? ""}`;
+    }
+
+    process.env.ANTIGRAVITY_LS_ADDRESS = `127.0.0.1:${port}`;
     process.env.ANTIGRAVITY_CSRF_TOKEN = "valid-csrf";
 
     const session = new AgyAcpSession({
@@ -970,7 +991,7 @@ describe("Forja T3.2 — S5: AgyAcpSession & AgyAcpBackend hardening", () => {
       const state = (session as any).buildControlState();
       expect(state.serverAvailable).toBe(true);
 
-      // set_model control failure must NOT leak raw exception string under redactContent: true
+      // set_model control failure (thrown exception) must NOT leak raw string under redactContent: true
       capturedOnMessage?.({
         v: 1,
         t: "agent.control",
@@ -979,17 +1000,45 @@ describe("Forja T3.2 — S5: AgyAcpSession & AgyAcpBackend hardening", () => {
       });
       await vi.waitFor(() => expect(controlResults).toHaveLength(1), { timeout: 2_000 });
       expect(controlResults[0].ok).toBe(false);
+      expect(controlResults[0].error).toBe("control action failed");
       expect(controlResults[0].error).not.toContain("/etc/shadow");
+
+      // rename_session control failure (non-throwing { ok: false, error }) must also be redacted
+      capturedOnMessage?.({
+        v: 1,
+        t: "agent.control",
+        ts: Date.now(),
+        d: { reqId: "r-2", action: "rename_session", name: "Safe Name" },
+      });
+      await vi.waitFor(() => expect(controlResults).toHaveLength(2), { timeout: 2_000 });
+      expect(controlResults[1].ok).toBe(false);
+      expect(controlResults[1].error).toBe("control action failed");
+      expect(controlResults[1].error).not.toContain("/etc/secret-rename-token");
+
+      // compact_conversations control failure (non-throwing { ok: false, error } with CLI stderr) must also be redacted
+      capturedOnMessage?.({
+        v: 1,
+        t: "agent.control",
+        ts: Date.now(),
+        d: { reqId: "r-3", action: "compact_conversations", conversationIds: ["11111111-1111-1111-1111-111111111111"] },
+      });
+      await vi.waitFor(() => expect(controlResults).toHaveLength(3), { timeout: 5_000 });
+      expect(controlResults[2].ok).toBe(false);
+      expect(controlResults[2].error).toBe("control action failed");
+      expect(controlResults[2].error).not.toContain("/etc/secret-compact-token");
 
       // Clearing env flips serverAvailable to false
       delete process.env.ANTIGRAVITY_LS_ADDRESS;
       delete process.env.ANTIGRAVITY_CSRF_TOKEN;
       expect((session as any).buildControlState().serverAvailable).toBe(false);
     } finally {
+      await new Promise<void>((resolve) => failServer.close(() => resolve()));
       if (prevAddr === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
       else process.env.ANTIGRAVITY_LS_ADDRESS = prevAddr;
       if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
       else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
       session.stop();
     }
   });

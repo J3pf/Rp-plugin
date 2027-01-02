@@ -1208,7 +1208,10 @@ export class AgyAcpSession {
         if (this.disposed || this.closeTimer)
             return;
         const reply = (body) => {
-            this.conn.send("agent.control.result", { reqId: req.reqId, action: req.action, ...body });
+            const sanitized = this.d.cfg.redactContent && typeof body.error === "string" && body.error.length > 0
+                ? { ...body, error: "control action failed" }
+                : body;
+            this.conn.send("agent.control.result", { reqId: req.reqId, action: req.action, ...sanitized });
         };
         try {
             const activeModelId = this.activeModelId ?? readAgySettingsSummary(this.d.homeDir).model ?? null;
