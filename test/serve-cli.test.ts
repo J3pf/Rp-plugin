@@ -425,15 +425,15 @@ setInterval(() => {}, 1000);
         async () => {
           const res = await fetch(`http://127.0.0.1:${serve.port}/url`);
           expect(await res.text()).toBe("https://third-url.trycloudflare.com");
+          expect(seenUrls).toEqual([
+            "https://second-url.trycloudflare.com",
+            "https://third-url.trycloudflare.com",
+          ]);
         },
         { timeout: 10_000, interval: 50 },
       );
 
       expect(sawStoppedTrue).toBe(false);
-      expect(seenUrls).toEqual([
-        "https://second-url.trycloudflare.com",
-        "https://third-url.trycloudflare.com",
-      ]);
       expect(JSON.parse(fs.readFileSync(path.join(dataDir, "relay.json"), "utf8")).publicUrl).toBe(
         "https://third-url.trycloudflare.com",
       );

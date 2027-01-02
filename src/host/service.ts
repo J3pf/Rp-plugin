@@ -136,7 +136,7 @@ WantedBy=default.target
 
 function quoteSystemd(s: string): string {
   const clean = stripControlChars(s).replace(/%/g, "%%");
-  return /[\s"\\]/.test(clean) ? `"${clean.replace(/(["\\])/g, "\\$1")}"` : clean;
+  return /[\s'"\\]/.test(clean) ? `"${clean.replace(/(["\\])/g, "\\$1")}"` : clean;
 }
 
 export function systemdUnitPath(home = os.homedir()): string {
@@ -455,7 +455,7 @@ async function inspectWin32Service(inspection: ServiceInspection, run: Runner): 
       inspection.running = false;
     } else {
       taskState = "Unknown";
-      inspection.running = true;
+      inspection.running = false;
     }
   }
 
@@ -600,6 +600,11 @@ async function installWin32Service(spec: ServiceSpec, searchEnv: NodeJS.ProcessE
     fs.writeFileSync(xmlPath, Buffer.concat([bom, body]));
     const r = await run("schtasks", schtasksCreateArgs(installedSpec, xmlPath));
     if (r.code !== 0) throw new Error(`schtasks failed: ${r.stderr.trim() || r.stdout.trim()}`);
+    try {
+      await run("schtasks", ["/End", "/TN", "rp-host"]);
+    } catch {
+      /* best effort: task may not be running yet */
+    }
     await run("schtasks", ["/Run", "/TN", "rp-host"]);
     return "scheduled task rp-host created (runs at logon)";
   } finally {

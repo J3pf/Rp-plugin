@@ -57,6 +57,8 @@ export class HostConnection {
     o;
     ws = null;
     connAbort = null;
+    started = false;
+    connecting = false;
     stopped = false;
     attempt = 0;
     restartAttempt = 0;
@@ -79,6 +81,9 @@ export class HostConnection {
         this.o.onLog?.(m);
     }
     start() {
+        if (this.started || this.stopped)
+            return;
+        this.started = true;
         this.discoverWorkspaces.warm(this.o.cfg, { redactContent: !!this.o.redactContent });
         void this.connect();
     }
@@ -167,8 +172,9 @@ export class HostConnection {
         this.timer.unref?.();
     }
     async connect() {
-        if (this.stopped)
+        if (this.stopped || this.connecting || this.ws)
             return;
+        this.connecting = true;
         let ws;
         try {
             ws = await createRelayWebSocket(toWsUrl(this.o.relayUrl, "/ws/host"), this.o.token, {
@@ -178,14 +184,26 @@ export class HostConnection {
             });
         }
         catch (e) {
+            this.connecting = false;
             if (this.stopped)
                 return;
             this.log(`ws connect failed: ${errMsg(e)}`);
             this.scheduleReconnect();
             return;
         }
-        if (!ws)
+        this.connecting = false;
+        if (!ws || this.stopped) {
+            if (ws) {
+                ws.on("error", () => { });
+                try {
+                    ws.terminate();
+                }
+                catch {
+                    /* ignore */
+                }
+            }
             return;
+        }
         this.ws = ws;
         this.resetConnAbort(true);
         let lastWsError = null;
@@ -209,7 +227,7 @@ export class HostConnection {
                 return;
             const env = parseEnvelope(data.toString("utf8"));
             if (env)
-                void this.handle(env);
+                void this.handle(env, ws);
         });
         ws.on("error", (err) => {
             lastWsError = errMsg(err);
@@ -242,6 +260,8 @@ export class HostConnection {
                 return;
             this.ws = null;
             this.resetConnAbort(false);
+            for (const wake of this.rpcQueue.splice(0))
+                wake(false);
             const reason = Buffer.isBuffer(reasonBuf) ? reasonBuf.toString("utf8").trim() : String(reasonBuf ?? "").trim();
             const details = [reason ? `reason=${reason}` : "", lastWsError ? `error=${lastWsError}` : ""].filter(Boolean).join(", ");
             this.log(`ws closed (code=${code}${details ? `, ${details}` : ""})`);
@@ -304,7 +324,9 @@ export class HostConnection {
             const quotas = await this.o.manager.collectQuotas();
             if (!this.stopped && this.ws === ws && ws.readyState === WebSocket.OPEN && quotas) {
                 const now = (this.o.now ?? Date.now)();
-                this.lastQuotaCollectedAt = now;
+                if (this.o.manager.wasLastQuotaCollectFresh?.() !== false) {
+                    this.lastQuotaCollectedAt = now;
+                }
                 const sig = quotaSemanticSignature(quotas);
                 const changed = sig !== this.lastQuotaSignature;
                 const heartbeatDue = this.lastQuotaSentAt === 0 || now - this.lastQuotaSentAt >= QUOTA_HEARTBEAT_MS;
@@ -381,9 +403,11 @@ export class HostConnection {
         this.inFlightRpcs = Math.max(0, this.inFlightRpcs - 1);
     }
     /** Handle one relay request; always answers with `re` = request id. */
-    async handle(env) {
+    async handle(env, ws = this.ws) {
         const d = env.d ?? {};
         const reply = (t, body) => {
+            if (this.stopped || this.ws !== ws)
+                return;
             this.sendEnv(envelope(t, body, { re: env.id }));
         };
         if (env.t === "error") {
@@ -392,11 +416,15 @@ export class HostConnection {
         }
         const acquired = await this.acquireRpcSlot();
         if (!acquired) {
+            if (this.stopped || this.ws !== ws)
+                return;
             this.log(`${env.t} rejected: too many concurrent host requests`);
             reply("error", { code: "internal", message: "too many concurrent host requests" });
             return;
         }
         try {
+            if (this.stopped || this.ws !== ws)
+                return;
             if (d.machineId && d.machineId !== this.o.machineId)
                 throw new HostError("bad_request", "machineId mismatch");
             switch (env.t) {
@@ -499,10 +527,9 @@ export class HostConnection {
                         },
                         signal,
                     });
-                    if (signal?.aborted || this.stopped)
+                    if (signal?.aborted || this.stopped || this.ws !== ws)
                         return;
                     reply("host.tunnel.http.res", res);
-                    const ws = this.ws;
                     for (const chunk of queuedChunks) {
                         if (this.stopped || !ws || this.ws !== ws || ws.readyState !== WebSocket.OPEN)
                             break;
@@ -513,6 +540,8 @@ export class HostConnection {
                                 break;
                             }
                         }
+                        if (this.stopped || this.ws !== ws)
+                            break;
                         if (!this.sendEnv(envelope("host.tunnel.http.chunk", chunk)))
                             break;
                     }
@@ -567,6 +596,7 @@ export class HostConnection {
                 case "host.worktree.remove": {
                     const res = await cleanupHostWorktree(this.o.cfg, String(d.path ?? ""), {
                         force: d.force === true,
+                        redactContent: !!this.o.redactContent,
                     });
                     return reply("host.worktree.remove.result", res);
                 }

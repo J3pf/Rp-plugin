@@ -80,6 +80,11 @@ export class ChildSupervisor {
     return this.child !== null && !this.exited && this.child.exitCode === null && this.child.signalCode === null;
   }
 
+  /** True only after stop(), fatal failure, or terminal exit with restarts disabled (never during restart backoff). */
+  isStopped(): boolean {
+    return this.stopped;
+  }
+
   /** Resolves when the supervisor has permanently given up (or stop was called). */
   waitForExit(timeoutMs = 10_000): Promise<void> {
     return new Promise<void>((resolve, reject) => {
@@ -214,6 +219,7 @@ export class ChildSupervisor {
 
   private scheduleRestart(code: number | null, signal: NodeJS.Signals | null, ranFor: number): void {
     if (!this.restart.enabled) {
+      this.stopped = true;
       this.rejectLineWaiters(new Error(`${this.spec.name}: exited (${signal ?? `code ${code}`})`));
       this.resolveExitOnce();
       return;
@@ -284,6 +290,7 @@ export class ChildSupervisor {
   }
 
   private reportFatal(reason: string): void {
+    if (this.stopped) return;
     this.stopped = true;
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);

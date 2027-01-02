@@ -13,13 +13,13 @@ import { run as realRun } from "./runner.js";
 import { HostError, isExternalCliLauncher, resolveLauncher, resolveWithinRoots, sanitizeLabel, validateAgyAgentName, validateAgyConversationId, validateAgyEffort, validateAgyMode, validateAgyModelId, validatePaneId, validateSessionId, validateSpawnId, } from "./validate.js";
 import { createGitWorktree, removeGitWorktree } from "./git.js";
 import { QuotaCollector } from "./quota.js";
-const WIN_SHELL_META_RE = /[&|<>^%\r\n\0"!;`$]/;
+const WIN_SHELL_META_RE = /[&|<>^%\r\n\0"!;`$'(){}]/;
 function quoteCliDir(dir, platform = process.platform) {
     if (/[\r\n\0]/.test(dir)) {
         throw new HostError("bad_request", "directory path contains control characters");
     }
     if (platform === "win32") {
-        if (WIN_SHELL_META_RE.test(dir)) {
+        if (WIN_SHELL_META_RE.test(dir) || dir.endsWith("\\")) {
             throw new HostError("bad_request", "directory path contains unsafe characters for Windows shell");
         }
         return /\s/.test(dir) ? `"${dir}"` : dir;
@@ -74,7 +74,7 @@ export function buildLauncherArgs(baseCommand, opts = {}) {
         return [...parts, ...extra];
     }
     if (opts.sessionId && !isExternalCli) {
-        return [...parts, "--session", opts.sessionId];
+        return [...parts, "--session", validateSessionId(opts.sessionId)];
     }
     if (!opts.continueLast || opts.hasWorktree) {
         return parts;
@@ -116,6 +116,7 @@ export class HostManager {
     report = null;
     storeFile;
     quotaCollector;
+    lastQuotaCollectFresh = true;
     onPaneClosed;
     onSpawn;
     constructor(cfg, opts = {}) {
@@ -365,6 +366,11 @@ export class HostManager {
     async collectQuotas() {
         if (!this.cfg.quotaEnabled)
             return null;
-        return this.quotaCollector.collect();
+        const res = await this.quotaCollector.collect();
+        this.lastQuotaCollectFresh = this.quotaCollector.wasLastCollectFresh();
+        return res;
+    }
+    wasLastQuotaCollectFresh() {
+        return this.lastQuotaCollectFresh;
     }
 }

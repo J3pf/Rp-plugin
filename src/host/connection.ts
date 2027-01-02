@@ -84,6 +84,8 @@ export interface HostConnectionOptions {
 export class HostConnection {
   private ws: WebSocket | null = null;
   private connAbort: AbortController | null = null;
+  private started = false;
+  private connecting = false;
   private stopped = false;
   private attempt = 0;
   private restartAttempt = 0;
@@ -107,6 +109,8 @@ export class HostConnection {
   }
 
   start(): void {
+    if (this.started || this.stopped) return;
+    this.started = true;
     this.discoverWorkspaces.warm(this.o.cfg, { redactContent: !!this.o.redactContent });
     void this.connect();
   }
@@ -194,7 +198,8 @@ export class HostConnection {
   }
 
   private async connect(): Promise<void> {
-    if (this.stopped) return;
+    if (this.stopped || this.connecting || this.ws) return;
+    this.connecting = true;
     let ws: WebSocket | null;
     try {
       ws = await createRelayWebSocket(toWsUrl(this.o.relayUrl, "/ws/host"), this.o.token, {
@@ -203,12 +208,24 @@ export class HostConnection {
         isStale: (sock) => this.ws !== sock,
       });
     } catch (e) {
+      this.connecting = false;
       if (this.stopped) return;
       this.log(`ws connect failed: ${errMsg(e)}`);
       this.scheduleReconnect();
       return;
     }
-    if (!ws) return;
+    this.connecting = false;
+    if (!ws || this.stopped) {
+      if (ws) {
+        ws.on("error", () => {});
+        try {
+          ws.terminate();
+        } catch {
+          /* ignore */
+        }
+      }
+      return;
+    }
     this.ws = ws;
     this.resetConnAbort(true);
     let lastWsError: string | null = null;
@@ -229,7 +246,7 @@ export class HostConnection {
     ws.on("message", (data) => {
       if (this.stopped || this.ws !== ws) return;
       const env = parseEnvelope(data.toString("utf8"));
-      if (env) void this.handle(env);
+      if (env) void this.handle(env, ws);
     });
     ws.on("error", (err) => {
       lastWsError = errMsg(err);
@@ -259,6 +276,7 @@ export class HostConnection {
       if (this.ws !== ws) return;
       this.ws = null;
       this.resetConnAbort(false);
+      for (const wake of this.rpcQueue.splice(0)) wake(false);
       const reason = Buffer.isBuffer(reasonBuf) ? reasonBuf.toString("utf8").trim() : String(reasonBuf ?? "").trim();
       const details = [reason ? `reason=${reason}` : "", lastWsError ? `error=${lastWsError}` : ""].filter(Boolean).join(", ");
       this.log(`ws closed (code=${code}${details ? `, ${details}` : ""})`);
@@ -320,7 +338,9 @@ export class HostConnection {
       const quotas = await this.o.manager.collectQuotas();
       if (!this.stopped && this.ws === ws && ws.readyState === WebSocket.OPEN && quotas) {
         const now = (this.o.now ?? Date.now)();
-        this.lastQuotaCollectedAt = now;
+        if (this.o.manager.wasLastQuotaCollectFresh?.() !== false) {
+          this.lastQuotaCollectedAt = now;
+        }
         const sig = quotaSemanticSignature(quotas);
         const changed = sig !== this.lastQuotaSignature;
         const heartbeatDue = this.lastQuotaSentAt === 0 || now - this.lastQuotaSentAt >= QUOTA_HEARTBEAT_MS;
@@ -398,9 +418,10 @@ export class HostConnection {
   }
 
   /** Handle one relay request; always answers with `re` = request id. */
-  async handle(env: Envelope): Promise<void> {
+  async handle(env: Envelope, ws: WebSocket | null = this.ws): Promise<void> {
     const d: any = env.d ?? {};
     const reply = (t: string, body: unknown): void => {
+      if (this.stopped || this.ws !== ws) return;
       this.sendEnv(envelope(t, body, { re: env.id }));
     };
     if (env.t === "error") {
@@ -409,11 +430,13 @@ export class HostConnection {
     }
     const acquired = await this.acquireRpcSlot();
     if (!acquired) {
+      if (this.stopped || this.ws !== ws) return;
       this.log(`${env.t} rejected: too many concurrent host requests`);
       reply("error", { code: "internal", message: "too many concurrent host requests" });
       return;
     }
     try {
+      if (this.stopped || this.ws !== ws) return;
       if (d.machineId && d.machineId !== this.o.machineId) throw new HostError("bad_request", "machineId mismatch");
       switch (env.t) {
         case "host.list_dirs": {
@@ -536,9 +559,8 @@ export class HostConnection {
               signal,
             },
           );
-          if (signal?.aborted || this.stopped) return;
+          if (signal?.aborted || this.stopped || this.ws !== ws) return;
           reply("host.tunnel.http.res", res);
-          const ws = this.ws;
           for (const chunk of queuedChunks) {
             if (this.stopped || !ws || this.ws !== ws || ws.readyState !== WebSocket.OPEN) break;
             if (ws.bufferedAmount > TUNNEL_WS_HIGH_WATER_BYTES) {
@@ -548,6 +570,7 @@ export class HostConnection {
                 break;
               }
             }
+            if (this.stopped || this.ws !== ws) break;
             if (!this.sendEnv(envelope("host.tunnel.http.chunk", chunk))) break;
           }
           return;
@@ -602,6 +625,7 @@ export class HostConnection {
         case "host.worktree.remove": {
           const res = await cleanupHostWorktree(this.o.cfg, String(d.path ?? ""), {
             force: d.force === true,
+            redactContent: !!this.o.redactContent,
           });
           return reply("host.worktree.remove.result", res);
         }

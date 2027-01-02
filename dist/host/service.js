@@ -110,7 +110,7 @@ WantedBy=default.target
 }
 function quoteSystemd(s) {
     const clean = stripControlChars(s).replace(/%/g, "%%");
-    return /[\s"\\]/.test(clean) ? `"${clean.replace(/(["\\])/g, "\\$1")}"` : clean;
+    return /[\s'"\\]/.test(clean) ? `"${clean.replace(/(["\\])/g, "\\$1")}"` : clean;
 }
 export function systemdUnitPath(home = os.homedir()) {
     return path.join(home, ".config", "systemd", "user", "rp-host.service");
@@ -439,7 +439,7 @@ async function inspectWin32Service(inspection, run) {
         }
         else {
             taskState = "Unknown";
-            inspection.running = true;
+            inspection.running = false;
         }
     }
     const executionTimeLimit = xmlValue(xml, "ExecutionTimeLimit");
@@ -601,6 +601,12 @@ async function installWin32Service(spec, searchEnv, run) {
         const r = await run("schtasks", schtasksCreateArgs(installedSpec, xmlPath));
         if (r.code !== 0)
             throw new Error(`schtasks failed: ${r.stderr.trim() || r.stdout.trim()}`);
+        try {
+            await run("schtasks", ["/End", "/TN", "rp-host"]);
+        }
+        catch {
+            /* best effort: task may not be running yet */
+        }
         await run("schtasks", ["/Run", "/TN", "rp-host"]);
         return "scheduled task rp-host created (runs at logon)";
     }

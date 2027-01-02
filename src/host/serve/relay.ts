@@ -113,6 +113,7 @@ function probePinnedHttpsHealth(
       url,
       {
         // Loopback health probe against the child relay we just spawned; we pin the exact configured cert below.
+        agent: false,
         rejectUnauthorized: false,
         timeout: timeoutMs,
       },
@@ -304,7 +305,7 @@ export async function startRelayProcess(o: RelayProcessOptions): Promise<RelayPr
 
   return {
     port: Number(new URL(o.healthUrl).port),
-    stopped: () => !supervisor.isRunning(),
+    stopped: () => supervisor.isStopped(),
     stop: () => supervisor.stop(),
   };
 }

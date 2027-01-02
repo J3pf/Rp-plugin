@@ -1,4 +1,4 @@
-// rp-host CLI: run | serve | install | uninstall | status | doctor | roots | init | agy-hook | claude-hook
+// rp-host CLI: run | serve | install | uninstall | status | doctor | roots | init | agy-hook | agy-statusline | claude-hook
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -32,8 +32,9 @@ Usage: rp-host <command>
   doctor      Check service status, project folders and autostart / health
   roots       List / add <path> / remove <path> project folders the phone may browse
   init        Write a default ~/.config/rp/host.json if missing
-  agy-hook    Antigravity CLI PreToolUse hook entrypoint
-  claude-hook Claude Code PreToolUse hook entrypoint
+  agy-hook        Antigravity CLI PreToolUse hook entrypoint
+  agy-statusline  Antigravity CLI statusLine hook entrypoint
+  claude-hook     Claude Code PreToolUse hook entrypoint
 
 Requires the PC to be paired first (/rp pair inside Pi). Config: host.json next to RP's config.json.`;
 const INBOX_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
@@ -384,14 +385,17 @@ export async function main(argv, deps = {}) {
         }
         case "roots": {
             const { addRoot, loadHostConfig, missingRoots, NO_ROOTS_HINT, removeRoot } = await import("./config.js");
-            const { cfg, path: hp } = loadHostConfig();
+            const { cfg, path: hp, error: hostCfgError } = loadHostConfig();
             const [sub, target] = [argv[1] ?? "list", argv[2]];
             if (sub === "list") {
+                if (hostCfgError) {
+                    console.error(`[rp-host] warning: ${hostCfgError}`);
+                }
                 for (const r of cfg.roots)
                     console.log(`${fs.existsSync(r) ? "ok     " : "missing"} ${r}`);
                 if (missingRoots(cfg))
                     console.log(NO_ROOTS_HINT);
-                process.exitCode = missingRoots(cfg) ? 1 : 0;
+                process.exitCode = hostCfgError || missingRoots(cfg) ? 1 : 0;
                 return;
             }
             if ((sub === "add" || sub === "remove") && target) {
@@ -451,13 +455,39 @@ export async function main(argv, deps = {}) {
                 platform: process.platform,
             };
             const inspection = await inspectService(spec);
-            const { cfg: hostCfg } = loadHostConfig();
+            const { cfg: hostCfg, error: hostCfgError } = loadHostConfig();
             const hasMissingRoots = missingRoots(hostCfg);
-            const healthy = inspection.installed && inspection.enabled !== false && inspection.running && !inspection.stale && inspection.nodePathValid && inspection.scriptPathValid &&
-                (inspection.platform !== "linux" || inspection.details?.linger === true) && !hasMissingRoots;
+            const problems = [];
+            if (!inspection.installed)
+                problems.push("service is not installed");
+            if (inspection.enabled === false)
+                problems.push("service is disabled");
+            if (!inspection.running)
+                problems.push("service is not running");
+            if (inspection.stale)
+                problems.push(inspection.staleReason ?? "service configuration is stale");
+            if (!inspection.nodePathValid)
+                problems.push("node path is invalid or stale");
+            if (!inspection.scriptPathValid)
+                problems.push("host script path is missing");
+            if (inspection.platform === "linux" && inspection.details?.linger !== true)
+                problems.push("systemd user lingering is disabled");
+            if (hostCfgError)
+                problems.push(hostCfgError);
+            if (hasMissingRoots)
+                problems.push(NO_ROOTS_HINT);
+            const healthy = problems.length === 0;
             const status = healthy ? "OK" : "PROBLEM";
             if (argv.includes("--json")) {
-                console.log(JSON.stringify({ status, healthy, ...inspection }, null, 2));
+                console.log(JSON.stringify({
+                    status,
+                    healthy,
+                    ...inspection,
+                    roots: hostCfg.roots,
+                    missingRoots: hasMissingRoots,
+                    problems,
+                    ...(hostCfgError ? { hostConfigError: hostCfgError } : {}),
+                }, null, 2));
             }
             else {
                 console.log(`Platform: ${inspection.platform}`);
@@ -470,6 +500,8 @@ export async function main(argv, deps = {}) {
                 console.log(`Stale: ${inspection.stale ? "yes" : "no"}`);
                 if (inspection.staleReason)
                     console.log(`Stale Reason: ${inspection.staleReason}`);
+                if (hostCfgError)
+                    console.log(`Host Config Error: ${hostCfgError}`);
                 for (const root of hostCfg.roots)
                     console.log(`Roots: ${root} (${fs.existsSync(root) ? "found" : "missing"})`);
                 if (inspection.platform === "linux") {
@@ -480,27 +512,8 @@ export async function main(argv, deps = {}) {
                 if (inspection.details && Object.keys(inspection.details).length > 0)
                     console.log(`Details: ${JSON.stringify(inspection.details)}`);
                 console.log(`Status: ${status}`);
-                if (!healthy) {
-                    const problems = [];
-                    if (!inspection.installed)
-                        problems.push("service is not installed");
-                    if (inspection.enabled === false)
-                        problems.push("service is disabled");
-                    if (!inspection.running)
-                        problems.push("service is not running");
-                    if (inspection.stale)
-                        problems.push(inspection.staleReason ?? "service configuration is stale");
-                    if (!inspection.nodePathValid)
-                        problems.push("node path is invalid or stale");
-                    if (!inspection.scriptPathValid)
-                        problems.push("host script path is missing");
-                    if (inspection.platform === "linux" && inspection.details?.linger !== true)
-                        problems.push("systemd user lingering is disabled");
-                    if (hasMissingRoots)
-                        problems.push(NO_ROOTS_HINT);
-                    for (const problem of problems)
-                        console.log(`Problem: ${problem}`);
-                }
+                for (const problem of problems)
+                    console.log(`Problem: ${problem}`);
             }
             process.exitCode = healthy ? 0 : 1;
             return;
@@ -510,10 +523,22 @@ export async function main(argv, deps = {}) {
                 import("./config.js"),
                 import("./manager.js"),
             ]);
-            const { cfg: host, path: hp, exists } = loadHostConfig();
+            const { cfg: host, path: hp, exists, error: hostCfgError } = loadHostConfig();
+            if (hostCfgError) {
+                console.error(`[rp-host] warning: ${hostCfgError}`);
+            }
             const mgr = new HostManager(host);
             const rep = await mgr.detect(true);
-            console.log(JSON.stringify({ hostConfig: hp, exists, roots: host.roots, launchers: host.launchers, backends: rep, default: await mgr.defaultBackend(), spawned: mgr.list() }, null, 2));
+            console.log(JSON.stringify({
+                hostConfig: hp,
+                exists,
+                ...(hostCfgError ? { hostConfigError: hostCfgError } : {}),
+                roots: host.roots,
+                launchers: host.launchers,
+                backends: rep,
+                default: await mgr.defaultBackend(),
+                spawned: mgr.list(),
+            }, null, 2));
             return;
         }
         case "run": {

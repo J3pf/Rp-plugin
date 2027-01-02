@@ -56,7 +56,10 @@ export function normalizeHostConfig(raw, home) {
     const quotaCommand = typeof r.quotaCommand === "string" && r.quotaCommand.trim() ? r.quotaCommand.trim() : d.quotaCommand;
     const quotaIntervalSec = typeof r.quotaIntervalSec === "number" && Number.isFinite(r.quotaIntervalSec) ? Math.max(0, Math.floor(r.quotaIntervalSec)) : d.quotaIntervalSec;
     const serveIn = r.serve && typeof r.serve === "object" ? r.serve : {};
-    const tunnel = typeof serveIn.tunnel === "string" && TUNNEL_PROVIDERS.includes(serveIn.tunnel) ? serveIn.tunnel : d.serve.tunnel;
+    const rawTunnel = typeof serveIn.tunnel === "string" ? serveIn.tunnel.trim().toLowerCase() : "";
+    const tunnel = TUNNEL_PROVIDERS.includes(rawTunnel)
+        ? rawTunnel
+        : d.serve.tunnel;
     const serve = {
         tunnel,
         relayCommand: typeof serveIn.relayCommand === "string" && serveIn.relayCommand.trim() ? serveIn.relayCommand.trim() : null,
@@ -175,11 +178,29 @@ export function addRoot(p, dir, home) {
     writeRawHostConfig(p, { ...raw, roots });
     return roots.map((r) => path.resolve(expandHome(r, home)));
 }
+function canonicalRootKey(dir, platform = process.platform) {
+    let resolved = dir;
+    try {
+        resolved = realpathNative(dir);
+    }
+    catch {
+        // Folder may no longer exist on disk; fall back to lexical resolved path.
+    }
+    return platform === "win32" ? resolved.toLowerCase() : resolved;
+}
 /** Removes a root from host.json. Returns the resulting roots (empty means "back to autodetect/default"). */
-export function removeRoot(p, dir, home) {
+export function removeRoot(p, dir, home, platform = process.platform) {
     const abs = path.resolve(expandHome(dir, home));
+    const targetKey = canonicalRootKey(abs, platform);
     const raw = readRawHostConfig(p);
-    const roots = explicitRoots(raw, home).filter((r) => path.resolve(expandHome(r, home)) !== abs);
+    const roots = explicitRoots(raw, home).filter((r) => {
+        const resolved = path.resolve(expandHome(r, home));
+        if (resolved === abs)
+            return false;
+        if (platform === "win32" && resolved.toLowerCase() === abs.toLowerCase())
+            return false;
+        return canonicalRootKey(resolved, platform) !== targetKey;
+    });
     const { roots: _old, ...rest } = raw;
     writeRawHostConfig(p, roots.length ? { ...rest, roots } : { roots: DEFAULT_HOST_CONFIG.roots, ...rest });
     return roots.map((r) => path.resolve(expandHome(r, home)));

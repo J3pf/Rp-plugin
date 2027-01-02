@@ -10,6 +10,7 @@ const execFileAsync = promisify(execFile);
 const MAX_PANE_ID_LEN = 128;
 const PANE_ID_RE = /^[A-Za-z0-9._:%-]+$/;
 const MAX_CAPTURE_BYTES = 32 * 1024;
+export const TMUX_CAPTURE_MAX_BUFFER = 2 * 1024 * 1024;
 const MAX_INPUT_TEXT_LEN = 2048;
 const MAX_KEYS_PER_REQUEST = 16;
 const ANSI_CSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -93,8 +94,12 @@ function clampCaptureTail(raw: string): { content: string; truncated: boolean } 
   if (buf.length <= MAX_CAPTURE_BYTES) {
     return { content: cleaned, truncated: false };
   }
-  // Keep the most recent tail lines within MAX_CAPTURE_BYTES.
-  let slice = buf.subarray(buf.length - MAX_CAPTURE_BYTES).toString("utf8");
+  // Keep the most recent tail lines within MAX_CAPTURE_BYTES without splitting a UTF-8 sequence.
+  let start = buf.length - MAX_CAPTURE_BYTES;
+  while (start < buf.length && (buf[start]! & 0xc0) === 0x80) {
+    start++;
+  }
+  let slice = buf.subarray(start).toString("utf8");
   const nl = slice.indexOf("\n");
   if (nl >= 0 && nl < slice.length - 1) {
     slice = slice.slice(nl + 1);
@@ -105,7 +110,7 @@ function clampCaptureTail(raw: string): { content: string; truncated: boolean } 
 async function defaultExecTmux(args: string[], timeoutMs: number): Promise<string> {
   const { stdout } = await execFileAsync("tmux", args, {
     timeout: timeoutMs,
-    maxBuffer: 256 * 1024,
+    maxBuffer: TMUX_CAPTURE_MAX_BUFFER,
     windowsHide: true,
   });
   return String(stdout ?? "");
@@ -166,7 +171,8 @@ export async function snapshotHostTerminal(
     throw new HostError("bad_request", "terminal access disabled when redactContent is active");
   }
   const paneId = validatePaneId(req.paneId);
-  const lines = Math.max(10, Math.min(500, Math.floor(req.lines ?? 120)));
+  const rawLines = typeof req.lines === "number" && Number.isFinite(req.lines) ? req.lines : 120;
+  const lines = Math.max(10, Math.min(500, Math.floor(rawLines)));
   const ifNoneMatch = typeof req.ifNoneMatch === "string" && req.ifNoneMatch.trim() ? req.ifNoneMatch.trim().slice(0, 64) : undefined;
   const target = resolveManagedTarget(paneId, req.backend, deps);
 

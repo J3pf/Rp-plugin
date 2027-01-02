@@ -2,7 +2,7 @@ import os from "node:os";
 import { errMsg } from "../../shared/util.js";
 import { run as execRunner } from "../runner.js";
 import { ChildSupervisor } from "./supervisor.js";
-const SCRUBBED_CHILD_ENV_KEYS = ["RP_SERVE_TUNNEL_TOKEN", "ANTIGRAVITY_CSRF_TOKEN", "ENGRAM_HTTP_TOKEN"];
+const SCRUBBED_CHILD_ENV_KEYS = ["RP_SERVE_TUNNEL_TOKEN", "TUNNEL_TOKEN", "ANTIGRAVITY_CSRF_TOKEN", "ENGRAM_HTTP_TOKEN"];
 /** Clone a process env for spawned serve/tunnel children, stripping unrelated parent secrets first. */
 export function sanitizeChildEnv(baseEnv = process.env, extra) {
     const out = { ...baseEnv };
@@ -59,13 +59,13 @@ export function detectLanIpv4(interfaces = os.networkInterfaces()) {
 }
 function validateLanHost(raw) {
     const trimmed = raw.trim();
-    if (!trimmed || /[\s/?#@:]/.test(trimmed) || trimmed.includes("://")) {
+    if (!trimmed || /[\s\\/?#@:]/.test(trimmed) || trimmed.includes("://")) {
         throw new Error(`invalid LAN host "${raw}" (expected an IPv4 address or local hostname without scheme or port)`);
     }
     try {
         const parsed = new URL(`http://${trimmed}:80`);
-        if (!parsed.hostname)
-            throw new Error("missing hostname");
+        if (!parsed.hostname || parsed.pathname !== "/")
+            throw new Error("invalid hostname");
     }
     catch {
         throw new Error(`invalid LAN host "${raw}" (expected an IPv4 address or local hostname without scheme or port)`);
@@ -208,7 +208,7 @@ async function startCloudflared(opts) {
         get publicUrl() {
             return currentUrl;
         },
-        stopped: () => !supervisor.isRunning(),
+        stopped: () => supervisor.isStopped(),
         stop: () => supervisor.stop(),
     };
 }
@@ -239,24 +239,29 @@ async function startTailscale(opts) {
         throw new Error("tailscale funnel startup aborted");
     }
     const run = opts.run ?? defaultRunner;
-    const enable = await run("tailscale", ["funnel", "--bg", String(opts.localPort)]);
+    const runOpts = {
+        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+        ...(opts.signal ? { signal: opts.signal } : {}),
+    };
+    const enable = await run("tailscale", ["funnel", "--bg", String(opts.localPort)], runOpts);
+    if (opts.signal?.aborted) {
+        if (enable.code === 0)
+            await teardownTailscaleFunnel(run, opts.onLog);
+        throw new Error("tailscale funnel startup aborted");
+    }
     if (enable.code !== 0) {
         throw new Error(`tailscale funnel failed: ${(enable.stderr || enable.stdout).trim() || `exit ${enable.code}`}`);
     }
+    const status = await run("tailscale", ["status", "--json"], runOpts);
     if (opts.signal?.aborted) {
         await teardownTailscaleFunnel(run, opts.onLog);
         throw new Error("tailscale funnel startup aborted");
     }
-    const status = await run("tailscale", ["status", "--json"]);
     const dns = parseTailscaleDnsName(status.stdout);
     const publicUrl = dns ? funnelUrlFromDnsName(dns) : null;
     if (!publicUrl) {
         await teardownTailscaleFunnel(run, opts.onLog);
         throw new Error("tailscale funnel is up but `tailscale status --json` reported no DNS name");
-    }
-    if (opts.signal?.aborted) {
-        await teardownTailscaleFunnel(run, opts.onLog);
-        throw new Error("tailscale funnel startup aborted");
     }
     let stopped = false;
     let stopPromise = null;
@@ -282,24 +287,29 @@ async function startTailscaleServe(opts) {
         throw new Error("tailscale serve startup aborted");
     }
     const run = opts.run ?? defaultRunner;
-    const enable = await run("tailscale", ["serve", "--bg", String(opts.localPort)]);
+    const runOpts = {
+        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+        ...(opts.signal ? { signal: opts.signal } : {}),
+    };
+    const enable = await run("tailscale", ["serve", "--bg", String(opts.localPort)], runOpts);
+    if (opts.signal?.aborted) {
+        if (enable.code === 0)
+            await teardownTailscaleServe(run, opts.onLog);
+        throw new Error("tailscale serve startup aborted");
+    }
     if (enable.code !== 0) {
         throw new Error(`tailscale serve failed: ${(enable.stderr || enable.stdout).trim() || `exit ${enable.code}`}`);
     }
+    const status = await run("tailscale", ["status", "--json"], runOpts);
     if (opts.signal?.aborted) {
         await teardownTailscaleServe(run, opts.onLog);
         throw new Error("tailscale serve startup aborted");
     }
-    const status = await run("tailscale", ["status", "--json"]);
     const dns = parseTailscaleDnsName(status.stdout);
     const publicUrl = dns ? funnelUrlFromDnsName(dns) : null;
     if (!publicUrl) {
         await teardownTailscaleServe(run, opts.onLog);
         throw new Error("tailscale serve is up but `tailscale status --json` reported no DNS name");
-    }
-    if (opts.signal?.aborted) {
-        await teardownTailscaleServe(run, opts.onLog);
-        throw new Error("tailscale serve startup aborted");
     }
     let stopped = false;
     let stopPromise = null;
@@ -385,7 +395,7 @@ async function startCloudflareNamed(opts) {
     return {
         provider: "cloudflare-named",
         publicUrl,
-        stopped: () => !supervisor.isRunning(),
+        stopped: () => supervisor.isStopped(),
         stop: () => supervisor.stop(),
     };
 }
@@ -447,9 +457,10 @@ export async function startTunnel(opts) {
             throw new Error(`unknown tunnel provider "${String(opts.provider)}" (expected cloudflared, cloudflare-named, tailscale, tailscale-serve, lan or none)`);
     }
 }
-function defaultRunner(command, args) {
+function defaultRunner(command, args, opts) {
     return execRunner(command, args, {
-        timeoutMs: 30_000,
+        timeoutMs: opts?.timeoutMs ?? 30_000,
+        signal: opts?.signal,
         env: sanitizeChildEnv(process.env),
         replaceEnv: true,
     });

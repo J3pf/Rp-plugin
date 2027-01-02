@@ -17,6 +17,9 @@ export class HostError extends Error {
 export function resolveWithinRoots(cfg, requested, platform = process.platform) {
     if (typeof requested !== "string" || !requested || requested.includes("\0"))
         throw new HostError("bad_request", "invalid path");
+    if (requested.startsWith("\\\\") || requested.startsWith("//")) {
+        throw new HostError("bad_request", "path is outside the allowed roots");
+    }
     const p = platform === "win32" ? path.win32 : path.posix;
     const resolvePath = platform === process.platform ? path.resolve : p.resolve;
     const lexicalRoots = [];
@@ -35,6 +38,9 @@ export function resolveWithinRoots(cfg, requested, platform = process.platform) 
         }
     }
     const resolvedRequested = resolvePath(requested);
+    if (resolvedRequested.startsWith("\\\\") || resolvedRequested.startsWith("//")) {
+        throw new HostError("bad_request", "path is outside the allowed roots");
+    }
     const lexicallyInside = lexicalRoots.some((r) => isInside(r, resolvedRequested, platform));
     let real;
     try {
@@ -79,10 +85,10 @@ export function listDirs(cfg, requested) {
         .slice(0, 500);
     return { path: real, dirs };
 }
-/** Returns true when a parsed launcher command targets an external CLI (Claude Code, Codex, or Agy) rather than Pi. */
+/** Returns true when a parsed launcher command targets an external CLI (Claude Code, Codex, Agy, or OpenCode) rather than Pi. */
 export function isExternalCliLauncher(parts) {
     const bin = path.basename(parts[0] ?? "").replace(/\.(?:exe|cmd|bat)$/i, "").toLowerCase();
-    return bin === "claude" || bin === "codex" || bin === "agy";
+    return bin === "claude" || bin === "codex" || bin === "agy" || bin === "opencode";
 }
 /** The phone sends a launcher *key*, never a command. */
 export function resolveLauncher(cfg, key) {

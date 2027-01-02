@@ -9,6 +9,8 @@ export interface RunResult {
   spawnErrorCode?: string;
   /** True when execution was terminated due to timeout (SIGTERM or SIGKILL escalation). */
   timedOut?: boolean;
+  /** True when execution was terminated via AbortSignal. */
+  aborted?: boolean;
 }
 export interface RunOptions {
   cwd?: string;
@@ -17,14 +19,29 @@ export interface RunOptions {
   replaceEnv?: boolean;
   timeoutMs?: number;
   maxBuffer?: number;
+  signal?: AbortSignal;
 }
 /** Runs a program without a shell. Never rejects: spawn errors come back as code -1. */
 export type Runner = (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>;
 
 export const run: Runner = (cmd, args, opts = {}) =>
   new Promise((resolve) => {
+    const abortSignal = opts.signal;
+    if (abortSignal?.aborted) {
+      resolve({ code: -1, stdout: "", stderr: "command aborted", aborted: true });
+      return;
+    }
     const timeoutMs = opts.timeoutMs ?? 15_000;
     let settled = false;
+    let abortKillTimer: ReturnType<typeof setTimeout> | null = null;
+    const cleanup = () => {
+      clearTimeout(killTimer);
+      if (abortKillTimer) {
+        clearTimeout(abortKillTimer);
+        abortKillTimer = null;
+      }
+      abortSignal?.removeEventListener("abort", onAbort);
+    };
     const child = execFile(
       cmd,
       args,
@@ -38,29 +55,57 @@ export const run: Runner = (cmd, args, opts = {}) =>
       (err, stdout, stderr) => {
         if (settled) return;
         settled = true;
-        clearTimeout(killTimer);
+        cleanup();
         if (err) {
           const rawCode = (err as NodeJS.ErrnoException).code;
           const code = typeof rawCode === "number" ? rawCode : -1;
           const spawnErrorCode = typeof rawCode === "string" ? rawCode : undefined;
           const killed = Boolean((err as { killed?: boolean }).killed);
           const signal = (err as { signal?: string | null }).signal;
-          const timedOut = killed && Boolean(signal);
+          const timedOut = killed && Boolean(signal) && !abortSignal?.aborted;
           resolve({
             code,
             stdout: String(stdout ?? ""),
             stderr: String(stderr || errMsg(err)),
             ...(spawnErrorCode ? { spawnErrorCode } : {}),
             ...(timedOut ? { timedOut: true } : {}),
+            ...(abortSignal?.aborted ? { aborted: true } : {}),
           });
         } else {
           resolve({ code: 0, stdout: String(stdout), stderr: String(stderr) });
         }
       },
     );
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        /* ignore */
+      }
+      abortKillTimer = setTimeout(() => {
+        try {
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        } catch {
+          /* ignore */
+        }
+      }, 250);
+      abortKillTimer.unref?.();
+      child.once("exit", () => {
+        if (abortKillTimer) {
+          clearTimeout(abortKillTimer);
+          abortKillTimer = null;
+        }
+      });
+      resolve({ code: -1, stdout: "", stderr: "command aborted", aborted: true });
+    };
+    abortSignal?.addEventListener("abort", onAbort, { once: true });
     const killTimer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      cleanup();
       try {
         child.kill("SIGKILL");
       } catch {

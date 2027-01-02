@@ -155,9 +155,9 @@ function sendLoopbackHttp(
     let req: http.ClientRequest | null = null;
     const onAbort = () => {
       if (settled) return;
+      fail(makeAbortError());
       req?.destroy();
       activeRes?.destroy();
-      fail(makeAbortError());
     };
     signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -233,6 +233,15 @@ function sendLoopbackHttp(
             headers: safeHeaders,
             ...(buf.length > 0 ? { bodyBase64: buf.toString("base64") } : {}),
           });
+        });
+
+        res.on("close", () => {
+          if (overflowed || settled) return;
+          if (!res.complete) {
+            const err = new Error("local dev server closed connection prematurely") as NodeJS.ErrnoException;
+            err.code = "ECONNRESET";
+            fail(err);
+          }
         });
 
         res.on("error", (err) => {

@@ -57,14 +57,14 @@ export interface SpawnParams {
   resumeConversationId?: string;
 }
 
-const WIN_SHELL_META_RE = /[&|<>^%\r\n\0"!;`$]/;
+const WIN_SHELL_META_RE = /[&|<>^%\r\n\0"!;`$'(){}]/;
 
 function quoteCliDir(dir: string, platform: NodeJS.Platform = process.platform): string {
   if (/[\r\n\0]/.test(dir)) {
     throw new HostError("bad_request", "directory path contains control characters");
   }
   if (platform === "win32") {
-    if (WIN_SHELL_META_RE.test(dir)) {
+    if (WIN_SHELL_META_RE.test(dir) || dir.endsWith("\\")) {
       throw new HostError("bad_request", "directory path contains unsafe characters for Windows shell");
     }
     return /\s/.test(dir) ? `"${dir}"` : dir;
@@ -132,7 +132,7 @@ export function buildLauncherArgs(
   }
 
   if (opts.sessionId && !isExternalCli) {
-    return [...parts, "--session", opts.sessionId];
+    return [...parts, "--session", validateSessionId(opts.sessionId)];
   }
   if (!opts.continueLast || opts.hasWorktree) {
     return parts;
@@ -188,6 +188,7 @@ export class HostManager {
   private report: BackendReport | null = null;
   private storeFile: string;
   private quotaCollector: QuotaCollector;
+  private lastQuotaCollectFresh = true;
   private onPaneClosed?: (paneId: string) => void;
   private onSpawn?: (rec: SpawnRecord) => void;
 
@@ -447,6 +448,12 @@ export class HostManager {
 
   async collectQuotas(): Promise<MachineQuota[] | null> {
     if (!this.cfg.quotaEnabled) return null;
-    return this.quotaCollector.collect();
+    const res = await this.quotaCollector.collect();
+    this.lastQuotaCollectFresh = this.quotaCollector.wasLastCollectFresh();
+    return res;
+  }
+
+  wasLastQuotaCollectFresh(): boolean {
+    return this.lastQuotaCollectFresh;
   }
 }

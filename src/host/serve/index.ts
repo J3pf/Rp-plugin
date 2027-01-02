@@ -193,7 +193,11 @@ export async function startServe(o: ServeOptions): Promise<ServeHandle> {
   }
   const relayConfigPath = path.join(o.dataDir, "relay.json");
   const relayCommand = resolveRelayCommand({ relayCommand: o.relayCommand, relayPath: o.relayPath });
-  const healthUrl = `${lanTls ? "https" : "http"}://127.0.0.1:${port}/healthz`;
+  const rawHealthHost =
+    listenHost === "0.0.0.0" || listenHost === "::" || listenHost === "[::]" ? "127.0.0.1" : listenHost;
+  const healthHost =
+    rawHealthHost.includes(":") && !rawHealthHost.startsWith("[") ? `[${rawHealthHost}]` : rawHealthHost;
+  const healthUrl = `${lanTls ? "https" : "http"}://${healthHost}:${port}/healthz`;
 
   let currentRelay: RelayProcessHandle | null = null;
   let stopped = false;
@@ -239,60 +243,58 @@ export async function startServe(o: ServeOptions): Promise<ServeHandle> {
     signal: o.signal,
     onUrlChange: (newUrl) => {
       if (stopped) return;
-      try {
-        writeRelayConfig(
-          relayConfigPath,
-          buildRelayConfig({
-            publicUrl: newUrl,
-            port,
-            dataDir: path.join(o.dataDir, "relay-data"),
-            host: listenHost,
-            tls: lanTls,
-            logLevel: o.logLevel,
-          }),
-        );
-      } catch (err) {
-        o.onLog(`serve: failed to update relay.json with new tunnel URL: ${errMsg(err)}`);
-      }
       // Reload the live embedded relay serialized against stop() so it advertises the rotated URL.
-      if (!stopped) {
-        activeReloads++;
-        reloading = true;
-        reloadChain = reloadChain.then(async () => {
+      activeReloads++;
+      reloading = true;
+      reloadChain = reloadChain.then(async () => {
+        try {
+          if (stopped) return;
           try {
-            if (stopped) return;
-            const prev = currentRelay;
-            currentRelay = null;
-            await prev?.stop();
-            if (stopped) return;
-            const next = await startRelayProcess({
-              command: relayCommand,
-              configPath: relayConfigPath,
-              healthUrl,
-              ...(lanTls ? { tlsCertPath: lanTls.cert } : {}),
-              onLog: o.onLog,
-              onFatal: handleFatal,
-              signal: stopController.signal,
-              timeoutMs: o.healthTimeoutMs,
-              env: sanitizeChildEnv(process.env, { RP_SERVE_CHILD: "1" }),
-            });
-            if (stopped) {
-              await next.stop();
-              return;
-            }
-            currentRelay = next;
+            writeRelayConfig(
+              relayConfigPath,
+              buildRelayConfig({
+                publicUrl: newUrl,
+                port,
+                dataDir: path.join(o.dataDir, "relay-data"),
+                host: listenHost,
+                tls: lanTls,
+                logLevel: o.logLevel,
+              }),
+            );
           } catch (err) {
-            if (stopped) return;
-            const detail = errMsg(err);
-            o.onLog(`serve: failed to reload embedded relay after URL change: ${detail}`);
-            handleFatal(`relay reload failed after URL change: ${detail}`);
-          } finally {
-            activeReloads = Math.max(0, activeReloads - 1);
-            reloading = activeReloads > 0;
+            o.onLog(`serve: failed to update relay.json with new tunnel URL: ${errMsg(err)}`);
           }
-        });
-      }
-      o.onUrlChange?.(newUrl);
+          const prev = currentRelay;
+          currentRelay = null;
+          await prev?.stop();
+          if (stopped) return;
+          const next = await startRelayProcess({
+            command: relayCommand,
+            configPath: relayConfigPath,
+            healthUrl,
+            ...(lanTls ? { tlsCertPath: lanTls.cert } : {}),
+            onLog: o.onLog,
+            onFatal: handleFatal,
+            signal: stopController.signal,
+            timeoutMs: o.healthTimeoutMs,
+            env: sanitizeChildEnv(process.env, { RP_SERVE_CHILD: "1" }),
+          });
+          if (stopped) {
+            await next.stop();
+            return;
+          }
+          currentRelay = next;
+          o.onUrlChange?.(newUrl);
+        } catch (err) {
+          if (stopped) return;
+          const detail = errMsg(err);
+          o.onLog(`serve: failed to reload embedded relay after URL change: ${detail}`);
+          handleFatal(`relay reload failed after URL change: ${detail}`);
+        } finally {
+          activeReloads = Math.max(0, activeReloads - 1);
+          reloading = activeReloads > 0;
+        }
+      });
     },
     command: o.tunnelCommand,
     run: o.tunnelRun,
