@@ -9,7 +9,7 @@ import type { HostManager } from "./manager.ts";
 import { HostError, listDirs, validateSessionId } from "./validate.ts";
 import { exportHostFile, type ExportHostFileOptions, type HostFileExportResult } from "./file-export.ts";
 import { listHostFiles, readHostFile } from "./files.ts";
-import { handleHostGentleBots, handleHostGentleSessions } from "./gentle-shell-server.ts";
+import { disposeGentleServerHolds, handleHostGentleBots, handleHostGentleSessions } from "./gentle-shell-server.ts";
 import { handleHostAgyArtifacts, handleHostAgyCatalog } from "./agy-catalog.ts";
 import { queryHostMemory } from "./memory.ts";
 import { createWorkspaceDiscoverer } from "./workspaces.ts";
@@ -144,6 +144,7 @@ export class HostConnection {
     this.keepalive.stop();
     this.stopQuotaTimer();
     this.clearStabilityTimer();
+    disposeGentleServerHolds();
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     for (const wake of this.rpcQueue.splice(0)) wake(false);
@@ -652,6 +653,7 @@ export class HostConnection {
         }
         case "host.agy_artifacts": {
           const res = handleHostAgyArtifacts(d, {
+            cfg: this.o.cfg,
             redactContent: !!this.o.redactContent,
           });
           return reply("host.agy_artifacts.result", res);

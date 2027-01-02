@@ -5,7 +5,7 @@ import os from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { MODEL_CHANGE_RE, readTailBuffer, resolveAgyTranscriptPath, type ContextUsageInfo } from "./agy-paths.ts";
 import { realpathNative } from "../../shared/path-guard.ts";
-import { LruMap, SAFE_CONV_ID_RE } from "../../shared/util.ts";
+import { LruMap, SAFE_CONV_ID_RE, stripAnsi } from "../../shared/util.ts";
 
 export { MODEL_CHANGE_RE };
 
@@ -20,6 +20,10 @@ export function resolveClaudeContextWindow(model: string | null | undefined): nu
 const AGY_MODEL_CACHE_THROTTLE_MS = 10_000;
 const AGY_MODEL_DB_TIMEOUT_MS = 25;
 const EXTERNAL_DIR_SCAN_TTL_MS = 12_000;
+const CODEX_SESSION_META_HEAD_BYTES = 128 * 1024;
+const CODEX_SESSION_META_MAX_SCAN_BYTES = 512 * 1024;
+const CODEX_MAX_MATCHED_FILES = 8;
+const CODEX_MAX_INSPECTED_FILES = 64;
 
 export interface ReadAgySessionModelOptions {
   /** Model already extracted in-memory from transcript USER_SETTINGS_CHANGE by AgyTranscriptReader. */
@@ -82,6 +86,7 @@ const agyModelCache = new LruMap<string, AgyModelCacheEntry>(256);
 const claudeDirCache = new LruMap<string, ClaudeDirCacheEntry>(128);
 const claudeFileMetaCache = new LruMap<string, ClaudeFileMetaCacheEntry>(128);
 const codexDirCache = new LruMap<string, CodexDirCacheEntry>(128);
+const codexMetaDirCache = new LruMap<string, CodexDirCacheEntry>(128);
 const codexFileMetaCache = new LruMap<string, CodexFileMetaCacheEntry>(128);
 const textFileCache = new LruMap<string, TextFileCacheEntry>(64);
 
@@ -304,7 +309,13 @@ function collectRecentCodexSessionFiles(home: string): string[] {
   for (const yDir of sortedRecentSubdirs(sessionsRoot, 2)) {
     for (const mDir of sortedRecentSubdirs(yDir, 2)) {
       for (const dDir of sortedRecentSubdirs(mDir, 3)) {
-        for (const f of fs.readdirSync(dDir)) {
+        let entries: string[];
+        try {
+          entries = fs.readdirSync(dDir);
+        } catch {
+          continue;
+        }
+        for (const f of entries) {
           if (!f.endsWith(".jsonl")) continue;
           const full = path.join(dDir, f);
           try {
@@ -317,7 +328,7 @@ function collectRecentCodexSessionFiles(home: string): string[] {
     }
   }
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return candidates.slice(0, 8).map((c) => c.full);
+  return candidates.map((c) => c.full);
 }
 
 function canonicalizePathForCompare(p: string): string {
@@ -331,18 +342,87 @@ function canonicalizePathForCompare(p: string): string {
   return process.platform === "win32" ? real.toLowerCase() : real;
 }
 
-function matchesCodexCwd(filePath: string, cwd: string): boolean {
-  const firstLine = readJsonlHeadLine(filePath);
-  if (!firstLine?.startsWith("{")) return true;
+const SESSION_META_TYPE_RE = /(?:^|[{,\s])"type"\s*:\s*"session_meta"/;
+const SESSION_META_CWD_RE = /(?:^|[{,\s])"cwd"\s*:\s*"((?:[^"\\]|\\.)+)"/;
+
+function readCodexSessionMetaCwd(filePath: string): string | null {
   try {
-    const meta = JSON.parse(firstLine) as any;
-    if (meta?.type === "session_meta" && meta?.payload?.cwd) {
-      return canonicalizePathForCompare(meta.payload.cwd) === canonicalizePathForCompare(cwd);
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size <= 0) return null;
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const headSize = Math.min(stat.size, CODEX_SESSION_META_HEAD_BYTES);
+      const headBuf = Buffer.allocUnsafe(headSize);
+      const headRead = fs.readSync(fd, headBuf, 0, headSize, 0);
+      if (headRead <= 0) return null;
+      const headText = headBuf.subarray(0, headRead).toString("utf8");
+      const nl = headText.indexOf("\n");
+      if (nl >= 0 || headRead >= stat.size) {
+        const firstLine = (nl >= 0 ? headText.slice(0, nl) : headText).trim();
+        if (!firstLine.startsWith("{")) return null;
+        try {
+          const meta = JSON.parse(firstLine) as { type?: unknown; payload?: { cwd?: unknown } };
+          if (meta?.type === "session_meta" && typeof meta?.payload?.cwd === "string" && meta.payload.cwd.trim()) {
+            return meta.payload.cwd;
+          }
+        } catch {
+          return null;
+        }
+        return null;
+      }
+
+      // Line 1 exceeds the 128 KiB head buffer: fallback scan for "cwd" on line 1 (up to 512 KiB).
+      const trimmedStart = headText.trimStart();
+      if (!trimmedStart.startsWith("{")) return null;
+      let sawSessionMetaType = SESSION_META_TYPE_RE.test(headText);
+      const extractCwd = (chunk: string): string | null => {
+        const m = SESSION_META_CWD_RE.exec(chunk);
+        if (!m?.[1]) return null;
+        try {
+          const decoded = JSON.parse(`"${m[1]}"`) as unknown;
+          return typeof decoded === "string" && decoded.trim() ? decoded : null;
+        } catch {
+          return null;
+        }
+      };
+      let foundCwd = extractCwd(headText);
+      if (sawSessionMetaType && foundCwd) return foundCwd;
+
+      let offset = headRead;
+      let overlap = headText.slice(-2048);
+      const scratch = Buffer.allocUnsafe(64 * 1024);
+      while (offset < stat.size && offset < CODEX_SESSION_META_MAX_SCAN_BYTES) {
+        const toRead = Math.min(scratch.length, stat.size - offset, CODEX_SESSION_META_MAX_SCAN_BYTES - offset);
+        const n = fs.readSync(fd, scratch, 0, toRead, offset);
+        if (n <= 0) break;
+        offset += n;
+        const piece = scratch.subarray(0, n).toString("utf8");
+        const pieceNl = piece.indexOf("\n");
+        const linePart = pieceNl >= 0 ? piece.slice(0, pieceNl) : piece;
+        const window = overlap + linePart;
+        if (!sawSessionMetaType && SESSION_META_TYPE_RE.test(window)) {
+          sawSessionMetaType = true;
+        }
+        if (!foundCwd) {
+          foundCwd = extractCwd(window);
+        }
+        if (sawSessionMetaType && foundCwd) return foundCwd;
+        if (pieceNl >= 0) break;
+        overlap = window.slice(-2048);
+      }
+      return sawSessionMetaType && foundCwd ? foundCwd : null;
+    } finally {
+      fs.closeSync(fd);
     }
   } catch {
-    /* ignore */
+    return null;
   }
-  return true;
+}
+
+function matchesCodexCwd(filePath: string, cwd: string): boolean {
+  const metaCwd = readCodexSessionMetaCwd(filePath);
+  if (!metaCwd) return false;
+  return canonicalizePathForCompare(metaCwd) === canonicalizePathForCompare(cwd);
 }
 
 function readCodexFileMetadata(filePath: string): { usage: ContextUsageInfo | null; model: string | null } {
@@ -364,8 +444,10 @@ function readCodexFileMetadata(filePath: string): { usage: ContextUsageInfo | nu
     try {
       const obj = JSON.parse(line) as any;
       if (!usage && obj?.payload?.type === "token_count" && obj?.payload?.info?.last_token_usage) {
-        const total = Math.max(0, Math.floor(Number(obj.payload.info.last_token_usage.total_tokens ?? 0)));
-        const win = Math.max(1, Math.floor(Number(obj.payload.info.model_context_window ?? CODEX_DEFAULT_WINDOW)));
+        const rawTotal = Number(obj.payload.info.last_token_usage.total_tokens ?? 0);
+        const total = Number.isFinite(rawTotal) && rawTotal > 0 ? Math.floor(rawTotal) : 0;
+        const rawWin = Number(obj.payload.info.model_context_window);
+        const win = Number.isFinite(rawWin) && rawWin > 0 ? Math.floor(rawWin) : CODEX_DEFAULT_WINDOW;
         if (total > 0) {
           const pct = Math.min(100, Math.max(0, Math.round((total / win) * 100)));
           usage = { tokens: total, contextWindow: win, percent: pct };
@@ -397,6 +479,9 @@ export function findCodexSessionJsonl(
   home = os.homedir(),
 ): string | null {
   try {
+    if (sessionId && !SAFE_CONV_ID_RE.test(sessionId)) {
+      return null;
+    }
     const cacheKey = `${home}\0${cwd ? path.resolve(cwd) : ""}\0${sessionId ?? ""}`;
     const now = Date.now();
     const cachedDir = codexDirCache.get(cacheKey);
@@ -409,9 +494,15 @@ export function findCodexSessionJsonl(
     }
 
     let found: string | null = null;
+    let inspected = 0;
     for (const full of collectRecentCodexSessionFiles(home)) {
-      if (sessionId && !path.basename(full).includes(sessionId)) continue;
-      if (!sessionId && cwd && !matchesCodexCwd(full, cwd)) continue;
+      if (sessionId) {
+        if (!path.basename(full).includes(sessionId)) continue;
+      } else if (cwd) {
+        if (inspected >= CODEX_MAX_INSPECTED_FILES) break;
+        inspected += 1;
+        if (!matchesCodexCwd(full, cwd)) continue;
+      }
       found = full;
       break;
     }
@@ -428,9 +519,12 @@ function readCodexJsonlMetadata(
   home: string,
 ): { usage: ContextUsageInfo | null; model: string | null } {
   try {
+    if (sessionId && !SAFE_CONV_ID_RE.test(sessionId)) {
+      return { usage: null, model: null };
+    }
     const cacheKey = `${home}\0${cwd ? path.resolve(cwd) : ""}\0${sessionId ?? ""}`;
     const now = Date.now();
-    const cachedDir = codexDirCache.get(cacheKey);
+    const cachedDir = codexMetaDirCache.get(cacheKey);
     if (cachedDir && now - cachedDir.checkedAt < EXTERNAL_DIR_SCAN_TTL_MS) {
       if (cachedDir.filePath !== null) {
         if (statFileMeta(cachedDir.filePath)) {
@@ -442,17 +536,26 @@ function readCodexJsonlMetadata(
     }
 
     let firstMatchedFile: string | null = null;
+    let matchedCount = 0;
+    let inspected = 0;
     for (const full of collectRecentCodexSessionFiles(home)) {
-      if (sessionId && !path.basename(full).includes(sessionId)) continue;
-      if (!sessionId && cwd && !matchesCodexCwd(full, cwd)) continue;
+      if (sessionId) {
+        if (!path.basename(full).includes(sessionId)) continue;
+      } else if (cwd) {
+        if (inspected >= CODEX_MAX_INSPECTED_FILES) break;
+        inspected += 1;
+        if (!matchesCodexCwd(full, cwd)) continue;
+      }
+      matchedCount += 1;
       if (!firstMatchedFile) firstMatchedFile = full;
       const meta = readCodexFileMetadata(full);
       if (meta.usage || meta.model) {
-        codexDirCache.set(cacheKey, { filePath: full, checkedAt: now });
+        codexMetaDirCache.set(cacheKey, { filePath: full, checkedAt: now });
         return meta;
       }
+      if (matchedCount >= CODEX_MAX_MATCHED_FILES) break;
     }
-    codexDirCache.set(cacheKey, { filePath: firstMatchedFile, checkedAt: now });
+    codexMetaDirCache.set(cacheKey, { filePath: firstMatchedFile, checkedAt: now });
   } catch {
     /* ignore */
   }
@@ -465,33 +568,41 @@ function readCodexContextUsage(cwd: string, sessionId: string | null, home: stri
 
 export function parseTerminalContextUsage(terminalText: string, defaultWindow = CLAUDE_DEFAULT_WINDOW): ContextUsageInfo | null {
   if (!terminalText) return null;
-  const slashMatch = /(\d+(?:\.\d+)?)\s*k\s*\/\s*(\d+(?:\.\d+)?)\s*k/i.exec(terminalText);
-  if (slashMatch) {
-    const tokens = Math.round(Number.parseFloat(slashMatch[1]!) * 1000);
-    const window = Math.round(Number.parseFloat(slashMatch[2]!) * 1000);
+  const clean = stripAnsi(terminalText);
+
+  let lastSlash: ContextUsageInfo | null = null;
+  for (const m of clean.matchAll(/(\d+(?:\.\d+)?)\s*([km])\s*\/\s*(\d+(?:\.\d+)?)\s*([km])/gi)) {
+    const tokMul = m[2]!.toLowerCase() === "m" ? 1_000_000 : 1_000;
+    const winMul = m[4]!.toLowerCase() === "m" ? 1_000_000 : 1_000;
+    const tokens = Math.round(Number.parseFloat(m[1]!) * tokMul);
+    const window = Math.round(Number.parseFloat(m[3]!) * winMul);
     if (tokens > 0 && window > 0 && tokens <= window * 2) {
       const percent = Math.min(100, Math.max(0, Math.round((tokens / window) * 100)));
-      return { tokens, contextWindow: window, percent };
+      lastSlash = { tokens, contextWindow: window, percent };
     }
   }
-  const leftMatch = /(\d{1,3})%\s+context\s+left/i.exec(terminalText);
-  if (leftMatch) {
-    const leftPct = Number.parseInt(leftMatch[1]!, 10);
+  if (lastSlash) return lastSlash;
+
+  let lastLeft: ContextUsageInfo | null = null;
+  for (const m of clean.matchAll(/(\d{1,3})%\s+context\s+left/gi)) {
+    const leftPct = Number.parseInt(m[1]!, 10);
     if (leftPct >= 0 && leftPct <= 100) {
       const percent = 100 - leftPct;
       const tokens = Math.round((percent / 100) * defaultWindow);
-      return { tokens, contextWindow: defaultWindow, percent };
+      lastLeft = { tokens, contextWindow: defaultWindow, percent };
     }
   }
-  const usedMatch = /context(?:\s+used)?[:\s]+(\d{1,3})%/i.exec(terminalText);
-  if (usedMatch) {
-    const percent = Number.parseInt(usedMatch[1]!, 10);
+  if (lastLeft) return lastLeft;
+
+  let lastUsed: ContextUsageInfo | null = null;
+  for (const m of clean.matchAll(/context(?:\s+used)?[:\s]+(\d{1,3})%/gi)) {
+    const percent = Number.parseInt(m[1]!, 10);
     if (percent >= 0 && percent <= 100) {
       const tokens = Math.round((percent / 100) * defaultWindow);
-      return { tokens, contextWindow: defaultWindow, percent };
+      lastUsed = { tokens, contextWindow: defaultWindow, percent };
     }
   }
-  return null;
+  return lastUsed;
 }
 
 export function readExternalAgentContextUsage(
@@ -754,8 +865,8 @@ export function readExternalAgentMetadata(
   const knownModel = normalizeKnownTranscriptModel(options);
   if (agent === "claude") {
     const { usage: fileUsage, model: fileModel } = readClaudeJsonlMetadata(cwd, sessionId, home);
-    const usage = fileUsage ?? parseTerminalContextUsage(terminalText, CLAUDE_DEFAULT_WINDOW);
     const modelId = knownModel ?? fileModel ?? readClaudeFallbackModel(home) ?? "claude";
+    const usage = fileUsage ?? parseTerminalContextUsage(terminalText, resolveClaudeContextWindow(modelId));
     return { usage, model: { provider: "anthropic", id: modelId }, uncertain: false };
   }
   if (agent === "codex") {
@@ -770,7 +881,7 @@ export function readExternalAgentMetadata(
     return {
       usage: parseTerminalContextUsage(terminalText, CLAUDE_DEFAULT_WINDOW),
       model: { provider: "google", id: modelId },
-      uncertain: sessionModel ? false : uncertain,
+      uncertain,
     };
   }
   return {
@@ -790,7 +901,7 @@ export function readExternalAgentModelWithState(
   if (agent === "agy") {
     const { model: sessionModel, uncertain } = readAgySessionModel(sessionId, home, options);
     if (sessionModel) {
-      return { model: { provider: "google", id: sessionModel }, uncertain: false };
+      return { model: { provider: "google", id: sessionModel }, uncertain };
     }
     const fallback = readAgyFallbackModel(home);
     return { model: { provider: "google", id: fallback ?? "antigravity" }, uncertain };

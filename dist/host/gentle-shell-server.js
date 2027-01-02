@@ -1,16 +1,85 @@
 // JSONL stdio bridge to local `gentle-shell-server` daemon for session hibernation wake/close and Private Bots.
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
+import { isBlockedSecretPath } from "../shared/path-guard.js";
+import { sanitizeChildEnv, truncateBytes } from "../shared/util.js";
 import { HostError, resolveWithinRoots } from "./validate.js";
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_HOLD_TTL_MS = 120_000;
 const MAX_ACTIVE_HOLDS = 4;
 const MAX_LINE_BYTES = 1024 * 1024;
+const MAX_DETAILS_PASSTHROUGH_BYTES = 16 * 1024;
 const CLOSE_KILL_ESCALATION_MS = 350;
 const HANDSHAKE_HELLO_WAIT_MS = 20;
 const HANDSHAKE_UNSOLICITED_SESSIONS_WAIT_MS = 10;
 const SAVED_ID_RE = /^[0-9a-f]{16}$/;
 const DAILY_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+function isRecord(val) {
+    return !!val && typeof val === "object" && !Array.isArray(val);
+}
+function asString(val) {
+    return typeof val === "string" ? val : null;
+}
+function requireStringField(raw, message) {
+    if (typeof raw !== "string") {
+        throw new HostError("bad_request", message);
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) {
+        throw new HostError("bad_request", message);
+    }
+    return trimmed;
+}
+function optionalStringField(raw, field) {
+    if (raw === undefined || raw === null)
+        return undefined;
+    if (typeof raw !== "string") {
+        throw new HostError("bad_request", `invalid ${field} (expected string)`);
+    }
+    return raw.trim();
+}
+function assertAllowedCwd(cfg, rawCwd) {
+    if (isBlockedSecretPath(rawCwd)) {
+        throw new HostError("bad_request", "secret or credential paths are forbidden");
+    }
+    const safeCwd = resolveWithinRoots(cfg, rawCwd);
+    if (isBlockedSecretPath(safeCwd)) {
+        throw new HostError("bad_request", "secret or credential paths are forbidden");
+    }
+    return safeCwd;
+}
+function normalizeDays(raw) {
+    if (!Array.isArray(raw))
+        return [];
+    const seen = new Set();
+    for (const d of raw) {
+        if (typeof d === "number" && Number.isInteger(d) && d >= 0 && d <= 6) {
+            seen.add(d);
+            if (seen.size >= 7)
+                break;
+        }
+    }
+    return [...seen];
+}
+function boundDetailsPassthrough(val, maxBytes = MAX_DETAILS_PASSTHROUGH_BYTES) {
+    if (val === undefined)
+        return undefined;
+    if (typeof val === "string") {
+        return truncateBytes(val, maxBytes).text;
+    }
+    try {
+        const serialized = JSON.stringify(val);
+        if (serialized === undefined)
+            return undefined;
+        if (Buffer.byteLength(serialized, "utf8") <= maxBytes)
+            return val;
+        return undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
 /** Error returned by `gentle-shell-server` via `{ type: "error" | "refused" }` frames (non-HostError so callers can redact/format). */
 export class GentleServerProtocolError extends Error {
     constructor(message) {
@@ -59,11 +128,13 @@ function validateSavedId(raw, field) {
     return s;
 }
 function isUnavailableErr(err) {
+    if (err instanceof GentleServerProtocolError)
+        return false;
     const code = err?.code;
     const msg = err instanceof Error ? err.message : String(err ?? "");
     return (code === "ENOENT" ||
         code === "ECONNREFUSED" ||
-        /ENOENT|not found|not running|no such file|connection refused/i.test(msg));
+        /\bENOENT\b|\bECONNREFUSED\b|not running|no such file|command not found|connection refused/i.test(msg));
 }
 function validateSubagentId(raw) {
     if (raw === undefined || raw === null || raw === "")
@@ -81,11 +152,9 @@ function validateCloseAsleepSeconds(raw) {
     return raw;
 }
 function extractCapabilities(hello) {
-    if (!hello || typeof hello !== "object")
+    if (!isRecord(hello))
         return undefined;
-    const capsSrc = hello.capabilities && typeof hello.capabilities === "object" && !Array.isArray(hello.capabilities)
-        ? hello.capabilities
-        : hello;
+    const capsSrc = isRecord(hello.capabilities) ? hello.capabilities : hello;
     const readBool = (camel, snake) => {
         const v = capsSrc[camel] ?? capsSrc[snake] ?? hello[camel] ?? hello[snake];
         return typeof v === "boolean" ? v : undefined;
@@ -117,9 +186,13 @@ function openGentleServerSession(opts, hooks) {
     const defaultTimeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const child = opts.spawnStdio
         ? opts.spawnStdio(bin, ["stdio"])
-        : spawn(bin, ["stdio"], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
-    child.stdout?.setEncoding?.("utf8");
-    child.stderr?.setEncoding?.("utf8");
+        : spawn(bin, ["stdio"], {
+            stdio: ["pipe", "pipe", "pipe"],
+            windowsHide: true,
+            env: sanitizeChildEnv(process.env),
+        });
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     let closed = false;
     let exited = false;
     let buf = "";
@@ -155,6 +228,7 @@ function openGentleServerSession(opts, hooks) {
         if (closed)
             return;
         closed = true;
+        buf = "";
         if (killTimer) {
             clearTimeout(killTimer);
             killTimer = null;
@@ -189,6 +263,11 @@ function openGentleServerSession(opts, hooks) {
         }
     };
     child.on("error", (err) => {
+        exited = true;
+        if (killTimer) {
+            clearTimeout(killTimer);
+            killTimer = null;
+        }
         failWaiter(err);
         close();
     });
@@ -215,15 +294,21 @@ function openGentleServerSession(opts, hooks) {
         close();
     });
     child.stderr?.on("data", (chunk) => {
-        stderrTail = (stderrTail + String(chunk)).slice(-512);
+        const text = typeof chunk === "string" ? chunk : stderrDecoder.write(chunk);
+        stderrTail = (stderrTail + text).slice(-512);
     });
     const handleParsed = (parsed) => {
         if (parsed.type === "hello") {
+            if (typeof parsed.version === "number" && parsed.version !== 1) {
+                failWaiter(new GentleServerProtocolError(`unsupported gentle-shell-server protocol version: ${parsed.version}`));
+                close();
+                return;
+            }
             helloFrame = parsed;
             resolvedHooks.onHello?.(parsed);
         }
         if (parsed.type === "refused" || parsed.type === "error") {
-            const msg = String(parsed.message ?? parsed.error ?? "gentle-shell-server error");
+            const msg = asString(parsed.message) ?? asString(parsed.error) ?? "gentle-shell-server error";
             failWaiter(new GentleServerProtocolError(msg));
             return;
         }
@@ -238,29 +323,40 @@ function openGentleServerSession(opts, hooks) {
     child.stdout?.on("data", (chunk) => {
         if (closed)
             return;
-        buf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-        if (Buffer.byteLength(buf, "utf8") > MAX_LINE_BYTES) {
-            failWaiter(new Error("gentle-shell-server response exceeded limit"));
-            close();
-            return;
-        }
+        buf += typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
         let nl = buf.indexOf("\n");
         while (nl >= 0) {
-            const line = buf.slice(0, nl).trim();
+            const rawLine = buf.slice(0, nl);
             buf = buf.slice(nl + 1);
+            if (Buffer.byteLength(rawLine, "utf8") > MAX_LINE_BYTES) {
+                buf = "";
+                failWaiter(new Error("gentle-shell-server response exceeded limit"));
+                close();
+                return;
+            }
+            const line = rawLine.trim();
+            if (line) {
+                let parsed;
+                try {
+                    parsed = JSON.parse(line);
+                }
+                catch {
+                    parsed = null;
+                }
+                if (isRecord(parsed)) {
+                    handleParsed(parsed);
+                    if (closed) {
+                        buf = "";
+                        return;
+                    }
+                }
+            }
             nl = buf.indexOf("\n");
-            if (!line)
-                continue;
-            let parsed;
-            try {
-                parsed = JSON.parse(line);
-            }
-            catch {
-                continue;
-            }
-            if (parsed && typeof parsed === "object") {
-                handleParsed(parsed);
-            }
+        }
+        if (Buffer.byteLength(buf, "utf8") > MAX_LINE_BYTES) {
+            buf = "";
+            failWaiter(new Error("gentle-shell-server response exceeded limit"));
+            close();
         }
     });
     const write = (frame) => {
@@ -292,6 +388,25 @@ function openGentleServerSession(opts, hooks) {
             }
             waiter = { match, resolve, reject, timer, quietTimer };
         });
+    };
+    const requestFrame = (frame, match, waitOpts) => {
+        if (terminalError)
+            return Promise.reject(terminalError);
+        if (closed || !child.stdin) {
+            return Promise.reject(new Error("gentle-shell-server stdin unavailable"));
+        }
+        const pending = awaitFrame(match, waitOpts);
+        // Attach no-op rejection handler before write() so synchronous write failures never leak unhandled rejections.
+        pending.catch(() => { });
+        try {
+            write(frame);
+        }
+        catch (err) {
+            const e = err instanceof Error ? err : new Error(String(err));
+            failWaiter(e);
+            return Promise.reject(e);
+        }
+        return pending;
     };
     const waitForHandshake = async (helloWaitMs = HANDSHAKE_HELLO_WAIT_MS, unsolicitedWaitMs = HANDSHAKE_UNSOLICITED_SESSIONS_WAIT_MS) => {
         if (terminalError)
@@ -338,6 +453,7 @@ function openGentleServerSession(opts, hooks) {
     return {
         write,
         awaitFrame,
+        requestFrame,
         waitForHandshake,
         takeBufferedSessions,
         drainBuffered,
@@ -354,9 +470,7 @@ function openGentleServerSession(opts, hooks) {
 async function sendGentleServerFrame(frame, match, opts, extra) {
     const session = openGentleServerSession(opts, extra?.onHello);
     try {
-        const pending = session.awaitFrame(match, { settleQuietMs: extra?.settleQuietMs });
-        session.write(frame);
-        return await pending;
+        return await session.requestFrame(frame, match, { settleQuietMs: extra?.settleQuietMs });
     }
     finally {
         session.close();
@@ -384,43 +498,43 @@ function mapSessionTodo(raw, redact) {
     };
 }
 function mapSessionQuestion(raw, redact) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw))
+    if (!isRecord(raw))
         return null;
-    const obj = raw;
-    const id = typeof obj.id === "string" ? obj.id.trim().slice(0, 128) : "";
-    const method = typeof obj.method === "string" ? obj.method.trim().slice(0, 64) : "";
+    const id = typeof raw.id === "string" ? raw.id.trim().slice(0, 128) : "";
+    const method = typeof raw.method === "string" ? raw.method.trim().slice(0, 64) : "";
     if (!id || !method)
         return null;
     return {
         id,
         method,
-        title: redact ? "[redacted]" : String(obj.title ?? "").slice(0, 256),
+        title: redact ? "[redacted]" : (asString(raw.title) ?? "").slice(0, 256),
     };
 }
 function mapSessionSubagents(raw, redact) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw))
+    if (!isRecord(raw))
         return null;
-    const obj = raw;
-    const rawShown = Array.isArray(obj.shown) ? obj.shown : [];
+    const rawShown = Array.isArray(raw.shown) ? raw.shown : [];
     const shown = [];
     for (const item of rawShown) {
         if (shown.length >= 20)
             break;
-        if (!item || typeof item !== "object")
+        if (!isRecord(item))
             continue;
-        const s = item;
-        const id = typeof s.id === "string" ? s.id.trim().slice(0, 128) : "";
+        const id = typeof item.id === "string" ? item.id.trim().slice(0, 128) : "";
         if (!id)
             continue;
+        const nameStr = asString(item.name) ?? asString(item.agent) ?? id;
+        const agentStr = asString(item.agent) ?? asString(item.name) ?? "subagent";
+        const stateStr = asString(item.state) ?? asString(item.status) ?? "running";
         shown.push({
             id,
-            name: redact ? "[redacted]" : String(s.name ?? s.agent ?? id).slice(0, 128),
-            agent: String(s.agent ?? s.name ?? "subagent").slice(0, 128),
-            state: String(s.state ?? s.status ?? "running").slice(0, 32),
-            task: !redact && typeof s.task === "string" && s.task.trim() ? s.task.trim().slice(0, 256) : null,
+            name: redact ? "[redacted]" : nameStr.slice(0, 128),
+            agent: agentStr.slice(0, 128),
+            state: stateStr.slice(0, 32),
+            task: !redact && typeof item.task === "string" && item.task.trim() ? item.task.trim().slice(0, 256) : null,
         });
     }
-    const more = nonNegInt(obj.more);
+    const more = nonNegInt(raw.more);
     if (shown.length === 0 && more === 0)
         return null;
     return { shown, more };
@@ -431,20 +545,24 @@ function mapSessionDetails(raw) {
     const todo = mapSessionTodo(raw.todo, false);
     const subagents = mapSessionSubagents(raw.subagents, false);
     const question = mapSessionQuestion(raw.question, false);
+    const did = boundDetailsPassthrough(raw.did);
+    const context = boundDetailsPassthrough(raw.context);
+    const dialog = boundDetailsPassthrough(raw.dialog);
+    const subagent = boundDetailsPassthrough(raw.subagent);
     return {
         ...(asked !== null ? { asked } : { asked: null }),
-        ...(raw.did !== undefined ? { did: raw.did } : {}),
+        ...(did !== undefined ? { did } : {}),
         ...(said !== null ? { said } : { said: null }),
-        ...(raw.context !== undefined ? { context: raw.context } : {}),
+        ...(context !== undefined ? { context } : {}),
         ...(todo ? { todo } : {}),
         ...(subagents ? { subagents } : {}),
         ...(question ? { question } : {}),
-        ...(raw.dialog !== undefined ? { dialog: raw.dialog } : {}),
-        ...(raw.subagent !== undefined ? { subagent: raw.subagent } : {}),
+        ...(dialog !== undefined ? { dialog } : {}),
+        ...(subagent !== undefined ? { subagent } : {}),
     };
 }
 function mapSessionItem(raw, redact) {
-    if (!raw || typeof raw.id !== "string" || !raw.id)
+    if (!isRecord(raw) || typeof raw.id !== "string" || !raw.id)
         return null;
     const failed = !redact && typeof raw.failed === "string" && raw.failed.trim()
         ? raw.failed.trim().slice(0, 500)
@@ -456,10 +574,10 @@ function mapSessionItem(raw, redact) {
     const subagents = mapSessionSubagents(raw.subagents, redact);
     return {
         id: raw.id.slice(0, 256),
-        title: redact ? "Redacted session" : String(raw.title ?? raw.id).slice(0, 256),
+        title: redact ? "Redacted session" : (asString(raw.title) ?? raw.id).slice(0, 256),
         cwd: !redact && typeof raw.cwd === "string" ? raw.cwd.slice(0, 1024) : null,
         state: typeof raw.state === "string" ? raw.state.slice(0, 32) : null,
-        ...(typeof raw.since === "number" && Number.isFinite(raw.since) ? { since: raw.since } : {}),
+        ...(typeof raw.since === "number" && Number.isFinite(raw.since) && raw.since >= 0 ? { since: raw.since } : {}),
         error: !redact && typeof raw.error === "string" ? raw.error.slice(0, 500) : null,
         hibernated: raw.hibernated === true,
         restored: raw.restored === true,
@@ -471,11 +589,11 @@ function mapSessionItem(raw, redact) {
         sessionFile: !redact && typeof raw.sessionFile === "string" ? raw.sessionFile.slice(0, 1024) : null,
     };
 }
-function isSessionCwdAllowed(cfg, rawCwd) {
+function isSessionCwdAllowed(cfg, rawCwd, requireNonEmpty = false) {
     if (typeof rawCwd !== "string" || !rawCwd.trim())
-        return true;
+        return !requireNonEmpty;
     try {
-        resolveWithinRoots(cfg, rawCwd);
+        assertAllowedCwd(cfg, rawCwd);
         return true;
     }
     catch {
@@ -489,12 +607,11 @@ function filterSessionsWithinRoots(cfg, rawSessions, redact) {
     for (const item of rawSessions) {
         if (out.length >= 200)
             break;
-        if (!item || typeof item !== "object")
+        if (!isRecord(item))
             continue;
-        const raw = item;
-        if (!isSessionCwdAllowed(cfg, raw.cwd))
+        if (!isSessionCwdAllowed(cfg, item.cwd))
             continue;
-        const mapped = mapSessionItem(raw, redact);
+        const mapped = mapSessionItem(item, redact);
         if (mapped)
             out.push(mapped);
     }
@@ -502,24 +619,47 @@ function filterSessionsWithinRoots(cfg, rawSessions, redact) {
 }
 /**
  * Completes the initial `hello` handshake (draining any immediate unsolicited post-`hello`
- * `sessions` broadcast), checks session root confinement against `cfg.roots`, and drains
- * pre-command buffered frames so mutating commands cannot resolve on a stale snapshot.
+ * `sessions` broadcast), checks session root & secret-path confinement against `cfg.roots`,
+ * and drains pre-command buffered frames so mutating commands cannot resolve on a stale snapshot.
  */
 async function prepareTargetedGentleSession(session, cfg, sessionId) {
     await session.waitForHandshake();
     let listed = session.takeBufferedSessions();
     if (!listed) {
-        const listPending = session.awaitFrame((m) => m.type === "sessions");
-        session.write({ type: "list" });
-        listed = await listPending;
+        listed = await session.requestFrame({ type: "list" }, (m) => m.type === "sessions");
     }
     session.drainBuffered();
     const rawSessions = Array.isArray(listed.sessions) ? listed.sessions : [];
-    const match = rawSessions.find((s) => s && typeof s.id === "string" && s.id === sessionId) ?? null;
+    const match = rawSessions.find((s) => isRecord(s) && s.id === sessionId) ?? null;
     if (match && typeof match.cwd === "string" && match.cwd.trim()) {
-        resolveWithinRoots(cfg, match.cwd);
+        assertAllowedCwd(cfg, match.cwd);
     }
     return match;
+}
+function isRestartConfirmedBySessions(m, sessionId, before) {
+    if (m.type !== "sessions" || !Array.isArray(m.sessions))
+        return false;
+    const entry = m.sessions.find((s) => isRecord(s) && s.id === sessionId);
+    if (!entry)
+        return false;
+    if (entry.restored === true && before.restored !== true)
+        return true;
+    if (before.hibernated === true && entry.hibernated === false)
+        return true;
+    if (before.closed === true && entry.closed === false)
+        return true;
+    if (typeof entry.since === "number" &&
+        Number.isFinite(entry.since) &&
+        entry.since >= 0 &&
+        (typeof before.since !== "number" || !Number.isFinite(before.since) || entry.since > before.since)) {
+        return true;
+    }
+    if (typeof entry.sessionFile === "string" &&
+        entry.sessionFile.trim().length > 0 &&
+        entry.sessionFile !== before.sessionFile) {
+        return true;
+    }
+    return false;
 }
 export async function handleHostGentleSessions(req, opts) {
     const action = req.action;
@@ -547,13 +687,11 @@ export async function handleHostGentleSessions(req, opts) {
                 const session = openGentleServerSession(opts, { onHello });
                 try {
                     await prepareTargetedGentleSession(session, opts.cfg, sessionId);
-                    const pending = session.awaitFrame((m) => (m.type === "snapshot" && m.session === sessionId) ||
+                    await session.requestFrame({ type: "attach", session: sessionId }, (m) => (m.type === "snapshot" && m.session === sessionId) ||
                         (action === "undo" &&
                             m.type === "sessions" &&
                             (!Array.isArray(m.sessions) ||
-                                m.sessions.some((s) => s && s.id === sessionId && s.closed !== true))));
-                    session.write({ type: "attach", session: sessionId });
-                    await pending;
+                                m.sessions.some((s) => isRecord(s) && s.id === sessionId && s.closed !== true))));
                 }
                 finally {
                     session.close();
@@ -567,12 +705,10 @@ export async function handleHostGentleSessions(req, opts) {
                 let res;
                 try {
                     await prepareTargetedGentleSession(session, opts.cfg, sessionId);
-                    const pending = session.awaitFrame((m) => (m.type === "hibernated" && (!m.session || m.session === sessionId)) ||
+                    res = await session.requestFrame({ type: "hibernate", session: sessionId }, (m) => (m.type === "hibernated" && (!m.session || m.session === sessionId)) ||
                         (m.type === "sessions" &&
                             (!Array.isArray(m.sessions) ||
-                                !m.sessions.some((s) => s && s.id === sessionId && s.hibernated !== true))));
-                    session.write({ type: "hibernate", session: sessionId });
-                    res = await pending;
+                                !m.sessions.some((s) => isRecord(s) && s.id === sessionId && s.hibernated !== true))));
                 }
                 finally {
                     session.close();
@@ -591,12 +727,10 @@ export async function handleHostGentleSessions(req, opts) {
                 const session = openGentleServerSession(opts, { onHello });
                 try {
                     await prepareTargetedGentleSession(session, opts.cfg, sessionId);
-                    const pending = session.awaitFrame((m) => (m.type === "detached" && m.session === sessionId) ||
+                    await session.requestFrame({ type: "close", session: sessionId, ...(undo !== undefined ? { undo } : {}) }, (m) => (m.type === "detached" && m.session === sessionId) ||
                         (m.type === "sessions" &&
                             (!Array.isArray(m.sessions) ||
-                                !m.sessions.some((s) => s && s.id === sessionId && s.closed !== true))));
-                    session.write({ type: "close", session: sessionId, ...(undo !== undefined ? { undo } : {}) });
-                    await pending;
+                                !m.sessions.some((s) => isRecord(s) && s.id === sessionId && s.closed !== true))));
                 }
                 finally {
                     session.close();
@@ -620,8 +754,7 @@ export async function handleHostGentleSessions(req, opts) {
                 let res;
                 try {
                     await prepareTargetedGentleSession(session, opts.cfg, sessionId);
-                    const pending = session.awaitFrame((m) => (m.type === "response" || m.type === "session_details") && (m.id === reqId || m.requestId === reqId));
-                    session.write({
+                    res = await session.requestFrame({
                         type: "request",
                         session: sessionId,
                         id: reqId,
@@ -629,8 +762,7 @@ export async function handleHostGentleSessions(req, opts) {
                             type: "get_session_details",
                             ...(subagent ? { subagent } : {}),
                         },
-                    });
-                    res = await pending;
+                    }, (m) => (m.type === "response" || m.type === "session_details") && (m.id === reqId || m.requestId === reqId));
                 }
                 finally {
                     session.close();
@@ -641,11 +773,11 @@ export async function handleHostGentleSessions(req, opts) {
                         ok: false,
                         action,
                         sessionId,
-                        error: String(res.error ?? "get_session_details failed").slice(0, 500),
+                        error: (asString(res.error) ?? "get_session_details failed").slice(0, 500),
                         ...capsField(),
                     };
                 }
-                const payload = res.data && typeof res.data === "object" ? res.data : res;
+                const payload = isRecord(res.data) ? res.data : res;
                 return {
                     available: true,
                     ok: true,
@@ -686,9 +818,7 @@ export async function handleHostGentleSessions(req, opts) {
                 });
                 try {
                     await prepareTargetedGentleSession(holdSession, opts.cfg, sessionId);
-                    const pending = holdSession.awaitFrame((m) => (m.type === "held" && (!m.session || m.session === sessionId)) || m.type === "ack", { settleQuietMs: 150 });
-                    holdSession.write({ type: "hold", session: sessionId });
-                    await pending;
+                    await holdSession.requestFrame({ type: "hold", session: sessionId }, (m) => (m.type === "held" && (!m.session || m.session === sessionId)) || m.type === "ack", { settleQuietMs: 150 });
                 }
                 catch (err) {
                     holdSession.close();
@@ -742,19 +872,17 @@ export async function handleHostGentleSessions(req, opts) {
                             ...capsField(),
                         };
                     }
-                    const safeCwd = resolveWithinRoots(opts.cfg, match.cwd);
+                    const safeCwd = assertAllowedCwd(opts.cfg, match.cwd);
                     const resume = typeof match.sessionFile === "string" && match.sessionFile.trim() ? match.sessionFile.trim() : undefined;
-                    const restartPending = session.awaitFrame((m) => (m.type === "restarted" && (!m.session || m.session === sessionId)) ||
-                        (m.type === "snapshot" && m.session === sessionId) ||
-                        m.type === "sessions");
-                    session.write({
+                    await session.requestFrame({
                         type: "restart",
                         session: sessionId,
                         cwd: safeCwd,
                         ...(resume ? { resume } : {}),
                         ifIdle: true,
-                    });
-                    await restartPending;
+                    }, (m) => (m.type === "restarted" && (!m.session || m.session === sessionId)) ||
+                        (m.type === "snapshot" && m.session === sessionId) ||
+                        isRestartConfirmedBySessions(m, sessionId, match));
                     return { available: true, ok: true, action, sessionId, ...capsField() };
                 }
                 finally {
@@ -789,34 +917,39 @@ export async function handleHostGentleSessions(req, opts) {
     }
 }
 function mapBot(raw) {
-    if (!raw || typeof raw.id !== "string" || !raw.id)
+    if (!isRecord(raw) || typeof raw.id !== "string" || !raw.id)
         return null;
     return {
         id: raw.id.slice(0, 64),
-        name: String(raw.name ?? raw.id).slice(0, 120),
-        instructions: String(raw.instructions ?? "").slice(0, 8000),
-        cwd: String(raw.cwd ?? "").slice(0, 1024),
+        name: (asString(raw.name) ?? raw.id).slice(0, 120),
+        instructions: (asString(raw.instructions) ?? "").slice(0, 8000),
+        cwd: (asString(raw.cwd) ?? "").slice(0, 1024),
     };
 }
 function mapAssignment(raw, run) {
-    if (!raw || typeof raw.id !== "string" || !raw.id)
+    if (!isRecord(raw) || typeof raw.id !== "string" || !raw.id)
         return null;
     return {
         id: raw.id.slice(0, 64),
-        botId: String(raw.botId ?? "").slice(0, 64),
-        text: String(raw.text ?? "").slice(0, 8000),
-        state: String(raw.state ?? "queued").slice(0, 32),
+        botId: (asString(raw.botId) ?? "").slice(0, 64),
+        text: (asString(raw.text) ?? "").slice(0, 8000),
+        state: (asString(raw.state) ?? "queued").slice(0, 32),
         runState: typeof run?.state === "string" ? run.state.slice(0, 32) : null,
         sessionId: typeof run?.sessionId === "string" ? run.sessionId.slice(0, 256) : null,
         sessionAvailable: run?.sessionAvailable === true,
-        reason: typeof run?.reason === "string" ? run.reason.slice(0, 500) : typeof run?.unavailableReason === "string" ? run.unavailableReason.slice(0, 500) : null,
+        reason: typeof run?.reason === "string"
+            ? run.reason.slice(0, 500)
+            : typeof run?.unavailableReason === "string"
+                ? run.unavailableReason.slice(0, 500)
+                : null,
     };
 }
 function mapDaily(raw, clock) {
-    if (!raw || typeof raw !== "object") {
+    const clockTime = isRecord(clock) && typeof clock.time === "string" ? clock.time.slice(0, 16) : undefined;
+    if (!isRecord(raw)) {
         return {
             enabled: false,
-            ...(typeof clock?.time === "string" ? { clockTime: clock.time.slice(0, 16) } : {}),
+            ...(clockTime ? { clockTime } : {}),
         };
     }
     return {
@@ -824,11 +957,37 @@ function mapDaily(raw, clock) {
         ...(typeof raw.workKey === "string" ? { workKey: raw.workKey.slice(0, 128) } : {}),
         ...(typeof raw.text === "string" ? { text: raw.text.slice(0, 8000) } : {}),
         ...(typeof raw.time === "string" ? { time: raw.time.slice(0, 16) } : {}),
-        ...(Array.isArray(raw.days)
-            ? { days: raw.days.filter((d) => typeof d === "number" && Number.isInteger(d) && d >= 0 && d <= 6) }
-            : {}),
-        ...(typeof clock?.time === "string" ? { clockTime: clock.time.slice(0, 16) } : {}),
+        ...(Array.isArray(raw.days) ? { days: normalizeDays(raw.days) } : {}),
+        ...(clockTime ? { clockTime } : {}),
     };
+}
+/**
+ * Verifies a targeted bot exists in `bot_list` and its `cwd` is a non-empty, non-secret directory
+ * confined within `cfg.roots` before running any targeted bot action on the same stdio session.
+ */
+async function prepareTargetedGentleBot(session, cfg, botId) {
+    const listReqId = `rp-${crypto.randomBytes(6).toString("hex")}`;
+    const listed = await session.requestFrame({ type: "bot_list", id: listReqId }, (m) => m.type === "bots" && m.id === listReqId);
+    const rawBots = Array.isArray(listed.bots) ? listed.bots : [];
+    const match = rawBots.find((b) => isRecord(b) && b.id === botId);
+    if (!match) {
+        throw new HostError("not_found", "bot not found");
+    }
+    if (typeof match.cwd !== "string" || !match.cwd.trim()) {
+        throw new HostError("bad_request", "bot cwd is missing or outside allowed roots");
+    }
+    assertAllowedCwd(cfg, match.cwd);
+    return match;
+}
+async function withTargetedGentleBot(opts, botId, fn) {
+    const session = openGentleServerSession(opts);
+    try {
+        await prepareTargetedGentleBot(session, opts.cfg, botId);
+        return await fn(session);
+    }
+    finally {
+        session.close();
+    }
 }
 export async function handleHostGentleBots(req, opts) {
     const action = req.action;
@@ -845,39 +1004,48 @@ export async function handleHostGentleBots(req, opts) {
         switch (action) {
             case "list": {
                 const res = await sendGentleServerFrame({ type: "bot_list", id: reqId }, (m) => m.type === "bots" && m.id === reqId, opts);
-                const bots = Array.isArray(res.bots)
-                    ? res.bots
-                        .map((b) => mapBot(b))
-                        .filter((b) => b !== null)
-                        .slice(0, 100)
-                    : [];
+                const bots = [];
+                if (Array.isArray(res.bots)) {
+                    for (const raw of res.bots) {
+                        if (bots.length >= 100)
+                            break;
+                        if (!isRecord(raw))
+                            continue;
+                        if (!isSessionCwdAllowed(opts.cfg, raw.cwd, true))
+                            continue;
+                        const mapped = mapBot(raw);
+                        if (mapped)
+                            bots.push(mapped);
+                    }
+                }
                 return { available: true, ok: true, action, bots };
             }
             case "create": {
-                const name = String(req.name ?? "").trim();
-                const instructions = String(req.instructions ?? "").trim();
-                const rawCwd = String(req.cwd ?? "").trim();
-                if (!name || !rawCwd) {
-                    throw new HostError("bad_request", "name and cwd are required for bot create");
-                }
-                const safeCwd = resolveWithinRoots(opts.cfg, rawCwd);
-                const res = await sendGentleServerFrame({ type: "bot_create", id: reqId, bot: { name: name.slice(0, 120), instructions: instructions.slice(0, 8000), cwd: safeCwd } }, (m) => m.type === "bot_created" && m.id === reqId, opts);
+                const name = requireStringField(req.name, "name and cwd are required for bot create");
+                const instructions = optionalStringField(req.instructions, "instructions") ?? "";
+                const rawCwd = requireStringField(req.cwd, "name and cwd are required for bot create");
+                const safeCwd = assertAllowedCwd(opts.cfg, rawCwd);
+                const res = await sendGentleServerFrame({
+                    type: "bot_create",
+                    id: reqId,
+                    bot: { name: name.slice(0, 120), instructions: instructions.slice(0, 8000), cwd: safeCwd },
+                }, (m) => m.type === "bot_created" && m.id === reqId, opts);
                 return { available: true, ok: true, action, bot: mapBot(res.bot) };
             }
             case "delete": {
                 const botId = validateSavedId(req.botId, "botId");
-                await sendGentleServerFrame({ type: "bot_delete", id: reqId, botId }, (m) => m.type === "bot_deleted" && m.id === reqId, opts);
+                await withTargetedGentleBot(opts, botId, (session) => session.requestFrame({ type: "bot_delete", id: reqId, botId }, (m) => m.type === "bot_deleted" && m.id === reqId));
                 return { available: true, ok: true, action };
             }
             case "list_assignments": {
                 const botId = validateSavedId(req.botId, "botId");
-                const res = await sendGentleServerFrame({ type: "bot_assignment_list", id: reqId, botId }, (m) => m.type === "bot_assignments" && m.id === reqId, opts);
-                const runs = res.runs && typeof res.runs === "object" ? res.runs : {};
+                const res = await withTargetedGentleBot(opts, botId, (session) => session.requestFrame({ type: "bot_assignment_list", id: reqId, botId }, (m) => m.type === "bot_assignments" && m.id === reqId));
+                const runs = isRecord(res.runs) ? res.runs : {};
                 const assignments = Array.isArray(res.assignments)
                     ? res.assignments
                         .map((a) => {
-                        const obj = a;
-                        return mapAssignment(obj, typeof obj?.id === "string" ? runs[obj.id] : undefined);
+                        const run = isRecord(a) && typeof a.id === "string" && isRecord(runs[a.id]) ? runs[a.id] : undefined;
+                        return mapAssignment(a, run);
                     })
                         .filter((a) => a !== null)
                         .slice(0, 100)
@@ -886,17 +1054,15 @@ export async function handleHostGentleBots(req, opts) {
             }
             case "submit_assignment": {
                 const botId = validateSavedId(req.botId, "botId");
-                const text = String(req.text ?? "").trim();
-                if (!text)
-                    throw new HostError("bad_request", "text is required for submit_assignment");
+                const text = requireStringField(req.text, "text is required for submit_assignment");
                 const submissionId = crypto.randomBytes(8).toString("hex");
-                const res = await sendGentleServerFrame({ type: "bot_assignment_submit", id: reqId, botId, submissionId, text: text.slice(0, 8000) }, (m) => m.type === "bot_assignment_submitted" && m.id === reqId, opts);
+                const res = await withTargetedGentleBot(opts, botId, (session) => session.requestFrame({ type: "bot_assignment_submit", id: reqId, botId, submissionId, text: text.slice(0, 8000) }, (m) => m.type === "bot_assignment_submitted" && m.id === reqId));
                 return { available: true, ok: true, action, assignment: mapAssignment(res.assignment) };
             }
             case "start_assignment": {
                 const botId = validateSavedId(req.botId, "botId");
                 const assignmentId = validateSavedId(req.assignmentId, "assignmentId");
-                const res = await sendGentleServerFrame({ type: "bot_assignment_start", id: reqId, botId, assignmentId }, (m) => m.type === "bot_assignment_run" && m.id === reqId, opts);
+                const res = await withTargetedGentleBot(opts, botId, (session) => session.requestFrame({ type: "bot_assignment_start", id: reqId, botId, assignmentId }, (m) => m.type === "bot_assignment_run" && m.id === reqId));
                 return {
                     available: true,
                     ok: true,
@@ -905,7 +1071,7 @@ export async function handleHostGentleBots(req, opts) {
                         id: assignmentId,
                         botId,
                         text: "",
-                        state: String(res.state ?? "running").slice(0, 32),
+                        state: (asString(res.state) ?? "running").slice(0, 32),
                         runState: typeof res.state === "string" ? res.state.slice(0, 32) : null,
                         sessionId: typeof res.sessionId === "string" ? res.sessionId.slice(0, 256) : null,
                         sessionAvailable: res.sessionAvailable === true,
@@ -920,15 +1086,17 @@ export async function handleHostGentleBots(req, opts) {
             case "list_replies": {
                 const botId = validateSavedId(req.botId, "botId");
                 const assignmentId = validateSavedId(req.assignmentId, "assignmentId");
-                const res = await sendGentleServerFrame({ type: "bot_assignment_reply_list", id: reqId, botId, assignmentId }, (m) => m.type === "bot_assignment_replies" && m.id === reqId, opts);
+                const res = await withTargetedGentleBot(opts, botId, (session) => session.requestFrame({ type: "bot_assignment_reply_list", id: reqId, botId, assignmentId }, (m) => m.type === "bot_assignment_replies" && m.id === reqId));
                 const replies = Array.isArray(res.replies)
                     ? res.replies
-                        .filter((r) => !!r && typeof r === "object")
+                        .filter((r) => isRecord(r))
                         .slice(0, 200)
                         .map((r) => ({
-                        id: String(r.id ?? r.replyId ?? "").slice(0, 64),
-                        text: String(r.text ?? "").slice(0, 8000),
-                        ...(typeof r.createdAt === "number" && Number.isFinite(r.createdAt) && r.createdAt >= 0 ? { createdAt: r.createdAt } : {}),
+                        id: (asString(r.id) ?? asString(r.replyId) ?? "").slice(0, 64),
+                        text: (asString(r.text) ?? "").slice(0, 8000),
+                        ...(typeof r.createdAt === "number" && Number.isFinite(r.createdAt) && r.createdAt >= 0
+                            ? { createdAt: r.createdAt }
+                            : {}),
                     }))
                     : [];
                 return { available: true, ok: true, action, replies };
@@ -936,16 +1104,14 @@ export async function handleHostGentleBots(req, opts) {
             case "append_reply": {
                 const botId = validateSavedId(req.botId, "botId");
                 const assignmentId = validateSavedId(req.assignmentId, "assignmentId");
-                const text = String(req.text ?? "").trim();
-                if (!text)
-                    throw new HostError("bad_request", "text is required for append_reply");
+                const text = requireStringField(req.text, "text is required for append_reply");
                 const replyId = crypto.randomBytes(8).toString("hex");
-                await sendGentleServerFrame({ type: "bot_assignment_reply_append", id: reqId, botId, assignmentId, replyId, text: text.slice(0, 8000) }, (m) => (m.type === "bot_assignment_reply_appended" || m.type === "bot_assignment_replies") && m.id === reqId, opts);
+                await withTargetedGentleBot(opts, botId, (session) => session.requestFrame({ type: "bot_assignment_reply_append", id: reqId, botId, assignmentId, replyId, text: text.slice(0, 8000) }, (m) => (m.type === "bot_assignment_reply_appended" || m.type === "bot_assignment_replies") && m.id === reqId));
                 return { available: true, ok: true, action };
             }
             case "get_daily": {
                 const botId = validateSavedId(req.botId, "botId");
-                const res = await sendGentleServerFrame({ type: "bot_activation_daily_get", id: reqId, botId }, (m) => m.type === "bot_activation_daily" && m.id === reqId, opts);
+                const res = await withTargetedGentleBot(opts, botId, (session) => session.requestFrame({ type: "bot_activation_daily_get", id: reqId, botId }, (m) => m.type === "bot_activation_daily" && m.id === reqId));
                 return {
                     available: true,
                     ok: true,
@@ -955,19 +1121,22 @@ export async function handleHostGentleBots(req, opts) {
             }
             case "set_daily": {
                 const botId = validateSavedId(req.botId, "botId");
+                if (req.enabled !== undefined && typeof req.enabled !== "boolean") {
+                    throw new HostError("bad_request", "invalid enabled (expected boolean)");
+                }
                 let dailyPayload = null;
                 if (req.enabled !== false) {
-                    const text = String(req.text ?? "").trim();
-                    const workKey = String(req.workKey ?? "daily").trim().slice(0, 128) || "daily";
-                    const time = req.time?.trim();
-                    if (!text)
-                        throw new HostError("bad_request", "text is required when enabling daily schedule");
+                    const text = requireStringField(req.text, "text is required when enabling daily schedule");
+                    const rawWorkKey = optionalStringField(req.workKey, "workKey");
+                    const workKey = (rawWorkKey || "daily").slice(0, 128);
+                    const time = optionalStringField(req.time, "time");
                     if (time && !DAILY_TIME_RE.test(time)) {
                         throw new HostError("bad_request", "invalid daily time (expected HH:MM)");
                     }
-                    const days = Array.isArray(req.days)
-                        ? req.days.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
-                        : undefined;
+                    if (req.days !== undefined && !Array.isArray(req.days)) {
+                        throw new HostError("bad_request", "invalid daily days (expected array)");
+                    }
+                    const days = Array.isArray(req.days) ? normalizeDays(req.days) : undefined;
                     dailyPayload = {
                         workKey,
                         text: text.slice(0, 8000),
@@ -975,7 +1144,7 @@ export async function handleHostGentleBots(req, opts) {
                         ...(days && days.length > 0 ? { days } : {}),
                     };
                 }
-                const res = await sendGentleServerFrame({ type: "bot_activation_daily_set", id: reqId, botId, daily: dailyPayload }, (m) => m.type === "bot_activation_daily" && m.id === reqId, opts);
+                const res = await withTargetedGentleBot(opts, botId, (session) => session.requestFrame({ type: "bot_activation_daily_set", id: reqId, botId, daily: dailyPayload }, (m) => m.type === "bot_activation_daily" && m.id === reqId));
                 return { available: true, ok: true, action, daily: mapDaily(res.daily) };
             }
             default:

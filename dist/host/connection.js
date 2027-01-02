@@ -7,7 +7,7 @@ import { backoffDelay, errMsg } from "../shared/util.js";
 import { HostError, listDirs, validateSessionId } from "./validate.js";
 import { exportHostFile } from "./file-export.js";
 import { listHostFiles, readHostFile } from "./files.js";
-import { handleHostGentleBots, handleHostGentleSessions } from "./gentle-shell-server.js";
+import { disposeGentleServerHolds, handleHostGentleBots, handleHostGentleSessions } from "./gentle-shell-server.js";
 import { handleHostAgyArtifacts, handleHostAgyCatalog } from "./agy-catalog.js";
 import { queryHostMemory } from "./memory.js";
 import { createWorkspaceDiscoverer } from "./workspaces.js";
@@ -113,6 +113,7 @@ export class HostConnection {
         this.keepalive.stop();
         this.stopQuotaTimer();
         this.clearStabilityTimer();
+        disposeGentleServerHolds();
         if (this.timer)
             clearTimeout(this.timer);
         this.timer = null;
@@ -620,6 +621,7 @@ export class HostConnection {
                 }
                 case "host.agy_artifacts": {
                     const res = handleHostAgyArtifacts(d, {
+                        cfg: this.o.cfg,
                         redactContent: !!this.o.redactContent,
                     });
                     return reply("host.agy_artifacts.result", res);

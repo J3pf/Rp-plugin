@@ -304,7 +304,13 @@ describe("gentle-shell-server host bridge", () => {
     const cfg = normalizeHostConfig({ roots: [root] });
 
     const mock = createMockStdio((frame, emit) => {
-      if (frame.type === "bot_create") {
+      if (frame.type === "bot_list") {
+        emit({
+          type: "bots",
+          id: frame.id,
+          bots: [{ id: "0123456789abcdef", name: "Reviewer", instructions: "Audit diffs", cwd: repo }],
+        });
+      } else if (frame.type === "bot_create") {
         emit({ type: "bot_created", id: frame.id, bot: { id: "0123456789abcdef", ...frame.bot } });
       } else if (frame.type === "bot_assignment_list") {
         emit({
