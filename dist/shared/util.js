@@ -50,7 +50,7 @@ export function atomicWriteFileSync(filePath, content, mode = 0o600) {
             }
             catch (renameErr) {
                 const code = renameErr?.code;
-                if ((code === "EPERM" || code === "EBUSY") && attempt < ATOMIC_RENAME_RETRY_DELAYS_MS.length) {
+                if ((code === "EPERM" || code === "EBUSY" || code === "EACCES") && attempt < ATOMIC_RENAME_RETRY_DELAYS_MS.length) {
                     sleepSyncMs(ATOMIC_RENAME_RETRY_DELAYS_MS[attempt]);
                     continue;
                 }
@@ -106,7 +106,11 @@ export function truncateBytes(s, max) {
 /** Saneado de nombres de archivo para el inbox: sin separadores ni caracteres de control, longitud acotada. */
 export function sanitizeFileName(name) {
     const base = name.replace(/\\/g, "/").split("/").pop() ?? "file";
-    let out = base.replace(/[\u0000-\u001f<>:"|?*]/g, "_").replace(/^\.+/, "_").trim();
+    let out = base
+        .replace(/[\u0000-\u001f\u007f<>:"|?*]/g, "_")
+        .trim()
+        .replace(/^\.+/, "_")
+        .replace(/[. ]+$/, "");
     if (!out)
         out = "file";
     if (out.length > 120) {
@@ -148,10 +152,10 @@ export function preview(s, max = 140) {
 }
 /** Bounded LRU set remembering the last N keys (refreshes recency on both `has` and `add`). */
 export class LruSet {
-    max;
     set = new Set();
+    max;
     constructor(max = 500) {
-        this.max = max;
+        this.max = Number.isFinite(max) ? Math.max(0, Math.floor(max)) : 500;
     }
     has(k) {
         if (!this.set.has(k))
@@ -280,7 +284,7 @@ export function safeDurationMs(startedAt, endedAt, sourceDuration) {
     if (typeof sourceDuration === "number" && Number.isFinite(sourceDuration) && sourceDuration >= 0) {
         return Math.round(sourceDuration);
     }
-    if (startedAt !== undefined && endedAt !== undefined) {
+    if (startedAt !== undefined && endedAt !== undefined && Number.isFinite(startedAt) && Number.isFinite(endedAt)) {
         return Math.max(0, Math.round(endedAt - startedAt));
     }
     return undefined;

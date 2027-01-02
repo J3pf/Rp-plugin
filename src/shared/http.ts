@@ -5,13 +5,23 @@ import type { Agent } from "node:http";
 import WebSocket from "ws";
 import { CLOSE, MAX_FRAME_BYTES } from "./protocol.ts";
 
+interface ProxyAgentModule {
+  ProxyAgent: new (opts: { keepAlive: boolean; keepAliveMsecs: number; maxSockets: number }) => Agent;
+}
+
+/** Returns true for loopback hostnames that must bypass external HTTP(S) proxies. */
+export function isLoopbackHostname(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "::1" || h === "0:0:0:0:0:0:0:1" || /^127(?:\.\d{1,3}){3}$/.test(h);
+}
+
 let sharedAgentPromise: Promise<Agent | undefined> | undefined;
 export function getProxyAgent(): Promise<Agent | undefined> {
   if (!sharedAgentPromise) {
     sharedAgentPromise = (async () => {
       try {
-        const mod: any = await import("proxy-agent");
-        return new mod.ProxyAgent({ keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 128 } as any) as Agent;
+        const mod = (await import("proxy-agent")) as unknown as ProxyAgentModule;
+        return new mod.ProxyAgent({ keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 128 });
       } catch {
         return undefined;
       }
@@ -39,12 +49,18 @@ export interface HttpOptions {
 const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 export async function httpRequest(url: string, opts: HttpOptions = {}): Promise<HttpResult> {
+  if (opts.signal?.aborted) {
+    throw opts.signal.reason instanceof Error ? opts.signal.reason : new Error("request aborted");
+  }
   const u = new URL(url);
   if (u.protocol !== "http:" && u.protocol !== "https:") {
     throw new Error(`Unsupported HTTP protocol: ${u.protocol}`);
   }
   const lib = u.protocol === "https:" ? https : http;
-  const agent = await getProxyAgent();
+  const agent = isLoopbackHostname(u.hostname) ? undefined : await getProxyAgent();
+  if (opts.signal?.aborted) {
+    throw opts.signal.reason instanceof Error ? opts.signal.reason : new Error("request aborted");
+  }
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
   const headers: Record<string, string> = { ...(opts.headers ?? {}) };
   let payload: Buffer | undefined;
@@ -102,8 +118,8 @@ export async function httpRequest(url: string, opts: HttpOptions = {}): Promise<
         });
         res.on("end", () => {
           const body = Buffer.concat(chunks);
-          let json: any;
-          if ((res.headers["content-type"] ?? "").includes("json") && body.length) {
+          let json: unknown;
+          if ((res.headers["content-type"] ?? "").toLowerCase().includes("json") && body.length) {
             try {
               json = JSON.parse(body.toString("utf8"));
             } catch {
@@ -313,7 +329,11 @@ export async function createRelayWebSocket(
   token: string,
   opts: RelayWebSocketOptions = {},
 ): Promise<WebSocket | null> {
-  const agent = opts.agent !== undefined ? opts.agent : await getProxyAgent();
+  const u = new URL(url);
+  if (u.protocol !== "ws:" && u.protocol !== "wss:") {
+    throw new Error(`Unsupported WebSocket protocol: ${u.protocol}`);
+  }
+  const agent = opts.agent !== undefined ? opts.agent : isLoopbackHostname(u.hostname) ? undefined : await getProxyAgent();
   if (opts.isCancelled?.()) return null;
   const ws = new WebSocket(url, {
     headers: { Authorization: `Bearer ${token}` },

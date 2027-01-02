@@ -131,7 +131,16 @@ export const isTodoUpdateEvent = (v: unknown) =>
   v.type === "todo_update" &&
   arrayOf((t) => isObj(t) && (isNum(t.id) || isStr(t.id)) && isAnyStr(t.title) && isStr(t.status))(v.tasks);
 
-const isSealed = (v: unknown) => isObj(v) && v.s === 1 && isStr(v.k) && isStr(v.n) && isStr(v.c);
+const isSealed = (v: unknown) =>
+  isObj(v) &&
+  v.s === 1 &&
+  typeof v.k === "string" &&
+  /^[A-Za-z0-9_-]{22}$/.test(v.k) &&
+  typeof v.n === "string" &&
+  /^[A-Za-z0-9_-]{16}$/.test(v.n) &&
+  typeof v.c === "string" &&
+  v.c.length <= 1_048_576 &&
+  /^[A-Za-z0-9_-]{22,}$/.test(v.c);
 const isSealedText = (v: unknown) => typeof v === "string" || isSealed(v);
 const isPromptContext = (v: unknown) =>
   isObj(v) &&
@@ -213,18 +222,22 @@ const promptOpenOptional = [
 const isEntry = (e: unknown) =>
   isObj(e) && isAnyStr(e.eid) && entryKind(e.kind) && isNum(e.at) && "msg" in e;
 
+const isOptionId = (v: unknown) => typeof v === "string" && v.length <= 256;
+const isOptionIdArray = (v: unknown) => Array.isArray(v) && v.length <= 64 && v.every(isOptionId);
+
 const isQuestionAnswerItem = (item: unknown) =>
   isObj(item) &&
   isNonNegInt(item.questionIndex) &&
-  (arrayOf(isAnyStr)(item.optionIds) || isSealedText(item.text));
+  ((Array.isArray(item.optionIds) && isOptionIdArray(item.optionIds) && opt(isSealedText)(item.text)) ||
+    (item.optionIds === undefined && isSealedText(item.text)));
 
 const answerOk = (v: unknown) =>
   isObj(v) &&
-  ((Array.isArray(v.optionIds) && arrayOf(isAnyStr)(v.optionIds) && opt(isSealedText)(v.text)) ||
+  ((Array.isArray(v.optionIds) && isOptionIdArray(v.optionIds) && opt(isSealedText)(v.text)) ||
     isBool(v.confirmed) ||
     isSealedText(v.text) ||
     isBool(v.cancelled) ||
-    (Array.isArray(v.answers) && v.answers.length >= 1 && v.answers.every(isQuestionAnswerItem)));
+    (Array.isArray(v.answers) && v.answers.length >= 1 && v.answers.length <= 16 && v.answers.every(isQuestionAnswerItem)));
 
 const isAnswerBody = (v: unknown) =>
   isObj(v) && isId(v.promptId) && answerOk(v.answer) && opt(isId)(v.deviceId);
@@ -232,8 +245,11 @@ const isAnswerBody = (v: unknown) =>
 const isAttachment = (a: unknown) =>
   isObj(a) && isId(a.blobId) && isAnyStr(a.name) && isAnyStr(a.mime) && isNonNegNum(a.size);
 
+const isPubKey = (v: unknown) => typeof v === "string" && /^[A-Za-z0-9_-]{75,200}$/.test(v);
+const isCap = (v: unknown) => typeof v === "string" && v.length >= 1 && v.length <= 32;
 const isAgentDeviceEntry = (dev: unknown) =>
-  isObj(dev) && isId(dev.deviceId) && isAnyStr(dev.pubkey) && opt(arrayOf(isStr))(dev.caps);
+  isObj(dev) && isId(dev.deviceId) && isPubKey(dev.pubkey) && opt((c) => Array.isArray(c) && c.length <= 16 && c.every(isCap))(dev.caps);
+const isDeviceDirectory = (v: unknown) => Array.isArray(v) && v.length <= 64 && v.every(isAgentDeviceEntry);
 
 // ---- Agent Control schemas ----
 const gentlePermissionMode = oneOf("normal", "auto", "yolo", "super-yolo");
@@ -860,7 +876,7 @@ export const validators: Record<string, (d: any) => string[]> = {
         pendingAnswers: arrayOf(isAnswerBody),
         relayId: isAnyStr,
         caps: arrayOf(isStr),
-        devices: arrayOf(isAgentDeviceEntry),
+        devices: isDeviceDirectory,
       },
       "agent.welcome",
       ["relayId", "caps", "devices"],
@@ -1423,6 +1439,7 @@ export function validateEnvelope(e: any): string[] {
     ["id", "re", "ts", "d"],
   );
   if (errs.length) return errs;
+  if (!Object.hasOwn(validators, e.t)) return [];
   const v = validators[e.t];
   if (!v) return [];
   if (e.d === undefined) {

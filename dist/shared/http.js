@@ -3,12 +3,17 @@ import http from "node:http";
 import https from "node:https";
 import WebSocket from "ws";
 import { CLOSE, MAX_FRAME_BYTES } from "./protocol.js";
+/** Returns true for loopback hostnames that must bypass external HTTP(S) proxies. */
+export function isLoopbackHostname(hostname) {
+    const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+    return h === "localhost" || h === "::1" || h === "0:0:0:0:0:0:0:1" || /^127(?:\.\d{1,3}){3}$/.test(h);
+}
 let sharedAgentPromise;
 export function getProxyAgent() {
     if (!sharedAgentPromise) {
         sharedAgentPromise = (async () => {
             try {
-                const mod = await import("proxy-agent");
+                const mod = (await import("proxy-agent"));
                 return new mod.ProxyAgent({ keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 128 });
             }
             catch {
@@ -20,12 +25,18 @@ export function getProxyAgent() {
 }
 const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 export async function httpRequest(url, opts = {}) {
+    if (opts.signal?.aborted) {
+        throw opts.signal.reason instanceof Error ? opts.signal.reason : new Error("request aborted");
+    }
     const u = new URL(url);
     if (u.protocol !== "http:" && u.protocol !== "https:") {
         throw new Error(`Unsupported HTTP protocol: ${u.protocol}`);
     }
     const lib = u.protocol === "https:" ? https : http;
-    const agent = await getProxyAgent();
+    const agent = isLoopbackHostname(u.hostname) ? undefined : await getProxyAgent();
+    if (opts.signal?.aborted) {
+        throw opts.signal.reason instanceof Error ? opts.signal.reason : new Error("request aborted");
+    }
     const maxBytes = opts.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
     const headers = { ...(opts.headers ?? {}) };
     let payload;
@@ -85,7 +96,7 @@ export async function httpRequest(url, opts = {}) {
             res.on("end", () => {
                 const body = Buffer.concat(chunks);
                 let json;
-                if ((res.headers["content-type"] ?? "").includes("json") && body.length) {
+                if ((res.headers["content-type"] ?? "").toLowerCase().includes("json") && body.length) {
                     try {
                         json = JSON.parse(body.toString("utf8"));
                     }
@@ -267,7 +278,11 @@ export function isFatalCloseCode(code) {
     return code === CLOSE.INVALID_TOKEN || code === CLOSE.INCOMPATIBLE || code === CLOSE.REPLACED;
 }
 export async function createRelayWebSocket(url, token, opts = {}) {
-    const agent = opts.agent !== undefined ? opts.agent : await getProxyAgent();
+    const u = new URL(url);
+    if (u.protocol !== "ws:" && u.protocol !== "wss:") {
+        throw new Error(`Unsupported WebSocket protocol: ${u.protocol}`);
+    }
+    const agent = opts.agent !== undefined ? opts.agent : isLoopbackHostname(u.hostname) ? undefined : await getProxyAgent();
     if (opts.isCancelled?.())
         return null;
     const ws = new WebSocket(url, {

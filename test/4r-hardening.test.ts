@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { createPrivateKey, randomBytes } from "node:crypto";
+import { createCipheriv, createPrivateKey, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -31,7 +31,7 @@ import { gitDiff } from "../src/host/git.ts";
 import { resolveServeSettings } from "../src/host/serve/index.ts";
 import { detectLanIpv4 } from "../src/host/serve/tunnel.ts";
 import { ensureHostService, launchdPath } from "../src/host/service.ts";
-import { generateMachineIdentity, loadOrCreateMachineIdentity } from "../src/shared/e2e/identity.ts";
+import { b64url, generateMachineIdentity, loadOrCreateMachineIdentity } from "../src/shared/e2e/identity.ts";
 import { CAP_ENC, deriveContentKey, openText, sealText, sealedAad, type Sealed } from "../src/shared/e2e/seal.ts";
 import { envelope, type Envelope } from "../src/shared/protocol.ts";
 import { validators } from "./contract.ts";
@@ -72,7 +72,11 @@ describe("4R hardening — E2E enc1 fail-closed & recovery", () => {
     expect(openText(key, box, aad)).toBe("");
 
     // Non-12-byte IV must be rejected even if ciphertext is otherwise well-formed.
-    const badIvBox = sealText(key, phone.keyId, "hi", aad, randomBytes(16));
+    const badIv = randomBytes(16);
+    const badCipher = createCipheriv("aes-256-gcm", key, badIv);
+    badCipher.setAAD(aad);
+    const badCt = Buffer.concat([badCipher.update(Buffer.from("hi", "utf8")), badCipher.final(), badCipher.getAuthTag()]);
+    const badIvBox: Sealed = { s: 1, k: phone.keyId, n: b64url(badIv), c: b64url(badCt) };
     expect(openText(key, badIvBox, aad)).toBeNull();
 
     // Attachment-only sealed user.message (text: seal("")) unseals cleanly via Sealer.

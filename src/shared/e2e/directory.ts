@@ -7,12 +7,13 @@ export interface DeviceKey {
   caps: string[];
 }
 
-const MIN_PUBKEY_LENGTH = 60;
+const PUBKEY_RE = /^[A-Za-z0-9_-]{75,200}$/;
+const MAX_DIRECTORY_DEVICES = 64;
 
 function isDeviceKey(value: unknown): value is { deviceId: string; pubkey: string; caps?: unknown } {
   if (!value || typeof value !== "object") return false;
   const d = value as Record<string, unknown>;
-  return typeof d.deviceId === "string" && d.deviceId.length > 0 && typeof d.pubkey === "string" && d.pubkey.length >= MIN_PUBKEY_LENGTH;
+  return typeof d.deviceId === "string" && d.deviceId.length > 0 && typeof d.pubkey === "string" && PUBKEY_RE.test(d.pubkey);
 }
 
 /** Reads the device directory out of a welcome body, dropping anything without a usable public key. */
@@ -20,10 +21,13 @@ export function parseDevices(raw: unknown): DeviceKey[] {
   const list = Array.isArray(raw) ? raw : (raw as { devices?: unknown } | null)?.devices;
   if (!Array.isArray(list)) return [];
   const out: DeviceKey[] = [];
+  const seen = new Set<string>();
   for (const entry of list) {
+    if (out.length >= MAX_DIRECTORY_DEVICES) break;
     if (!isDeviceKey(entry)) continue;
+    if (seen.has(entry.deviceId)) continue;
+    seen.add(entry.deviceId);
     const caps = Array.isArray((entry as { caps?: unknown }).caps) ? ((entry as { caps?: unknown[] }).caps as unknown[]).filter((c): c is string => typeof c === "string") : [];
-    if (out.some((d) => d.deviceId === entry.deviceId)) continue;
     out.push({ deviceId: entry.deviceId, pubkey: entry.pubkey, caps });
   }
   return out;

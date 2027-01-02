@@ -28,21 +28,37 @@ export function envelope<D>(t: string, d: D, opts: { id?: string; re?: string } 
 }
 
 export function parseEnvelope(raw: unknown): Envelope | null {
-  let o: any = raw;
+  let o: unknown = raw;
   if (typeof raw === "string") {
+    if (Buffer.byteLength(raw, "utf8") > MAX_FRAME_BYTES) return null;
     try {
       o = JSON.parse(raw);
     } catch {
       return null;
     }
   }
-  if (!o || typeof o !== "object" || typeof o.t !== "string") return null;
-  if (typeof o.v !== "number") return null;
-  return { v: o.v, t: o.t, id: o.id, re: o.re, ts: typeof o.ts === "number" ? o.ts : Date.now(), d: o.d ?? {} };
+  if (!o || typeof o !== "object" || Array.isArray(o)) return null;
+  const rec = o as Record<string, unknown>;
+  if (typeof rec.v !== "number" || !Number.isInteger(rec.v) || rec.v < 1) return null;
+  if (typeof rec.t !== "string" || rec.t.length < 1 || rec.t.length > 64) return null;
+  if (rec.id !== undefined && (typeof rec.id !== "string" || rec.id.length < 1 || rec.id.length > 128)) return null;
+  if (rec.re !== undefined && (typeof rec.re !== "string" || rec.re.length < 1 || rec.re.length > 128)) return null;
+  if (rec.ts !== undefined && (typeof rec.ts !== "number" || !Number.isFinite(rec.ts))) return null;
+  if (rec.d !== undefined && (rec.d === null || typeof rec.d !== "object" || Array.isArray(rec.d))) return null;
+  return {
+    v: rec.v,
+    t: rec.t,
+    id: rec.id as string | undefined,
+    re: rec.re as string | undefined,
+    ts: typeof rec.ts === "number" ? rec.ts : Date.now(),
+    d: (rec.d ?? {}) as Record<string, unknown>,
+  };
 }
 
 export const CLOSE = {
+  NORMAL: 1000,
   SERVICE_RESTART: 1012,
+  TRY_AGAIN_LATER: 1013,
   INVALID_TOKEN: 4001,
   INCOMPATIBLE: 4002,
   REPLACED: 4003,
@@ -492,10 +508,10 @@ export type DeliveryError = null | "agent_blocked" | "herdr_unavailable" | "inte
 export type TodoStatus = "pending" | "in_progress" | "blocked" | "done" | "dropped";
 
 export interface TodoTask {
-  id: number;
+  id: string | number;
   title: string;
   status: TodoStatus;
-  note?: string;
+  note?: string | null;
 }
 
 export interface TodoUpdateEvent {
@@ -525,7 +541,7 @@ export interface SubagentUpdateEvent {
   type: "subagent_update";
   taskId: string;
   agent: string;
-  label: string;
+  label?: string;
   status: string;
   model?: string;
   thinking?: string;
@@ -537,7 +553,7 @@ export interface SubagentUpdateEvent {
   tokens?: SubagentTokens;
   cost?: number;
   error?: string;
-  result?: string;
+  result?: unknown;
   tools?: string[];
   swarmRole?: string;
   workflowPhase?: string;
@@ -802,6 +818,8 @@ export interface WelcomeBody {
   serverTime?: number;
   lastSeq?: number | null;
   pendingAnswers?: Array<{ promptId: string; answer: Answer; deviceId?: string }>;
+  relayId?: string;
+  caps?: string[];
   devices?: AgentDeviceEntry[];
 }
 

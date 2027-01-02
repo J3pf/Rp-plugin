@@ -231,11 +231,12 @@ describe("wire contract (PROTOCOLO v1)", () => {
       validators["host.file_export.result"]!({ blobId: "", name: "", mime: "text/plain", size: -1, sha256: "bad" }),
     ).not.toEqual([]);
     expect(validators["agent.devices.update"]!({ devices: [{ deviceId: "", pubkey: "abc" }] })).not.toEqual([]);
-    expect(validators["agent.devices.update"]!({ devices: [{ deviceId: "dev-1", pubkey: "abc", caps: ["enc1"] }] })).toEqual([]);
+    expect(validators["agent.devices.update"]!({ devices: [{ deviceId: "dev-1", pubkey: "abc", caps: ["enc1"] }] })).not.toEqual([]);
+    expect(validators["agent.devices.update"]!({ devices: [{ deviceId: "dev-1", pubkey: "A".repeat(90), caps: ["enc1"] }] })).toEqual([]);
   });
 
   it("validates v2/ACP/control/host schemas and rejects invalid variants offline (without sibling Rp-relay)", () => {
-    const sealed = { s: 1, k: "AbCdEfGhIjKlMnOpQrStUv", n: "0123456789-_abcd", c: "ciphertext-0123456789" };
+    const sealed = { s: 1, k: "AbCdEfGhIjKlMnOpQrStUv", n: "0123456789-_abcd", c: "ciphertext-01234567890" };
     // Previously rejected valid shapes
     expect(
       validators["host.git_diff.result"]!({

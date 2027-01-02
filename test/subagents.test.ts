@@ -352,7 +352,8 @@ describe("Runtime Subagent integration", () => {
     redacted = false;
     tracker.onToolStart("subagent_run", { agent: "worker", label: "big task" }, "call_big");
     tracker.onToolEnd("subagent_run", "x".repeat(10_000), false, "call_big", 200);
-    expect(Buffer.byteLength(emitted.at(-1)!.result!, "utf8")).toBeLessThanOrEqual(4096);
+    expect(typeof emitted.at(-1)!.result).toBe("string");
+    expect(Buffer.byteLength(emitted.at(-1)!.result as string, "utf8")).toBeLessThanOrEqual(4096);
 
     // Capacity bound: at most 100 tasks retained
     for (let i = 0; i < 110; i++) {

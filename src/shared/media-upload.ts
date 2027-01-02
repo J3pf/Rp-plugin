@@ -11,7 +11,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { isBlockedSecretPath, isInside, realpathNative } from "./path-guard.ts";
-import { getProxyAgent, toHttpUrl } from "./http.ts";
+import { getProxyAgent, isLoopbackHostname, toHttpUrl } from "./http.ts";
 import { errMsg, sanitizeFileName } from "./util.ts";
 
 const execFileAsync = promisify(execFile);
@@ -50,7 +50,7 @@ const MAX_CACHE_ENTRIES = 200;
 const MAX_MARKDOWN_IMAGES = 6;
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
-const MARKDOWN_IMAGE_RE = /!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+const MARKDOWN_IMAGE_RE = /!\[[^\]]*\]\((<[^>\r\n]+>|[^)\s]+)(?:\s+"[^"]*")?\)/g;
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -203,7 +203,7 @@ function readConfinedImageFile(
   filePath: string,
   allowedRoots: string[],
   maxRawBytes = MAX_RAW_IMAGE_BYTES,
-): { buf: Buffer; realPath: string; filename: string; mtimeMs: number; size: number; sniffed: SniffedImage } | null {
+): { buf: Buffer; realPath: string; filename: string; mtimeMs: number; ctimeMs: number; ino: number; size: number; sniffed: SniffedImage } | null {
   if (!filePath || filePath.includes("\0") || allowedRoots.length === 0) return null;
   let realPath: string;
   try {
@@ -229,7 +229,7 @@ function readConfinedImageFile(
   if (!matchedRoot) return null;
 
   const relFromRoot = path.relative(matchedRoot, realPath);
-  if (isBlockedSecretPath(relFromRoot) || isBlockedSecretPath(path.basename(realPath))) {
+  if (isBlockedSecretPath(realPath) || isBlockedSecretPath(relFromRoot) || isBlockedSecretPath(path.basename(realPath))) {
     return null;
   }
 
@@ -242,7 +242,7 @@ function readConfinedImageFile(
   if (!preStat.isFile() || preStat.isSymbolicLink()) return null;
   if (preStat.size <= 0 || preStat.size > maxRawBytes) return null;
 
-  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
   let fd: number;
   try {
     fd = fs.openSync(realPath, flags);
@@ -268,6 +268,8 @@ function readConfinedImageFile(
       realPath,
       filename: sanitizeFileName(path.basename(realPath)),
       mtimeMs: st.mtimeMs,
+      ctimeMs: st.ctimeMs,
+      ino: st.ino,
       size: finalBuf.length,
       sniffed,
     };
@@ -483,7 +485,7 @@ export async function uploadAgentMediaBlob(opts: {
     throw new Error(`unsupported relay protocol: ${u.protocol}`);
   }
   const lib = u.protocol === "https:" ? https : http;
-  const agent = await (opts.getAgent ?? getProxyAgent)();
+  const agent = isLoopbackHostname(u.hostname) ? undefined : await (opts.getAgent ?? getProxyAgent)();
   if (opts.signal?.aborted) {
     throw makeUploadAbortError();
   }
@@ -494,11 +496,12 @@ export async function uploadAgentMediaBlob(opts: {
     "utf8",
   );
   const epilogue = Buffer.from(`\r\n--${boundary}--\r\n`, "utf8");
-  const body = Buffer.concat([preamble, opts.buf, epilogue]);
+  const contentLength = preamble.length + opts.buf.length + epilogue.length;
 
   return new Promise((resolve, reject) => {
     let settled = false;
     let req: http.ClientRequest | null = null;
+    let timer: NodeJS.Timeout | undefined;
     const onAbort = () => {
       const err = makeUploadAbortError();
       req?.destroy(err);
@@ -507,76 +510,93 @@ export async function uploadAgentMediaBlob(opts: {
     const done = (err: Error | null, value?: UploadResult) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
       opts.signal?.removeEventListener("abort", onAbort);
       if (err) reject(err);
       else resolve(value!);
     };
     opts.signal?.addEventListener("abort", onAbort, { once: true });
 
-    req = lib.request(
-      u,
-      {
-        method: "POST",
-        agent,
-        headers: {
-          Authorization: `Bearer ${opts.token}`,
-          "Content-Type": `multipart/form-data; boundary=${boundary}`,
-          "Content-Length": String(body.length),
-          "X-Rp-Blob-Scope": "agent_media",
-          "X-Rp-Agent-Id": opts.agentId,
+    try {
+      req = lib.request(
+        u,
+        {
+          method: "POST",
+          agent,
+          headers: {
+            Authorization: `Bearer ${opts.token}`,
+            "Content-Type": `multipart/form-data; boundary=${boundary}`,
+            "Content-Length": String(contentLength),
+            "X-Rp-Blob-Scope": "agent_media",
+            "X-Rp-Agent-Id": opts.agentId,
+          },
         },
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        let respBytes = 0;
-        res.on("data", (chunk: Buffer) => {
-          respBytes += chunk.length;
-          if (respBytes <= 65_536) chunks.push(chunk);
-        });
-        res.on("end", () => {
-          const text = Buffer.concat(chunks).toString("utf8");
-          let json: any;
-          try {
-            json = text ? JSON.parse(text) : undefined;
-          } catch {
-            json = undefined;
-          }
-          const status = res.statusCode ?? 0;
-          if (status !== 201 && status !== 200) {
-            const msg = json?.error?.message ?? `agent_media upload failed (${status})`;
-            const retryAfterMs = status === 429 ? parseRetryAfterMs(res.headers["retry-after"]) : undefined;
-            done(new MediaUploadHttpError(msg, status, retryAfterMs));
-            return;
-          }
-          if (typeof json?.blobId !== "string" || typeof json?.sha256 !== "string" || typeof json?.size !== "number") {
-            done(new Error("invalid blob upload response"));
-            return;
-          }
-          done(null, {
-            blobId: json.blobId,
-            sha256: json.sha256,
-            size: json.size,
-            mime: typeof json.mime === "string" ? json.mime : opts.mime,
+        (res) => {
+          const chunks: Buffer[] = [];
+          let respBytes = 0;
+          res.on("data", (chunk: Buffer) => {
+            respBytes += chunk.length;
+            if (respBytes > 65_536) {
+              const err = new Error("agent_media upload response too large");
+              req?.destroy(err);
+              done(err);
+              return;
+            }
+            chunks.push(chunk);
           });
-        });
-        res.on("close", () => {
-          if (!res.complete) {
-            done(new Error("agent_media upload response closed prematurely"));
-          }
-        });
-        res.on("error", (err) => done(err));
-      },
-    );
+          res.on("end", () => {
+            const text = Buffer.concat(chunks).toString("utf8");
+            let json: Record<string, unknown> | undefined;
+            try {
+              const parsed = text ? JSON.parse(text) : undefined;
+              json = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : undefined;
+            } catch {
+              json = undefined;
+            }
+            const status = res.statusCode ?? 0;
+            if (status !== 201 && status !== 200) {
+              const errObj = json?.error && typeof json.error === "object" ? (json.error as Record<string, unknown>) : undefined;
+              const msg = typeof errObj?.message === "string" ? errObj.message : `agent_media upload failed (${status})`;
+              const retryAfterMs = status === 429 ? parseRetryAfterMs(res.headers["retry-after"]) : undefined;
+              done(new MediaUploadHttpError(msg, status, retryAfterMs));
+              return;
+            }
+            if (typeof json?.blobId !== "string" || typeof json?.sha256 !== "string" || typeof json?.size !== "number") {
+              done(new Error("invalid blob upload response"));
+              return;
+            }
+            done(null, {
+              blobId: json.blobId,
+              sha256: json.sha256,
+              size: json.size,
+              mime: typeof json.mime === "string" ? json.mime : opts.mime,
+            });
+          });
+          res.on("close", () => {
+            if (!res.complete) {
+              done(new Error("agent_media upload response closed prematurely"));
+            }
+          });
+          res.on("error", (err) => done(err));
+        },
+      );
 
-    const timer = setTimeout(() => {
-      req?.destroy(new Error("agent_media upload timeout"));
-      done(new Error("agent_media upload timeout"));
-    }, opts.timeoutMs ?? 30_000);
-    timer.unref?.();
+      timer = setTimeout(() => {
+        req?.destroy(new Error("agent_media upload timeout"));
+        done(new Error("agent_media upload timeout"));
+      }, opts.timeoutMs ?? 30_000);
+      timer.unref?.();
 
-    req.on("error", (err) => done(err));
-    req.end(body);
+      req.on("error", (err) => done(err));
+      req.write(preamble);
+      req.write(opts.buf);
+      req.end(epilogue);
+    } catch (err) {
+      done(err instanceof Error ? err : new Error(String(err)));
+    }
   });
 }
 
@@ -595,7 +615,10 @@ export interface AgentMediaUploaderOptions {
 }
 
 interface PathCacheEntry {
+  realPath: string;
   mtimeMs: number;
+  ctimeMs: number;
+  ino: number;
   size: number;
   ref: ImageRef;
 }
@@ -661,8 +684,30 @@ export class AgentMediaUploader {
     const hit = this.byPath.get(filePath);
     if (!hit) return null;
     try {
-      const st = fs.statSync(filePath);
-      if (st.mtimeMs === hit.mtimeMs && st.size === hit.size) {
+      const realPath = realpathNative(filePath);
+      if (realPath !== hit.realPath || isBlockedSecretPath(realPath)) {
+        this.byPath.delete(filePath);
+        return null;
+      }
+      const allowed = this.opts.allowedRoots();
+      let inside = false;
+      for (const root of allowed) {
+        if (!root) continue;
+        try {
+          if (isInsideRoot(realpathNative(root), realPath)) {
+            inside = true;
+            break;
+          }
+        } catch {
+          continue;
+        }
+      }
+      if (!inside) {
+        this.byPath.delete(filePath);
+        return null;
+      }
+      const st = fs.lstatSync(realPath);
+      if (st.isFile() && st.ino === hit.ino && st.mtimeMs === hit.mtimeMs && st.ctimeMs === hit.ctimeMs && st.size === hit.size) {
         this.byPath.delete(filePath);
         this.byPath.set(filePath, hit);
         return hit.ref;
@@ -689,9 +734,9 @@ export class AgentMediaUploader {
     }
   }
 
-  private rememberPath(filePath: string, mtimeMs: number, size: number, ref: ImageRef): void {
+  private rememberPath(filePath: string, realPath: string, mtimeMs: number, ctimeMs: number, ino: number, size: number, ref: ImageRef): void {
     this.byPath.delete(filePath);
-    this.byPath.set(filePath, { mtimeMs, size, ref });
+    this.byPath.set(filePath, { realPath, mtimeMs, ctimeMs, ino, size, ref });
     while (this.byPath.size > this.maxCache) {
       const oldest = this.byPath.keys().next().value;
       if (!oldest) break;
@@ -709,7 +754,7 @@ export class AgentMediaUploader {
 
     const ref = await this.uploadSniffedBuffer(read.buf, read.sniffed, read.filename);
     if (ref) {
-      this.rememberPath(filePath, read.mtimeMs, read.size, ref);
+      this.rememberPath(filePath, read.realPath, read.mtimeMs, read.ctimeMs, read.ino, read.size, ref);
     }
     return ref;
   }

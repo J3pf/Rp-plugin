@@ -6,7 +6,11 @@ import { atomicWriteFileSync } from "../util.js";
 export function b64url(buf) {
     return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
+const B64URL_RE = /^[A-Za-z0-9_-]*$/;
 export function b64urlDecode(text) {
+    if (!B64URL_RE.test(text) || text.length % 4 === 1) {
+        throw new Error("invalid base64url");
+    }
     return Buffer.from(text.replace(/-/g, "+").replace(/_/g, "/"), "base64");
 }
 const KEY_ID_LENGTH = 22;

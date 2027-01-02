@@ -1,10 +1,11 @@
 import { CAP_ENC } from "./seal.js";
-const MIN_PUBKEY_LENGTH = 60;
+const PUBKEY_RE = /^[A-Za-z0-9_-]{75,200}$/;
+const MAX_DIRECTORY_DEVICES = 64;
 function isDeviceKey(value) {
     if (!value || typeof value !== "object")
         return false;
     const d = value;
-    return typeof d.deviceId === "string" && d.deviceId.length > 0 && typeof d.pubkey === "string" && d.pubkey.length >= MIN_PUBKEY_LENGTH;
+    return typeof d.deviceId === "string" && d.deviceId.length > 0 && typeof d.pubkey === "string" && PUBKEY_RE.test(d.pubkey);
 }
 /** Reads the device directory out of a welcome body, dropping anything without a usable public key. */
 export function parseDevices(raw) {
@@ -12,12 +13,16 @@ export function parseDevices(raw) {
     if (!Array.isArray(list))
         return [];
     const out = [];
+    const seen = new Set();
     for (const entry of list) {
+        if (out.length >= MAX_DIRECTORY_DEVICES)
+            break;
         if (!isDeviceKey(entry))
             continue;
-        const caps = Array.isArray(entry.caps) ? entry.caps.filter((c) => typeof c === "string") : [];
-        if (out.some((d) => d.deviceId === entry.deviceId))
+        if (seen.has(entry.deviceId))
             continue;
+        seen.add(entry.deviceId);
+        const caps = Array.isArray(entry.caps) ? entry.caps.filter((c) => typeof c === "string") : [];
         out.push({ deviceId: entry.deviceId, pubkey: entry.pubkey, caps });
     }
     return out;

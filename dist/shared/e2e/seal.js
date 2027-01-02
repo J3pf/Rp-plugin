@@ -11,23 +11,40 @@ import { b64url, b64urlDecode, keyIdForPubkey } from "./identity.js";
 export const CAP_ENC = "enc1";
 /** `info` of the derivation; changing it invalidates every existing key. */
 const HKDF_INFO = "rp-e2e-v1";
+const HAS_SEALED_MAX_DEPTH = 32;
+const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
 export function isSealed(value) {
     return (typeof value === "object" &&
         value !== null &&
+        !Array.isArray(value) &&
         value.s === 1 &&
         typeof value.k === "string" &&
         typeof value.n === "string" &&
         typeof value.c === "string");
 }
 /** `true` if any field of the body travels sealed. The relay only checks this opaquely. */
-export function hasSealed(value) {
-    if (isSealed(value))
-        return true;
-    if (Array.isArray(value))
-        return value.some(hasSealed);
-    if (typeof value === "object" && value !== null)
-        return Object.values(value).some(hasSealed);
-    return false;
+export function hasSealed(value, maxDepth = HAS_SEALED_MAX_DEPTH) {
+    const seen = new WeakSet();
+    const visit = (node, depth) => {
+        if (isSealed(node))
+            return true;
+        if (depth >= maxDepth || typeof node !== "object" || node === null)
+            return false;
+        if (seen.has(node))
+            return false;
+        seen.add(node);
+        if (Array.isArray(node)) {
+            for (const item of node)
+                if (visit(item, depth + 1))
+                    return true;
+            return false;
+        }
+        for (const item of Object.values(node))
+            if (visit(item, depth + 1))
+                return true;
+        return false;
+    };
+    return visit(value, 0);
 }
 /**
  * AAD of the contract: `keyIdEmisor || 0x00 || t || 0x00 || (id ?? "")`.
@@ -55,6 +72,8 @@ export function contentKeyIdAad(keyId, t, id) {
 /** Seals a text with the pair key. `nonce` is only passed by tests that pin a vector. */
 export function sealText(key, keyId, plain, aad, nonce) {
     const iv = nonce ?? randomBytes(12);
+    if (iv.length !== 12)
+        throw new Error("AES-GCM nonce must be 12 bytes");
     const cipher = createCipheriv("aes-256-gcm", key, iv);
     cipher.setAAD(aad);
     const ciphertext = Buffer.concat([cipher.update(Buffer.from(plain, "utf8")), cipher.final(), cipher.getAuthTag()]);
@@ -79,7 +98,8 @@ export function openText(key, value, aad) {
         const decipher = createDecipheriv("aes-256-gcm", key, iv);
         decipher.setAAD(aad);
         decipher.setAuthTag(raw.subarray(raw.length - 16));
-        return Buffer.concat([decipher.update(raw.subarray(0, raw.length - 16)), decipher.final()]).toString("utf8");
+        const plain = Buffer.concat([decipher.update(raw.subarray(0, raw.length - 16)), decipher.final()]);
+        return utf8FatalDecoder.decode(plain);
     }
     catch {
         return null;
@@ -119,5 +139,7 @@ export function carriesSealedText(payload) {
     if (Array.isArray(payload.options) && payload.options.some((o) => isSealed(o?.label)))
         return true;
     return (Array.isArray(payload.questions) &&
-        payload.questions.some((q) => isSealed(q?.question) || isSealed(q?.header) || (q?.options ?? []).some((o) => isSealed(o?.label))));
+        payload.questions.some((q) => isSealed(q?.question) ||
+            isSealed(q?.header) ||
+            (Array.isArray(q?.options) && q.options.some((o) => isSealed(o?.label)))));
 }

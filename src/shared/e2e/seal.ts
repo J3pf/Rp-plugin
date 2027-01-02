@@ -25,10 +25,14 @@ export interface Sealed {
 
 export type SealedText = string | Sealed;
 
+const HAS_SEALED_MAX_DEPTH = 32;
+const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
+
 export function isSealed(value: unknown): value is Sealed {
   return (
     typeof value === "object" &&
     value !== null &&
+    !Array.isArray(value) &&
     (value as { s?: unknown }).s === 1 &&
     typeof (value as { k?: unknown }).k === "string" &&
     typeof (value as { n?: unknown }).n === "string" &&
@@ -37,11 +41,21 @@ export function isSealed(value: unknown): value is Sealed {
 }
 
 /** `true` if any field of the body travels sealed. The relay only checks this opaquely. */
-export function hasSealed(value: unknown): boolean {
-  if (isSealed(value)) return true;
-  if (Array.isArray(value)) return value.some(hasSealed);
-  if (typeof value === "object" && value !== null) return Object.values(value).some(hasSealed);
-  return false;
+export function hasSealed(value: unknown, maxDepth = HAS_SEALED_MAX_DEPTH): boolean {
+  const seen = new WeakSet<object>();
+  const visit = (node: unknown, depth: number): boolean => {
+    if (isSealed(node)) return true;
+    if (depth >= maxDepth || typeof node !== "object" || node === null) return false;
+    if (seen.has(node)) return false;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (const item of node) if (visit(item, depth + 1)) return true;
+      return false;
+    }
+    for (const item of Object.values(node)) if (visit(item, depth + 1)) return true;
+    return false;
+  };
+  return visit(value, 0);
 }
 
 /**
@@ -73,6 +87,7 @@ export function contentKeyIdAad(keyId: string, t: string, id?: string | null): B
 /** Seals a text with the pair key. `nonce` is only passed by tests that pin a vector. */
 export function sealText(key: Buffer, keyId: string, plain: string, aad: Buffer, nonce?: Buffer): Sealed {
   const iv = nonce ?? randomBytes(12);
+  if (iv.length !== 12) throw new Error("AES-GCM nonce must be 12 bytes");
   const cipher = createCipheriv("aes-256-gcm", key, iv);
   cipher.setAAD(aad);
   const ciphertext = Buffer.concat([cipher.update(Buffer.from(plain, "utf8")), cipher.final(), cipher.getAuthTag()]);
@@ -94,7 +109,8 @@ export function openText(key: Buffer, value: SealedText, aad: Buffer): string | 
     const decipher = createDecipheriv("aes-256-gcm", key, iv);
     decipher.setAAD(aad);
     decipher.setAuthTag(raw.subarray(raw.length - 16));
-    return Buffer.concat([decipher.update(raw.subarray(0, raw.length - 16)), decipher.final()]).toString("utf8");
+    const plain = Buffer.concat([decipher.update(raw.subarray(0, raw.length - 16)), decipher.final()]);
+    return utf8FatalDecoder.decode(plain);
   } catch {
     return null;
   }
@@ -126,9 +142,9 @@ export function carriesSealedText(payload: {
     recommendation?: unknown;
     ifUnanswered?: unknown;
   } | null;
-  options?: { label?: unknown }[];
-  questions?: { question?: unknown; header?: unknown; options?: { label?: unknown }[] }[];
-  sealedViews?: unknown[];
+  options?: { label?: unknown }[] | null;
+  questions?: { question?: unknown; header?: unknown; options?: { label?: unknown }[] | null }[] | null;
+  sealedViews?: unknown[] | null;
 }): boolean {
   if (Array.isArray(payload.sealedViews) && payload.sealedViews.length > 0) return true;
   if (isSealed(payload.title) || isSealed(payload.message)) return true;
@@ -148,7 +164,10 @@ export function carriesSealedText(payload: {
   return (
     Array.isArray(payload.questions) &&
     payload.questions.some(
-      (q) => isSealed(q?.question) || isSealed(q?.header) || (q?.options ?? []).some((o) => isSealed(o?.label)),
+      (q) =>
+        isSealed(q?.question) ||
+        isSealed(q?.header) ||
+        (Array.isArray(q?.options) && q.options.some((o) => isSealed(o?.label))),
     )
   );
 }

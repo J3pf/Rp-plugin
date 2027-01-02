@@ -1,6 +1,9 @@
 import { createPrivateKey } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { keyIdForPubkey } from "../src/shared/e2e/identity.ts";
+import { b64url, b64urlDecode, keyIdForPubkey } from "../src/shared/e2e/identity.ts";
 import { deriveContentKey, openJson, openText, sealJson, sealText, sealedAad } from "../src/shared/e2e/seal.ts";
 
 /**
@@ -82,5 +85,34 @@ describe("sealed content (protocol v2 §2-§3)", () => {
     const sealed = sealJson(key, VECTOR.machineKeyId, options, aad);
     expect(openJson(key, sealed, aad)).toEqual(options);
     expect(openJson(key, sealed, sealedAad(VECTOR.machineKeyId, "prompt.settled", "OPTIONS"))).toBeNull();
+  });
+
+  it("matches canonical e2e-vector.json from Rp-relay when sibling repo is present", () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const vecPath = path.resolve(here, "../../Rp-relay/packages/protocol/fixtures/e2e-vector.json");
+    if (!fs.existsSync(vecPath)) return;
+    const vec = JSON.parse(fs.readFileSync(vecPath, "utf8")) as {
+      device: { secretJwkB64Url: string; pubkey: string; keyId: string };
+      machine: { secretJwkB64Url: string; pubkey: string; keyId: string };
+      t: string;
+      id: string;
+      aadB64Url: string;
+      plaintext: string;
+      sealed: { s: 1; k: string; n: string; c: string };
+    };
+    expect(keyIdForPubkey(vec.device.pubkey)).toBe(vec.device.keyId);
+    expect(keyIdForPubkey(vec.machine.pubkey)).toBe(vec.machine.keyId);
+    const aad = sealedAad(vec.device.keyId, vec.t, vec.id);
+    expect(b64url(aad)).toBe(vec.aadB64Url);
+    const machineJwk = JSON.parse(b64urlDecode(vec.machine.secretJwkB64Url).toString("utf8"));
+    const deviceJwk = JSON.parse(b64urlDecode(vec.device.secretJwkB64Url).toString("utf8"));
+    const machineKey = createPrivateKey({ key: machineJwk, format: "jwk" });
+    const deviceKey = createPrivateKey({ key: deviceJwk, format: "jwk" });
+    const fromMachine = deriveContentKey(machineKey, vec.device.pubkey, vec.machine.keyId);
+    const fromDevice = deriveContentKey(deviceKey, vec.machine.pubkey, vec.device.keyId);
+    expect(fromMachine.equals(fromDevice)).toBe(true);
+    expect(openText(fromMachine, vec.sealed, aad)).toBe(vec.plaintext);
+    const nonce = b64urlDecode(vec.sealed.n);
+    expect(sealText(fromDevice, vec.device.keyId, vec.plaintext, aad, nonce)).toEqual(vec.sealed);
   });
 });
