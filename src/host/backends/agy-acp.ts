@@ -32,6 +32,7 @@ import {
   type UserMessageBody,
   type WelcomeBody,
 } from "../../shared/protocol.ts";
+import { openRegularNoFollow } from "../../shared/path-guard.ts";
 import { LruSet, errMsg, safeUser, splitCommand, truncateBytes } from "../../shared/util.ts";
 import { availableEffortsForAgyModel, readAgySettingsSummary } from "../agy-catalog.ts";
 import {
@@ -44,6 +45,7 @@ import {
 import { inferAgyModelProvider } from "../bridge/agy-statusline.ts";
 import { realpathOrNull, resolveSafeFileCandidate } from "../bridge/agy-normalize.ts";
 import { resolveAgyTranscriptPath } from "../bridge/agy-paths.ts";
+import { createAgyServerClientFromEnv } from "../bridge/agy-server-client.ts";
 import { findTranscriptOffsetBeforeTail, readEarlierTranscriptPage } from "../bridge/earlier-history.ts";
 import { buildBoundedTranscriptSnapshot } from "../bridge/transcript-reader.ts";
 import { readGitHeadAndDirty } from "../git.ts";
@@ -237,36 +239,60 @@ export class AgyAcpClient {
 
   private onStdout(chunk: string): void {
     if (this.closed) return;
-    if (this.stdoutBuf.length + chunk.length > MAX_ACP_LINE_BYTES) {
+    this.stdoutBuf += chunk;
+    let nl = this.stdoutBuf.indexOf("\n");
+    while (nl >= 0) {
+      if (this.closed) {
+        this.stdoutBuf = "";
+        return;
+      }
+      const rawLine = this.stdoutBuf.slice(0, nl);
+      this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
+      if (Buffer.byteLength(rawLine, "utf8") > MAX_ACP_LINE_BYTES) {
+        this.opts.onLog?.("agy-acp stdout line exceeded max buffer; terminating process");
+        const child = this.child;
+        this.handleProcessClosed(null, null, new Error("agy-acp stdout line exceeded max buffer"));
+        if (child) this.terminateChild(child);
+        return;
+      }
+      const line = rawLine.trim();
+      if (line.startsWith("{")) {
+        this.handleLine(line);
+      }
+      if (this.closed) {
+        this.stdoutBuf = "";
+        return;
+      }
+      nl = this.stdoutBuf.indexOf("\n");
+    }
+    if (!this.closed && Buffer.byteLength(this.stdoutBuf, "utf8") > MAX_ACP_LINE_BYTES) {
       this.opts.onLog?.("agy-acp stdout line exceeded max buffer; terminating process");
       const child = this.child;
       this.handleProcessClosed(null, null, new Error("agy-acp stdout line exceeded max buffer"));
       if (child) this.terminateChild(child);
-      return;
-    }
-    this.stdoutBuf += chunk;
-    let nl = this.stdoutBuf.indexOf("\n");
-    while (nl >= 0) {
-      const line = this.stdoutBuf.slice(0, nl).trim();
-      this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
-      if (line.startsWith("{")) {
-        this.handleLine(line);
-      }
-      nl = this.stdoutBuf.indexOf("\n");
     }
   }
 
   private handleLine(line: string): void {
-    let msg: Record<string, unknown>;
+    let parsed: unknown;
     try {
-      msg = JSON.parse(line) as Record<string, unknown>;
+      parsed = JSON.parse(line);
     } catch {
       return;
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const msg = parsed as Record<string, unknown>;
 
     // Response to an outbound request
     if (msg.id !== undefined && msg.method === undefined) {
-      const id = typeof msg.id === "number" ? msg.id : Number(msg.id);
+      let id: number | null = null;
+      if (typeof msg.id === "number") {
+        if (Number.isSafeInteger(msg.id)) id = msg.id;
+      } else if (typeof msg.id === "string" && /^\d+$/.test(msg.id)) {
+        const num = Number(msg.id);
+        if (Number.isSafeInteger(num)) id = num;
+      }
+      if (id === null) return;
       const pending = this.pending.get(id);
       if (!pending) return;
       this.pending.delete(id);
@@ -292,9 +318,12 @@ export class AgyAcpClient {
       return;
     }
 
-    // Inbound server-to-client request (has both id and method)
-    if (typeof msg.method === "string" && msg.id !== undefined) {
-      void this.handleServerRequest(msg.id as string | number, msg.method, msg.params);
+    // Inbound server-to-client request (has both valid id and method)
+    if (
+      typeof msg.method === "string" &&
+      (typeof msg.id === "string" || (typeof msg.id === "number" && Number.isFinite(msg.id)))
+    ) {
+      void this.handleServerRequest(msg.id, msg.method, msg.params);
     }
   }
 
@@ -318,20 +347,24 @@ export class AgyAcpClient {
     });
   }
 
-  private writeFrame(frame: Record<string, unknown>): void {
-    if (this.closed || !this.child || this.child.stdin.destroyed || !this.child.stdin.writable) return;
+  private writeFrame(frame: Record<string, unknown>): boolean {
+    if (this.closed || !this.child || !this.child.stdin || this.child.stdin.destroyed || !this.child.stdin.writable) {
+      return false;
+    }
     try {
       this.child.stdin.write(JSON.stringify(frame) + "\n");
+      return true;
     } catch (err) {
       this.opts.onLog?.(`agy-acp stdin write failed: ${errMsg(err)}`);
       const active = this.child;
       this.handleProcessClosed(null, null, err);
       if (active) this.terminateChild(active);
+      return false;
     }
   }
 
   request<T = unknown>(method: string, params: Record<string, unknown> = {}, timeoutMs = DEFAULT_RPC_TIMEOUT_MS): Promise<T> {
-    if (this.closed || !this.child) {
+    if (this.closed || !this.child || !this.child.stdin || this.child.stdin.destroyed || !this.child.stdin.writable) {
       return Promise.reject(new Error("agy-acp client is not running"));
     }
     const id = this.nextId++;
@@ -346,7 +379,14 @@ export class AgyAcpClient {
         reject,
         timer,
       });
-      this.writeFrame({ jsonrpc: "2.0", id, method, params });
+      if (!this.writeFrame({ jsonrpc: "2.0", id, method, params })) {
+        const pending = this.pending.get(id);
+        if (pending) {
+          this.pending.delete(id);
+          clearTimeout(pending.timer);
+          pending.reject(new Error(`ACP request ${method} failed: stdin is not writable`));
+        }
+      }
     });
   }
 
@@ -418,8 +458,11 @@ export class AgyAcpClient {
   private handleProcessClosed(code: number | null, signal: NodeJS.Signals | null, err?: unknown): void {
     if (this.closed) return;
     this.closed = true;
+    this.stdoutBuf = "";
     this.ac.abort();
-    const reason = err ? errMsg(err) : `agy-acp exited (code=${code}, signal=${signal})`;
+    const stderrSnippet = this.stderrBuf.replace(/\s+/g, " ").trim().slice(-240);
+    const baseReason = err ? errMsg(err) : `agy-acp exited (code=${code}, signal=${signal})`;
+    const reason = stderrSnippet ? `${baseReason}: ${stderrSnippet}` : baseReason;
     for (const [id, p] of this.pending.entries()) {
       clearTimeout(p.timer);
       p.reject(new Error(reason));
@@ -433,6 +476,7 @@ export class AgyAcpClient {
     if (this.closed) return;
     const child = this.child;
     this.closed = true;
+    this.stdoutBuf = "";
     this.ac.abort();
     for (const [id, p] of this.pending.entries()) {
       clearTimeout(p.timer);
@@ -481,6 +525,7 @@ export class AgyAcpSession {
   private status: AgentStatus = "idle";
   private lastError: string | null = null;
   private seq = 0;
+  private nextEntrySeq = 0;
   private disposed = false;
   private closeTimer: NodeJS.Timeout | null = null;
   private entries: SnapshotEntry[] = [];
@@ -503,6 +548,7 @@ export class AgyAcpSession {
   private sessionName: string;
   private git: { branch: string | null; dirty: boolean } | null = null;
   private promptInFlight = false;
+  private deliveryTail: Promise<void> = Promise.resolve();
   private readonly seenClientMsgIds = new LruSet(100);
 
   constructor(private readonly d: AgyAcpSessionDeps) {
@@ -556,6 +602,10 @@ export class AgyAcpSession {
       onWelcome: (w) => this.onWelcome(w),
       onDevicesUpdate: (u) => this.sealing.applyDeviceDirectory(u.devices),
       onMessage: (env) => this.onRelayMessage(env),
+      onFatal: (code, reason) => {
+        this.d.onLog?.(`[${this.agentId}] relay fatal close (${code}): ${reason}`);
+        this.stop();
+      },
       onLog: d.onLog,
       onSealFailure: (m) => d.onLog?.(`[${this.agentId}] ${m}`),
     });
@@ -575,27 +625,41 @@ export class AgyAcpSession {
     return this.sessionId;
   }
 
+  get isDisposed(): boolean {
+    return this.disposed;
+  }
+
   async start(): Promise<string> {
     this.client.start();
     await this.client.initialize();
-    const res = this.d.agyOptions?.resumeConversationId
-      ? await this.client.loadSession(this.d.agyOptions.resumeConversationId, this.d.cwd)
-      : await this.client.newSession(this.d.cwd);
-    this.sessionId = res.sessionId;
+    let res: { sessionId: string; models?: unknown; modes?: unknown };
     if (this.d.agyOptions?.resumeConversationId) {
+      const validatedResumeId = validateAgyConversationId(this.d.agyOptions.resumeConversationId);
+      this.sessionId = validatedResumeId;
       this.resumedBaseOffset = this.statTranscriptSize();
+      res = await this.client.loadSession(validatedResumeId, this.d.cwd);
+      if (res.sessionId !== validatedResumeId) {
+        this.sessionId = res.sessionId;
+        this.resumedBaseOffset = this.statTranscriptSize();
+      }
+    } else {
+      res = await this.client.newSession(this.d.cwd);
+      this.sessionId = res.sessionId;
     }
     if (this.d.agyOptions?.model) {
       await this.client.setModel(this.sessionId, this.d.agyOptions.model).catch((e) => {
+        this.activeModelId = null;
         this.d.onLog?.(`[${this.agentId}] setModel failed: ${errMsg(e)}`);
       });
     }
     if (this.d.agyOptions?.mode && this.d.agyOptions.mode !== "default") {
       await this.client.setMode(this.sessionId, this.d.agyOptions.mode).catch((e) => {
+        this.activeMode = null;
         this.d.onLog?.(`[${this.agentId}] setMode failed: ${errMsg(e)}`);
       });
     }
     this.git = (await readGitHeadAndDirty(this.d.cwd, false).catch(() => null)) ?? { branch: null, dirty: false };
+    if (this.disposed || this.closeTimer) return this.sessionId;
     this.conn.start();
     return this.sessionId;
   }
@@ -624,24 +688,22 @@ export class AgyAcpSession {
   }
 
   private isLineBoundaryOffset(transcriptPath: string, offset: number): boolean {
-    if (offset <= 0) return false;
-    let fd: number | null = null;
+    if (!Number.isSafeInteger(offset) || offset <= 0) return false;
+    const opened = openRegularNoFollow(transcriptPath);
+    if (!opened) return false;
+    const { fd, st } = opened;
     try {
-      const st = fs.lstatSync(transcriptPath);
-      if (st.isSymbolicLink() || !st.isFile() || offset > st.size) return false;
-      fd = fs.openSync(transcriptPath, "r");
+      if (offset > st.size) return false;
       const b = Buffer.allocUnsafe(1);
       const n = fs.readSync(fd, b, 0, 1, offset - 1);
       return n === 1 && b[0] === 0x0a;
     } catch {
       return false;
     } finally {
-      if (fd !== null) {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          /* ignore */
-        }
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
       }
     }
   }
@@ -668,6 +730,17 @@ export class AgyAcpSession {
     } catch {
       return null;
     }
+    const ancestorParts = [".gemini", "antigravity-cli", "brain", this.sessionId, ".system_generated", "logs"];
+    let cur = path.resolve(home);
+    for (const part of ancestorParts) {
+      cur = path.join(cur, part);
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return null;
+      } catch {
+        return null;
+      }
+    }
     const brainRoot = path.resolve(home, ".gemini", "antigravity-cli", "brain");
     const realBrainRoot = realpathOrNull(brainRoot);
     if (!realBrainRoot) return null;
@@ -677,9 +750,15 @@ export class AgyAcpSession {
   }
 
   private resolveSnapshotHistoryBefore(snapshotEntries: readonly SnapshotEntry[], isTruncated: boolean): string | null {
-    if (snapshotEntries.length === 0) return null;
     const transcriptPath = this.resolveConfinedBrainTranscriptPath();
     if (!transcriptPath) return null;
+
+    if (snapshotEntries.length === 0) {
+      if (this.resumedBaseOffset > 0 && this.isLineBoundaryOffset(transcriptPath, this.resumedBaseOffset)) {
+        return `off:${this.resumedBaseOffset}`;
+      }
+      return null;
+    }
 
     const oldest = snapshotEntries[0]!;
     const trackedOffset = this.entryTranscriptOffsets.get(oldest.eid);
@@ -758,9 +837,14 @@ export class AgyAcpSession {
   }
 
   private onWelcome(w: WelcomeBody): void {
+    if (this.disposed || this.closeTimer) return;
     this.sealing.applyDeviceDirectory((w as { devices?: unknown }).devices);
-    this.conn.sendDirect("agent.snapshot", this.buildSnapshotPayload());
-    this.conn.dropQueuedEventsUpTo?.(this.seq);
+    const snapshotSent = this.conn.sendDirect("agent.snapshot", this.buildSnapshotPayload());
+    if (snapshotSent === false) {
+      this.conn.needsSnapshot = true;
+    } else {
+      this.conn.dropQueuedEventsUpTo?.(this.seq);
+    }
     this.syncStatus(this.status === "error" && !this.d.cfg.redactContent ? this.lastError : null);
     for (const p of pendingAnswers(w)) {
       const unsealed = this.sealing.unsealPendingAnswer(p.promptId, p.answer, p.deviceId);
@@ -877,7 +961,7 @@ export class AgyAcpSession {
     this.nextContentIndex = 0;
     if (!isRedacted && blocks.length === 0) return;
     const msg = isRedacted ? { role: "assistant", timestamp: at } : { role: "assistant", timestamp: at, content: blocks };
-    this.pushEntry({ eid: `acp:a:${this.seq + 1}`, kind: "assistant", at, msg });
+    this.pushEntry({ eid: `acp:a:${++this.nextEntrySeq}`, kind: "assistant", at, msg });
     if (!isRedacted) {
       this.sendEvent({ type: "message_end", message: msg });
     }
@@ -1050,10 +1134,11 @@ export class AgyAcpSession {
     params: AcpPermissionRequestParams,
     signal: AbortSignal,
   ): Promise<AcpPermissionOutcome> {
-    if (this.disposed || this.closeTimer) return { outcome: "cancelled" };
+    if (this.disposed || this.closeTimer || signal.aborted) return { outcome: "cancelled" };
     if (!this.conn.connected && !(await this.conn.whenConnected(this.d.cfg.gate.approverWaitMs))) {
       return { outcome: "cancelled" };
     }
+    if (this.disposed || this.closeTimer || signal.aborted) return { outcome: "cancelled" };
     const rawOpts = Array.isArray(params.options) && params.options.length > 0 ? params.options : [];
     if (rawOpts.length === 0) return { outcome: "cancelled" };
 
@@ -1061,12 +1146,14 @@ export class AgyAcpSession {
     const toolTitle = isRedacted
       ? params.toolCall?.kind || "tool"
       : params.toolCall?.title || params.toolCall?.kind || "tool";
-    const rawInputStr =
-      params.toolCall?.rawInput !== undefined
-        ? typeof params.toolCall.rawInput === "string"
+    let rawInputStr = "";
+    if (!isRedacted && params.toolCall?.rawInput !== undefined) {
+      const raw =
+        typeof params.toolCall.rawInput === "string"
           ? params.toolCall.rawInput
-          : JSON.stringify(params.toolCall.rawInput)
-        : "";
+          : JSON.stringify(params.toolCall.rawInput);
+      rawInputStr = truncateBytes(raw, LIMITS.toolArgsMaxBytes).text;
+    }
     const displayCmd = isRedacted ? "[redacted]" : rawInputStr || toolTitle;
     const labels = isRedacted
       ? rawOpts.map((o, i) => o.kind || `[option ${i + 1}]`)
@@ -1102,7 +1189,16 @@ export class AgyAcpSession {
     }
   }
 
-  private async handleUserMessage(b: UserMessageBody): Promise<void> {
+  private handleUserMessage(b: UserMessageBody): Promise<void> {
+    const run = this.deliveryTail.then(
+      () => this.deliverUserMessage(b),
+      () => this.deliverUserMessage(b),
+    );
+    this.deliveryTail = run.catch(() => {});
+    return run;
+  }
+
+  private async deliverUserMessage(b: UserMessageBody): Promise<void> {
     const sendAck = (disposition: "typed" | "command" | "rejected", error: DeliveryError = null) => {
       this.conn.send("user.message.ack", {
         clientMsgId: b.clientMsgId,
@@ -1136,14 +1232,34 @@ export class AgyAcpSession {
 
     let text = b.text ?? "";
     if (b.attachments?.length) {
-      const att = await resolveAttachments(b.attachments, {
-        inboxDir: resolveInboxDir(this.d.cfg),
-        fetchBlob: relayBlobFetcher(this.d.relayUrl, this.d.token),
-        sessionId: this.sessionId,
-        inlineImages: false,
-      });
-      if (att.lines.length) text = (text ? text + "\n\n" : "") + att.lines.join("\n");
+      try {
+        const att = await resolveAttachments(b.attachments, {
+          inboxDir: resolveInboxDir(this.d.cfg),
+          fetchBlob: relayBlobFetcher(this.d.relayUrl, this.d.token),
+          sessionId: this.sessionId,
+          inlineImages: false,
+        });
+        if (att.lines.length) text = (text ? text + "\n\n" : "") + att.lines.join("\n");
+      } catch (e) {
+        this.d.onLog?.(`[${this.agentId}] resolveAttachments failed: ${errMsg(e)}`);
+        sendAck("rejected", "interactive_unavailable");
+        return;
+      }
     }
+
+    if (this.disposed || this.closeTimer || !this.sessionId) {
+      sendAck("rejected", "interactive_unavailable");
+      return;
+    }
+    if (b.clientMsgId && this.seenClientMsgIds.has(b.clientMsgId)) {
+      sendAck(b.asCommand ? "command" : "typed", null);
+      return;
+    }
+    if (this.promptInFlight) {
+      sendAck("rejected", "agent_blocked");
+      return;
+    }
+
     text = text.trim();
     if (!text) {
       sendAck("rejected", "interactive_unavailable");
@@ -1151,6 +1267,7 @@ export class AgyAcpSession {
     }
 
     if (b.clientMsgId) this.seenClientMsgIds.add(b.clientMsgId);
+    this.promptInFlight = true;
     this.emittedTurnToolCallIds.clear();
     const preTurnOffset = this.statTranscriptSize();
     const at = Date.now();
@@ -1158,23 +1275,28 @@ export class AgyAcpSession {
     const userMsg = isRedacted
       ? { role: "user", timestamp: at }
       : { role: "user", timestamp: at, content: [{ type: "text", text: truncateBytes(text, LIMITS.resultMaxBytes).text }] };
-    this.pushEntry({ eid: `acp:u:${this.seq + 1}`, kind: "user", at, msg: userMsg }, preTurnOffset);
+    this.pushEntry({ eid: `acp:u:${++this.nextEntrySeq}`, kind: "user", at, msg: userMsg }, preTurnOffset);
     if (!isRedacted) {
       this.sendEvent({ type: "message_end", message: userMsg });
     }
     sendAck(b.asCommand ? "command" : "typed", null);
 
-    this.promptInFlight = true;
+    void this.runPromptTurn(this.sessionId, text, isRedacted);
+  }
+
+  private async runPromptTurn(sessionId: string, text: string, isRedacted: boolean): Promise<void> {
     this.lastError = null;
     this.status = "working";
     this.syncStatus();
     try {
-      await this.client.prompt(this.sessionId, text);
+      await this.client.prompt(sessionId, text);
+      if (this.disposed || this.closeTimer) return;
       this.flushAssistantTurn(Date.now());
       this.status = "done";
       this.syncStatus();
       this.sendEvent({ type: "agent_settled", aborted: false });
     } catch (e) {
+      if (this.disposed || this.closeTimer) return;
       this.flushAssistantTurn(Date.now());
       const rawDetail = errMsg(e).replace(/\s+/g, " ").trim().slice(0, 140) || "Prompt failed";
       const detail = isRedacted ? null : rawDetail;
@@ -1185,6 +1307,7 @@ export class AgyAcpSession {
       this.sendEvent({ type: "agent_settled", aborted: true });
     } finally {
       this.promptInFlight = false;
+      this.emittedTurnToolCallIds.clear();
     }
   }
 
@@ -1205,6 +1328,7 @@ export class AgyAcpSession {
       conversationId: this.sessionId,
       conversationTitle: this.d.cfg.redactContent ? "[redacted]" : this.sessionName,
       acpBacked: true,
+      serverAvailable: Boolean(createAgyServerClientFromEnv()),
     };
   }
 
@@ -1270,7 +1394,7 @@ export class AgyAcpSession {
           return reply({ ok: false, error: `action ${req.action} is not supported on agy-acp` });
       }
     } catch (e) {
-      return reply({ ok: false, error: errMsg(e) });
+      return reply({ ok: false, error: this.d.cfg.redactContent ? "control action failed" : errMsg(e) });
     }
   }
 
@@ -1297,6 +1421,7 @@ export class AgyAcpSession {
       clearTimeout(this.closeTimer);
       this.closeTimer = null;
     }
+    this.emittedTurnToolCallIds.clear();
     this.broker.shutdown();
     this.client.stop();
     this.conn.stop();
@@ -1323,6 +1448,7 @@ export interface AgyAcpBackendDeps extends BackendDeps {
 export class AgyAcpBackend implements Backend {
   readonly name = "acp" as const;
   private readonly sessions = new Map<string, AgyAcpSession>();
+  private readonly startingSessions = new Set<AgyAcpSession>();
   private readonly closingSessions = new Set<AgyAcpSession>();
 
   constructor(private readonly deps: AgyAcpBackendDeps) {}
@@ -1362,16 +1488,26 @@ export class AgyAcpBackend implements Backend {
       keyPath: this.deps.relay.keyPath,
       onEnded: (id) => {
         this.sessions.delete(id);
-        if (created) this.closingSessions.delete(created);
+        if (created) {
+          this.startingSessions.delete(created);
+          this.closingSessions.delete(created);
+        }
       },
     });
     created = session;
 
+    this.startingSessions.add(session);
     try {
       await session.start();
     } catch (err) {
+      this.startingSessions.delete(session);
       session.stop();
       throw new HostError("internal", `failed to start agy acp session: ${errMsg(err)}`);
+    }
+    this.startingSessions.delete(session);
+
+    if (session.isDisposed) {
+      throw new HostError("internal", "acp backend stopped during session start");
     }
 
     this.sessions.set(req.spawnId, session);
@@ -1396,6 +1532,10 @@ export class AgyAcpBackend implements Backend {
   }
 
   stopAll(): void {
+    for (const s of [...this.startingSessions]) {
+      s.stop();
+    }
+    this.startingSessions.clear();
     for (const s of [...this.sessions.values()]) {
       s.stop();
     }
