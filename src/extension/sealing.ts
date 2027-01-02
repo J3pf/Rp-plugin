@@ -27,6 +27,8 @@ export interface Sealer {
   /** Reloads device pins from disk (when `loadPins` is provided) and re-evaluates the advertised directory. */
   reloadPins(): void;
   issues(): string[];
+  /** True when persisting first-use device pins failed and sealing is refused fail-closed. */
+  pinPersistenceFailed(): boolean;
   rePairCandidate(deviceId: string): DeviceKey | null;
   /** Replaces/adds one pin only if the currently advertised key still matches the confirmed key. */
   rePairDevice(deviceId: string, expectedPubkey: string): boolean;
@@ -370,9 +372,12 @@ export function createSealer(o: SealerOptions): Sealer {
       if (!o.loadPins) return;
       pins = o.loadPins().map((pin) => ({ ...pin }));
       pinPersistenceFailed = false;
-      if (advertised.length > 0) {
+      if (announced > 0 || advertised.length > 0) {
         applyAdvertised(advertised);
       } else {
+        issues = [];
+        deviceIssues.clear();
+        devices = [];
         cache = null;
       }
     },
@@ -380,6 +385,7 @@ export function createSealer(o: SealerOptions): Sealer {
     // the welcome changes the outcome. A keyless v1 pairing returns false here and keeps the clear path.
     awaitDirectory: () => pins.length > 0 && !pinPersistenceFailed && issues.length === 0 && announced === 0,
     issues: () => [...issues],
+    pinPersistenceFailed: () => pinPersistenceFailed,
     rePairCandidate(deviceId: string) {
       const candidate = advertised.find((device) => device.deviceId === deviceId);
       return candidate && pins.find((pin) => pin.deviceId === deviceId)?.pubkey !== candidate.pubkey ? candidate : null;

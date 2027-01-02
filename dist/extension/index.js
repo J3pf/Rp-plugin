@@ -7,7 +7,8 @@ import { stopActiveDirect } from "./direct.js";
 import { ensureHostAutostart } from "./host-autostart.js";
 export default function rp(pi) {
     const env = detectStaticEnv(process.env);
-    const { cfg, path: cfgPath } = loadConfig(process.env);
+    const { cfg, path: cfgPath, error: cfgError } = loadConfig(process.env);
+    let cfgErrorNotified = false;
     pi.registerFlag("rp-off", { type: "boolean", description: "Disable RP for this run" });
     pi.registerFlag("rp-no-auto-host", { type: "boolean", description: "Disable automatic host service check/start for this run" });
     pi.registerFlag("rp-spawn-id", { type: "string", description: "Internal: id assigned by rp-host" });
@@ -38,6 +39,7 @@ export default function rp(pi) {
     registerCommands(pi, {
         cfg,
         cfgPath,
+        ...(cfgError ? { cfgError } : {}),
         getRuntime: () => rt,
         startRuntime: (ctx) => {
             shuttingDown = false;
@@ -54,6 +56,15 @@ export default function rp(pi) {
         await enqueueLifecycle(async () => {
             if (shuttingDown || isEphemeralRpcPrewarm(ctx))
                 return;
+            if (cfgError && !cfgErrorNotified) {
+                cfgErrorNotified = true;
+                try {
+                    ctx.ui.notify(`RP: error al leer ${cfgPath} (${cfgError}); usando configuración por defecto.`, "warning");
+                }
+                catch {
+                    /* ignore */
+                }
+            }
             void ensureHostAutostart({ cfg, pi });
             let nextSid;
             try {

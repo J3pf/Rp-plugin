@@ -83,8 +83,9 @@ export async function startDirectMode(req) {
         if (req.signal?.aborted)
             throw new Error("direct mode startup aborted");
         let stored = readStoredMachine(path.join(req.dataDir, MACHINE_FILE));
-        const machinePaired = stored === null;
-        if (!stored) {
+        const desiredKeyId = identity?.keyId ?? "";
+        const machinePaired = !stored || stored.keyId !== desiredKeyId;
+        if (!stored || stored.keyId !== desiredKeyId) {
             const issued = await cli(["pair", "machine", "--json", "--name", req.name ?? hostname, "--context", req.context ?? "personal"], configPath);
             if (req.signal?.aborted)
                 throw new Error("direct mode startup aborted");
@@ -105,7 +106,7 @@ export async function startDirectMode(req) {
                 v: 1,
                 machineId: result.machineId,
                 machineToken: result.machineToken,
-                keyId: identity?.keyId ?? "",
+                keyId: desiredKeyId,
                 publicUrl: serve.publicUrl,
                 pairedAt: new Date().toISOString(),
             };

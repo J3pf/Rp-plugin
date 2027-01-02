@@ -10,7 +10,8 @@ import { ensureHostAutostart } from "./host-autostart.ts";
 
 export default function rp(pi: ExtensionAPI): void {
   const env = detectStaticEnv(process.env);
-  const { cfg, path: cfgPath } = loadConfig(process.env);
+  const { cfg, path: cfgPath, error: cfgError } = loadConfig(process.env);
+  let cfgErrorNotified = false;
 
   pi.registerFlag("rp-off", { type: "boolean", description: "Disable RP for this run" });
   pi.registerFlag("rp-no-auto-host", { type: "boolean", description: "Disable automatic host service check/start for this run" });
@@ -46,6 +47,7 @@ export default function rp(pi: ExtensionAPI): void {
   registerCommands(pi, {
     cfg,
     cfgPath,
+    ...(cfgError ? { cfgError } : {}),
     getRuntime: () => rt,
     startRuntime: (ctx: ExtensionCommandContext) => {
       shuttingDown = false;
@@ -62,6 +64,14 @@ export default function rp(pi: ExtensionAPI): void {
     lastReason = ev.reason;
     await enqueueLifecycle(async () => {
       if (shuttingDown || isEphemeralRpcPrewarm(ctx)) return;
+      if (cfgError && !cfgErrorNotified) {
+        cfgErrorNotified = true;
+        try {
+          ctx.ui.notify(`RP: error al leer ${cfgPath} (${cfgError}); usando configuración por defecto.`, "warning");
+        } catch {
+          /* ignore */
+        }
+      }
       void ensureHostAutostart({ cfg, pi });
       let nextSid: string | undefined;
       try {

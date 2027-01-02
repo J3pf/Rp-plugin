@@ -141,19 +141,26 @@ export class Deliverer {
   /** Serialize deliveries: typing into the editor must never interleave. */
   private tail: Promise<unknown> = Promise.resolve();
   private activeSelectPromises = new Set<Promise<void>>();
+  private disposed = false;
 
   constructor(private d: DelivererDeps) {}
 
+  dispose(): void {
+    this.disposed = true;
+  }
+
   handle(msg: UserMessageBody): Promise<void> {
+    if (this.disposed) return Promise.resolve();
     let bg: Promise<void> | null = null;
     const step = this.tail
-      .then(() =>
-        this.process(msg, (task) => {
+      .then(() => {
+        if (this.disposed) return;
+        return this.process(msg, (task) => {
           bg = task;
           this.activeSelectPromises.add(task);
           void task.finally(() => this.activeSelectPromises.delete(task)).catch(() => {});
-        }),
-      )
+        });
+      })
       .catch(() => {});
     this.tail = step;
     return step.then(() => bg ?? undefined).catch(() => {});
@@ -210,6 +217,7 @@ export class Deliverer {
   }
 
   private async process(msg: UserMessageBody, onBackground?: (task: Promise<void>) => void): Promise<void> {
+    if (this.disposed) return;
     const id = msg.clientMsgId;
     if (this.seen.has(id)) {
       this.d.sendAck({ clientMsgId: id, disposition: "duplicate", method: "api", error: null });
@@ -221,6 +229,7 @@ export class Deliverer {
     if (await this.tryHandleSlashCommand(msg, ctx, textTrimmed, onBackground)) {
       return;
     }
+    if (this.disposed) return;
     const cfg = this.d.cfg();
     const asCommand = !!msg.asCommand || textTrimmed.startsWith("/");
     const mode = this.d.gentleMode();
@@ -238,9 +247,12 @@ export class Deliverer {
     const attachments = createAttachmentCache(msg, this.d);
 
     for (const method of chain) {
+      if (this.disposed) return;
       const { text, images } = await attachments.resolveFor(method);
+      if (this.disposed) return;
       try {
         if (method === "api") {
+          if (this.disposed) return;
           const res = deliverApi(this.d.pi, {
             text,
             images,
@@ -257,7 +269,9 @@ export class Deliverer {
         }
         if (method === "interactive") {
           await this.waitForActiveSelects();
+          if (this.disposed) return;
           const r = await deliverInteractive(this.d.interactive(), text, msg.delivery ?? "auto");
+          if (this.disposed) return;
           if (r.ok) {
             this.record(msg, "interactive");
             this.d.sendAck({ clientMsgId: id, disposition: r.afterDialog ? "typed_after_dialog" : "typed", method: "interactive", error: null });
@@ -266,6 +280,7 @@ export class Deliverer {
           lastError = "interactive_unavailable";
           continue;
         }
+        if (this.disposed) return;
         const draftUi = ctx.hasUI
           ? {
               getText: () => ctx.ui.getEditorText(),
@@ -273,6 +288,7 @@ export class Deliverer {
             }
           : undefined;
         const r = await deliverHerdr(this.d.pi, this.d.herdr?.paneId ?? null, text, draftUi);
+        if (this.disposed) return;
         if (r.ok) {
           this.record(msg, "herdr");
           this.d.sendAck({ clientMsgId: id, disposition: "typed", method: "herdr", error: null });
@@ -285,11 +301,13 @@ export class Deliverer {
           return;
         }
       } catch {
+        if (this.disposed) return;
         if (method === "herdr") lastError = "herdr_unavailable";
         else if (method === "interactive") lastError = "interactive_unavailable";
         else lastError = null;
       }
     }
+    if (this.disposed) return;
     this.d.sendAck({ clientMsgId: id, disposition: "rejected", method: chain[chain.length - 1] ?? "api", error: lastError });
   }
 

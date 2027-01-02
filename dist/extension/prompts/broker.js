@@ -153,6 +153,17 @@ export class Broker {
     ack(promptId, accepted) {
         this.d.send("prompt.ack", { promptId, accepted });
     }
+    /** Notify the optional `onRemoteWin` hook when the phone resolved a prompt that had an active local UI dialog. */
+    notifyRemoteWin(p) {
+        if (p.hasLocalUi && !p.cancelledBySystem) {
+            try {
+                this.d.onRemoteWin?.(p);
+            }
+            catch {
+                /* notification must never break prompt resolution */
+            }
+        }
+    }
     /** Relay → plugin: prompt.answer. Always replies with prompt.ack. */
     handleAnswer(promptId, answer) {
         const p = this.prompts.get(promptId);
@@ -235,14 +246,7 @@ export class Broker {
             if (!p.cancelledBySystem)
                 this.ack(p.id, true);
             this.close(p);
-            if (p.hasLocalUi && !p.cancelledBySystem) {
-                try {
-                    this.d.onRemoteWin?.(p);
-                }
-                catch {
-                    /* notification must never break prompt resolution */
-                }
-            }
+            this.notifyRemoteWin(p);
             return toLocalValue(req, w.a);
         }
         if (w.src === "timeout") {

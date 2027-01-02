@@ -30,7 +30,9 @@ export function parseMobileAttachmentPaths(text) {
     }
     return out;
 }
+const MAX_INBOX_META_CACHE_DIRS = 64;
 const inboxMetaLocks = new Map();
+const inboxMetaCache = new Map();
 async function recordInboxBlobMeta(inboxDir, targetPath, meta) {
     const realInbox = realpathNative(inboxDir);
     const relKey = path.relative(realInbox, realpathNative(targetPath)).split(path.sep).join("/");
@@ -65,8 +67,10 @@ async function recordInboxBlobMeta(inboxDir, targetPath, meta) {
         try {
             await fs.promises.writeFile(tmp, JSON.stringify(data), { mode: 0o600 });
             await fs.promises.rename(tmp, indexPath);
+            inboxMetaCache.delete(realInbox);
         }
         catch {
+            inboxMetaCache.delete(realInbox);
             await fs.promises.rm(tmp, { force: true }).catch(() => { });
         }
     });
@@ -103,11 +107,24 @@ export function lookupInboxBlobMeta(filePath, inboxDir) {
     const relKey = (relDir ? `${relDir.split(path.sep).join("/")}/` : "") + path.basename(filePath);
     const indexPath = path.join(realInbox, INBOX_META_FILE);
     try {
-        const raw = fs.readFileSync(indexPath, "utf8");
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
-            return null;
-        const entry = parsed[relKey];
+        const st = fs.statSync(indexPath);
+        let cached = inboxMetaCache.get(realInbox);
+        if (!cached || cached.mtimeMs !== st.mtimeMs || cached.size !== st.size) {
+            const raw = fs.readFileSync(indexPath, "utf8");
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                inboxMetaCache.delete(realInbox);
+                return null;
+            }
+            cached = { mtimeMs: st.mtimeMs, size: st.size, data: parsed };
+            if (inboxMetaCache.size >= MAX_INBOX_META_CACHE_DIRS && !inboxMetaCache.has(realInbox)) {
+                const oldest = inboxMetaCache.keys().next();
+                if (!oldest.done)
+                    inboxMetaCache.delete(oldest.value);
+            }
+            inboxMetaCache.set(realInbox, cached);
+        }
+        const entry = cached.data[relKey];
         if (!entry || typeof entry !== "object")
             return null;
         const rec = entry;
@@ -124,6 +141,7 @@ export function lookupInboxBlobMeta(filePath, inboxDir) {
         };
     }
     catch {
+        inboxMetaCache.delete(realInbox);
         return null;
     }
 }

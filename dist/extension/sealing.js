@@ -301,10 +301,13 @@ export function createSealer(o) {
                 return;
             pins = o.loadPins().map((pin) => ({ ...pin }));
             pinPersistenceFailed = false;
-            if (advertised.length > 0) {
+            if (announced > 0 || advertised.length > 0) {
                 applyAdvertised(advertised);
             }
             else {
+                issues = [];
+                deviceIssues.clear();
+                devices = [];
                 cache = null;
             }
         },
@@ -312,6 +315,7 @@ export function createSealer(o) {
         // the welcome changes the outcome. A keyless v1 pairing returns false here and keeps the clear path.
         awaitDirectory: () => pins.length > 0 && !pinPersistenceFailed && issues.length === 0 && announced === 0,
         issues: () => [...issues],
+        pinPersistenceFailed: () => pinPersistenceFailed,
         rePairCandidate(deviceId) {
             const candidate = advertised.find((device) => device.deviceId === deviceId);
             return candidate && pins.find((pin) => pin.deviceId === deviceId)?.pubkey !== candidate.pubkey ? candidate : null;

@@ -415,17 +415,34 @@ export async function handleBackgroundSubagents(c: DesktopActionCtx): Promise<Ag
   if (!rpc) {
     return { reqId, ok: false, action, backgroundSubagents: { available: false, effective: false }, error: "Desktop RPC unavailable" };
   }
-  const params =
-    action === "set_background_subagents"
-      ? {
-          policy: req.policy === "on" ? "on" : "off",
-          ...(typeof req.confirmation === "string" && req.confirmation.trim()
-            ? { confirmationToken: req.confirmation.trim() }
-            : {}),
-        }
-      : {};
+  let params: Record<string, unknown> = {};
+  if (action === "set_background_subagents") {
+    if (req.policy !== "on" && req.policy !== "off") {
+      return {
+        reqId,
+        ok: false,
+        action,
+        backgroundSubagents: { available: false, effective: false },
+        error: 'Invalid policy: expected "on" or "off"',
+      };
+    }
+    const confirmation = typeof req.confirmation === "string" ? req.confirmation.trim().slice(0, 128) : "";
+    params = {
+      policy: req.policy,
+      ...(confirmation ? { confirmationToken: confirmation } : {}),
+    };
+  }
   const res = await rpc.call(pi, action, params);
   if (!res) {
+    if (action === "set_background_subagents") {
+      return {
+        reqId,
+        ok: false,
+        action,
+        backgroundSubagents: { available: false, effective: false },
+        error: "Desktop RPC timed out or unavailable",
+      };
+    }
     return { reqId, ok: true, action, backgroundSubagents: { available: false, effective: false } };
   }
   if (!res.ok) {
@@ -514,6 +531,22 @@ export async function handleModelsAction(c: DesktopActionCtx): Promise<AgentCont
 export function handleQueueAction(c: DesktopActionCtx): AgentControlResultBody {
   const { context, reqId, action } = c;
   const ctx = asRecord(context);
+  if (action === "edit_queued") {
+    const hasPending = typeof ctx?.hasPendingMessages === "function" ? Boolean((ctx.hasPendingMessages as () => unknown).call(ctx)) : false;
+    return {
+      reqId,
+      ok: false,
+      action,
+      queue: {
+        available: hasPending,
+        canEdit: false,
+        steering: [],
+        followUp: [],
+        poppedText: null,
+      },
+      error: "Editing queued messages is not supported by this agent",
+    };
+  }
   if (action === "send_queued_now" && typeof ctx?.abort === "function") {
     try {
       (ctx.abort as () => void).call(ctx);

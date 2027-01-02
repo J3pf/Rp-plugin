@@ -22,11 +22,24 @@ import type WebSocket from "ws";
 export interface CommandHooks {
   cfg: RpConfig;
   cfgPath: string;
+  /** Set when config.json existed on disk at startup but could not be read or parsed. */
+  cfgError?: string;
   getRuntime(): Runtime | undefined;
   startRuntime(ctx: ExtensionCommandContext): void;
   stopRuntime(): Promise<void>;
   /** Injected in tests; the real command boots the embedded relay and tunnel. */
   startDirect?: typeof startDirectMode;
+}
+
+function resolveMachineKeyPath(cfgPath: string | undefined): string {
+  return cfgPath ? path.join(path.dirname(cfgPath), "machine.key") : machineKeyPath();
+}
+
+function isDirectRelayActive(cfg: RpConfig): boolean {
+  if (!cfg.direct) return false;
+  const directLoopback = cfg.direct.port > 0 ? `http://127.0.0.1:${cfg.direct.port}` : null;
+  const directPublic = cfg.direct.publicUrl || null;
+  return Boolean((directLoopback && cfg.relayUrl === directLoopback) || (directPublic && cfg.relayUrl === directPublic));
 }
 
 export const PLUGIN_PACKAGE = "@j3pf/pi-rp";
@@ -110,7 +123,7 @@ async function cmdDevice(h: CommandHooks, tokens: string[], ctx: ExtensionComman
   const { positional } = parseFlags(tokens);
   const action = positional[0];
   if (action === "trust") {
-    const pins = h.getRuntime()?.devicePins() ?? readDevicePins(machineKeyPath());
+    const pins = h.getRuntime()?.devicePins() ?? readDevicePins(resolveMachineKeyPath(h.cfgPath));
     if (!pins.length) {
       ctx.ui.notify("RP: todavía no hay dispositivos fijados; la primera clave recibida del relay se confiará en su primer uso.", "info");
       return;
@@ -176,11 +189,15 @@ async function cmdPair(h: CommandHooks, tokens: string[], ctx: ExtensionCommandC
   if (context === "otro…" && ctx.hasUI) context = (await ctx.ui.input("Contexto", "p. ej. cliente-x")) || "personal";
   let pubkey: string | undefined;
   if (h.cfg.e2e) {
+    const keyFile = resolveMachineKeyPath(h.cfgPath);
     try {
-      const keyFile = h.cfgPath ? path.join(path.dirname(h.cfgPath), "machine.key") : machineKeyPath();
       pubkey = loadOrCreateMachineIdentity(keyFile).identity.pubkey;
     } catch (err) {
-      ctx.ui.notify(`RP: no se pudo cargar la clave E2E (${errMsg(err)}); continuando sin cifrado de extremo a extremo.`, "warning");
+      ctx.ui.notify(
+        `RP: no se pudo cargar o crear la clave E2E en ${keyFile} (${errMsg(err)}). Emparejamiento cancelado para no continuar sin cifrado; corrige el archivo de clave o desactiva E2E con /rp e2e off.`,
+        "error",
+      );
+      return;
     }
   }
   const r = await pairMachine(url, code.trim().toUpperCase(), {
@@ -242,12 +259,7 @@ const SERVE_USAGE = [
 ].join("\n");
 
 function capturePreviousRelay(cfg: RpConfig): PreviousRelayConfig | null {
-  const existingDirectLoopback = cfg.direct && cfg.direct.port > 0 ? `http://127.0.0.1:${cfg.direct.port}` : null;
-  const existingDirectPublic = cfg.direct?.publicUrl || null;
-  if (
-    (existingDirectLoopback && cfg.relayUrl === existingDirectLoopback) ||
-    (existingDirectPublic && cfg.relayUrl === existingDirectPublic)
-  ) {
+  if (isDirectRelayActive(cfg)) {
     return cfg.direct?.previousRelay ? { ...cfg.direct.previousRelay } : null;
   }
   if (cfg.relayUrl || cfg.machineId || cfg.machineToken) {
@@ -255,6 +267,7 @@ function capturePreviousRelay(cfg: RpConfig): PreviousRelayConfig | null {
       relayUrl: cfg.relayUrl,
       machineId: cfg.machineId,
       machineToken: cfg.machineToken,
+      e2e: cfg.e2e,
     };
   }
   return null;
@@ -444,6 +457,9 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
                 c.relayUrl = previousRelay.relayUrl;
                 c.machineId = previousRelay.machineId;
                 c.machineToken = previousRelay.machineToken;
+                if (typeof previousRelay.e2e === "boolean") {
+                  c.e2e = previousRelay.e2e;
+                }
                 if (c.direct) {
                   delete c.direct.previousRelay;
                 }
@@ -453,6 +469,7 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
                   relayUrl: restored.relayUrl,
                   machineId: restored.machineId,
                   machineToken: restored.machineToken,
+                  e2e: restored.e2e,
                   direct: restored.direct,
                 });
               }
@@ -476,7 +493,7 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
       c.machineId = run.machineId;
       c.machineToken = run.machineToken;
       c.machine = { name, context };
-      if (directE2e) c.e2e = true;
+      c.e2e = directE2e;
       c.direct = {
         publicUrl: run.publicUrl,
         tunnel: run.tunnel,
@@ -545,6 +562,9 @@ async function cmdServe(pi: ExtensionAPI, h: CommandHooks, tokens: string[], ctx
 
 export function formatStatus(h: CommandHooks, rt: Runtime | undefined): string {
   const lines: string[] = [];
+  if (h.cfgError) {
+    lines.push(`Config: error al leer ${h.cfgPath} (${h.cfgError})`);
+  }
   lines.push(`Relay: ${h.cfg.relayUrl ?? "(sin configurar)"}`);
   lines.push(`PC: ${h.cfg.machine.name ?? "?"} · contexto ${h.cfg.machine.context ?? "?"} · ${h.cfg.machineToken ? "emparejada" : "SIN emparejar (/rp pair)"}`);
   if (h.cfg.direct) {
@@ -642,8 +662,21 @@ async function probeWs(url: string, token: string): Promise<{ ok: boolean; detai
   });
 }
 
-export async function runDoctor(pi: ExtensionAPI | null, cfg: RpConfig, env = process.env): Promise<Check[]> {
+export async function runDoctor(
+  pi: ExtensionAPI | null,
+  cfg: RpConfig,
+  env = process.env,
+  cfgError?: string,
+  cfgPath?: string,
+): Promise<Check[]> {
   const checks: Check[] = [];
+  if (cfgError) {
+    checks.push({
+      level: "fail",
+      label: "Configuración (config.json)",
+      detail: `${cfgPath ? `${cfgPath}: ` : ""}${cfgError}`,
+    });
+  }
   if (!cfg.relayUrl) {
     checks.push({ level: "fail", label: "Relay no configurado", detail: "usa /rp pair <url> <código>" });
   } else {
@@ -720,7 +753,7 @@ export function formatChecks(checks: Check[]): string {
 
 async function cmdDoctor(pi: ExtensionAPI, h: CommandHooks, ctx: ExtensionCommandContext): Promise<void> {
   ctx.ui.notify("RP doctor: comprobando…", "info");
-  const checks = await runDoctor(pi, h.cfg);
+  const checks = await runDoctor(pi, h.cfg, process.env, h.cfgError, h.cfgPath);
   const bad = checks.some((c) => c.level === "fail");
   ctx.ui.notify(formatChecks(checks), bad ? "error" : checks.some((c) => c.level === "warn") ? "warning" : "info");
 }
@@ -759,6 +792,7 @@ async function cmdE2e(h: CommandHooks, tokens: string[], ctx: ExtensionCommandCo
     return;
   }
   const next = arg === "on";
+  const wasE2e = h.cfg.e2e;
   updateConfigFile(h.cfgPath, (c) => {
     c.e2e = next;
     c.e2eExplicit = true;
@@ -768,6 +802,13 @@ async function cmdE2e(h: CommandHooks, tokens: string[], ctx: ExtensionCommandCo
   if (h.getRuntime()) {
     await h.stopRuntime();
     h.startRuntime(ctx);
+  }
+  if (next && !wasE2e && h.cfg.machineToken && !isDirectRelayActive(h.cfg)) {
+    ctx.ui.notify(
+      "RP: cifrado E2E habilitado, pero esta PC ya estaba emparejada sin E2E en este relay; vuelve a ejecutar /rp pair para subir la clave pública de la máquina (y reinicia rp-host si usas sesiones puenteadas).",
+      "warning",
+    );
+    return;
   }
   ctx.ui.notify(
     `RP: cifrado E2E ${next ? "habilitado" : "deshabilitado"} de forma persistente (reinicia rp-host si usas sesiones puenteadas).`,

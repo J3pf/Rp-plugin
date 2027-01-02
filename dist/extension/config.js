@@ -81,9 +81,15 @@ function normalizePreviousRelay(raw) {
     const relayUrl = typeof p.relayUrl === "string" && p.relayUrl ? p.relayUrl : null;
     const machineId = typeof p.machineId === "string" ? p.machineId : null;
     const machineToken = typeof p.machineToken === "string" ? p.machineToken : null;
-    if (!relayUrl && !machineId && !machineToken)
+    const e2e = typeof p.e2e === "boolean" ? p.e2e : undefined;
+    if (!relayUrl && !machineId && !machineToken && e2e === undefined)
         return null;
-    return { relayUrl, machineId, machineToken };
+    return {
+        relayUrl,
+        machineId,
+        machineToken,
+        ...(e2e !== undefined ? { e2e } : {}),
+    };
 }
 function normalizeDirect(raw) {
     if (!raw || typeof raw !== "object")

@@ -55,14 +55,21 @@ export function installMirror(
   const hasEditor = typeof orig.editor === "function";
   const hasSetWidget = typeof orig.setWidget === "function";
 
+  let selectWrapper: PatchableUi["select"] | undefined;
+  let confirmWrapper: PatchableUi["confirm"] | undefined;
+  let inputWrapper: PatchableUi["input"] | undefined;
   let editorWrapper: NonNullable<PatchableUi["editor"]> | undefined;
+  let customWrapper: PatchableUi["custom"] | undefined;
   if (opts.dialogs) {
-    ui.select = (title: string, options: string[], o?: DialogOpts) =>
+    selectWrapper = (title: string, options: string[], o?: DialogOpts) =>
       broker.race({ kind: "select", title, options, opts: o }, (s) => orig.select.call(ui, title, options, withSignal(o, s)));
-    ui.confirm = (title: string, message: string, o?: DialogOpts) =>
+    confirmWrapper = (title: string, message: string, o?: DialogOpts) =>
       broker.race({ kind: "confirm", title, message, opts: o }, (s) => orig.confirm.call(ui, title, message, withSignal(o, s)));
-    ui.input = (title: string, placeholder?: string, o?: DialogOpts) =>
+    inputWrapper = (title: string, placeholder?: string, o?: DialogOpts) =>
       broker.race({ kind: "input", title, placeholder, opts: o }, (s) => orig.input.call(ui, title, placeholder, withSignal(o, s)));
+    ui.select = selectWrapper;
+    ui.confirm = confirmWrapper;
+    ui.input = inputWrapper;
     if (hasEditor && orig.editor) {
       const origEditor = orig.editor;
       editorWrapper = (title: string, prefill?: string, o?: DialogOpts) =>
@@ -70,12 +77,13 @@ export function installMirror(
       ui.editor = editorWrapper;
     }
     if (custom) {
-      ui.custom = <T = unknown>(factory: CustomDialogFactory, o?: unknown): Promise<T> =>
+      customWrapper = <T = unknown>(factory: CustomDialogFactory, o?: unknown): Promise<T> =>
         custom.active()
           ? custom.customMirror
             ? custom.customMirror<T>(factory, o, (f) => orig.custom.call(ui, f, o) as Promise<T>)
             : custom.race<T>(factory, o, (f) => orig.custom.call(ui, f, o) as Promise<T>)
           : (orig.custom.call(ui, factory, o) as Promise<T>);
+      ui.custom = customWrapper;
     }
   }
   ui.setStatus = (k: string, v: string | undefined) => {
@@ -102,11 +110,11 @@ export function installMirror(
     if (!ui.__rp) return;
     // only restore what is still ours (another extension may have wrapped on top of us)
     if (opts.dialogs) {
-      ui.select = orig.select;
-      ui.confirm = orig.confirm;
-      ui.input = orig.input;
+      if (selectWrapper && ui.select === selectWrapper) ui.select = orig.select;
+      if (confirmWrapper && ui.confirm === confirmWrapper) ui.confirm = orig.confirm;
+      if (inputWrapper && ui.input === inputWrapper) ui.input = orig.input;
       if (editorWrapper && ui.editor === editorWrapper) ui.editor = orig.editor;
-      ui.custom = orig.custom;
+      if (customWrapper && ui.custom === customWrapper) ui.custom = orig.custom;
     }
     if (ui.setStatus === wrapper) ui.setStatus = orig.setStatus;
     if (widgetWrapper && ui.setWidget === widgetWrapper) ui.setWidget = orig.setWidget;

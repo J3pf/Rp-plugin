@@ -333,6 +333,7 @@ export class Runtime {
         if (this.disposed)
             return;
         this.disposed = true;
+        this.deliverer.dispose();
         this.desktopRpc.dispose();
         this.mediaUploader?.dispose();
         const hadOpenPrompts = this.broker.openCount > 0;

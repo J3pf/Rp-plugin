@@ -78,21 +78,28 @@ export class AdapterRegistry implements CustomInterceptor {
 
     const attachPrompt = (p: OpenPrompt) => {
       prompt = p;
+      let acked = false;
       void p.remoteAnswer
         .then((answer) => {
           if (p.closed || p.cancelledBySystem || settled) return;
-          answeredRemotely = true;
           const result = cur.adapter.toResult(cur.args, answer, this.caps);
+          answeredRemotely = true;
           if (doneRef) {
             doneRef(result);
           } else {
             hasPendingResult = true;
             pendingResult = result;
           }
+          acked = true;
           this.broker.ack(p.id, true);
+          this.broker.notifyRemoteWin?.(p);
         })
         .catch(() => {
           if (!p.closed) {
+            if (!acked && !p.cancelledBySystem) {
+              acked = true;
+              this.broker.ack(p.id, false);
+            }
             this.broker.resolved(p, "cancelled", null);
             this.broker.close(p);
           }

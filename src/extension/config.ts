@@ -10,6 +10,7 @@ export interface PreviousRelayConfig {
   relayUrl: string | null;
   machineId: string | null;
   machineToken: string | null;
+  e2e?: boolean;
 }
 
 /** Where the last direct-mode run left its endpoint. Survives restarts so a changed URL can be detected. */
@@ -133,8 +134,14 @@ function normalizePreviousRelay(raw: unknown): PreviousRelayConfig | null {
   const relayUrl = typeof p.relayUrl === "string" && p.relayUrl ? p.relayUrl : null;
   const machineId = typeof p.machineId === "string" ? p.machineId : null;
   const machineToken = typeof p.machineToken === "string" ? p.machineToken : null;
-  if (!relayUrl && !machineId && !machineToken) return null;
-  return { relayUrl, machineId, machineToken };
+  const e2e = typeof p.e2e === "boolean" ? p.e2e : undefined;
+  if (!relayUrl && !machineId && !machineToken && e2e === undefined) return null;
+  return {
+    relayUrl,
+    machineId,
+    machineToken,
+    ...(e2e !== undefined ? { e2e } : {}),
+  };
 }
 
 function normalizeDirect(raw: unknown): DirectConfig | null {

@@ -604,6 +604,7 @@ describe("serve usage and relay overrides", () => {
       relayUrl: "https://vps.example",
       machineId: "vps-m",
       machineToken: "vps-tok",
+      e2e: false,
     });
 
     await stopActiveDirect();

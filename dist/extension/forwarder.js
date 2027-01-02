@@ -29,18 +29,64 @@ export const LIMITS = {
 function asRecord(value) {
     return value && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
-/** Bound an arbitrary JSON-serializable value to at most `maxBytes` UTF-8 bytes when serialized. */
+const TRUNCATED_PREVIEW_OVERHEAD = Buffer.byteLength('{"_truncated":true,"preview":""}', "utf8");
+const TRUNCATED_BARE_BYTES = Buffer.byteLength('{"_truncated":true}', "utf8");
+/** Truncate a string so `Buffer.byteLength(JSON.stringify(text), "utf8") <= maxJsonBytes` without splitting surrogate pairs. */
+function truncateStringToJsonBytes(s, maxJsonBytes) {
+    if (maxJsonBytes <= 2)
+        return { text: "", truncated: s.length > 0 };
+    // Even worst-case 6x JSON escaping (\u0000) fits easily without measuring.
+    if (s.length <= Math.floor((maxJsonBytes - 2) / 6)) {
+        return { text: s, truncated: false };
+    }
+    if (Buffer.byteLength(JSON.stringify(s), "utf8") <= maxJsonBytes) {
+        return { text: s, truncated: false };
+    }
+    let lo = 0;
+    let hi = Math.min(s.length, maxJsonBytes - 2);
+    while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        let end = mid;
+        if (end > 0 && end < s.length) {
+            const prev = s.charCodeAt(end - 1);
+            const next = s.charCodeAt(end);
+            if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+                end--;
+            }
+        }
+        if (end <= lo) {
+            if (lo + 2 <= hi && Buffer.byteLength(JSON.stringify(s.slice(0, lo + 2)), "utf8") <= maxJsonBytes) {
+                lo += 2;
+            }
+            else {
+                break;
+            }
+            continue;
+        }
+        if (Buffer.byteLength(JSON.stringify(s.slice(0, end)), "utf8") <= maxJsonBytes) {
+            lo = end;
+        }
+        else {
+            hi = end - 1;
+        }
+    }
+    return { text: s.slice(0, lo), truncated: true };
+}
+/** Bound an arbitrary JSON-serializable value to at most `maxBytes` UTF-8 bytes when serialized with `JSON.stringify`. */
 export function truncateJsonValue(value, maxBytes) {
     if (value === undefined || value === null || typeof value === "boolean" || typeof value === "number") {
         return { value, truncated: false };
     }
     if (typeof value === "string") {
-        const t = truncateBytes(value, maxBytes);
+        const t = truncateStringToJsonBytes(value, maxBytes);
         return { value: t.text, truncated: t.truncated };
     }
     let serialized;
     try {
-        serialized = JSON.stringify(value);
+        const raw = JSON.stringify(value);
+        if (raw === undefined)
+            return { value: undefined, truncated: false };
+        serialized = raw;
     }
     catch {
         serialized = String(value);
@@ -51,12 +97,12 @@ export function truncateJsonValue(value, maxBytes) {
     if (typeof value === "object" && !Array.isArray(value)) {
         const src = value;
         const keys = Object.keys(src);
-        const perField = Math.max(256, Math.floor((maxBytes - 256) / Math.max(1, keys.length)));
+        const perField = Math.max(32, Math.floor((maxBytes - 256) / Math.max(1, keys.length)));
         const copy = {};
         for (const k of keys) {
             const v = src[k];
-            if (typeof v === "string" && Buffer.byteLength(v, "utf8") > perField) {
-                copy[k] = truncateBytes(v, perField).text;
+            if (typeof v === "string") {
+                copy[k] = truncateStringToJsonBytes(v, perField).text;
             }
             else {
                 copy[k] = v;
@@ -71,9 +117,15 @@ export function truncateJsonValue(value, maxBytes) {
             /* fall through to preview */
         }
     }
-    const previewBudget = Math.max(64, maxBytes - 64);
+    if (maxBytes < TRUNCATED_PREVIEW_OVERHEAD) {
+        if (maxBytes >= TRUNCATED_BARE_BYTES) {
+            return { value: { _truncated: true }, truncated: true };
+        }
+        return { value: "", truncated: true };
+    }
+    const previewJsonBudget = maxBytes - (TRUNCATED_PREVIEW_OVERHEAD - 2);
     return {
-        value: { _truncated: true, preview: truncateBytes(serialized, previewBudget).text },
+        value: { _truncated: true, preview: truncateStringToJsonBytes(serialized, previewJsonBudget).text },
         truncated: true,
     };
 }

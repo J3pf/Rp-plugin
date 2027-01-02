@@ -26,9 +26,13 @@ export function validateSafeRelativeChangePath(raw) {
     const segments = normalized.split("/");
     if (segments.some((s) => s === ".."))
         return null;
-    if (isBlockedSecretPath(normalized))
+    const clean = segments.filter((s) => s !== "" && s !== ".");
+    if (clean.length === 0)
         return null;
-    return normalized;
+    const canonical = clean.join("/");
+    if (isBlockedSecretPath(canonical))
+        return null;
+    return canonical;
 }
 export function safeDispose(service) {
     if (!service || typeof service.dispose !== "function")

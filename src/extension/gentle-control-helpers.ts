@@ -50,8 +50,11 @@ export function validateSafeRelativeChangePath(raw: string): string | null {
   if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) return null;
   const segments = normalized.split("/");
   if (segments.some((s) => s === "..")) return null;
-  if (isBlockedSecretPath(normalized)) return null;
-  return normalized;
+  const clean = segments.filter((s) => s !== "" && s !== ".");
+  if (clean.length === 0) return null;
+  const canonical = clean.join("/");
+  if (isBlockedSecretPath(canonical)) return null;
+  return canonical;
 }
 
 export function safeDispose(service: { dispose?: () => void } | null | undefined): void {

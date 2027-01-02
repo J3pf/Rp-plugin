@@ -381,6 +381,7 @@ export class Runtime {
   async dispose(closeInHerdr = false, keepLocalPrompts = false): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.deliverer.dispose();
     this.desktopRpc.dispose();
     this.mediaUploader?.dispose();
     const hadOpenPrompts = this.broker.openCount > 0;
